@@ -142,15 +142,53 @@ final class SyncCalibratorViewModel: ObservableObject {
             errorMessage = "먼저 '게임 화면 스냅샷 가져오기'를 눌러 주세요."
             return
         }
-        if let bounds = LiveSyncCalibrator.autoDetectGearHorizontalBounds(from: img) {
-            layout.gearLeft = bounds.left
-            layout.gearRight = bounds.right
+        if let geom = LiveSyncCalibrator.autoDetectGearGeometry(from: img) {
+            layout.gearLeft = geom.left
+            layout.gearRight = geom.right
+            if let jy = geom.judgmentLineY {
+                layout.judgmentLineY = jy
+            }
             saveLayout()
             errorMessage = nil
-            statusMessage = String(format: "기어 좌우 영역 자동 감지 완료 (%.0f%% ~ %.0f%%). 노란 판정선 높이만 미세 조정해 주세요.", bounds.left * 100, bounds.right * 100)
+            if let jy = geom.judgmentLineY {
+                statusMessage = String(
+                    format: "기어(%.1f%% ~ %.1f%%) + 노란 판정선(%.1f%%) 자동 감지 완료!",
+                    geom.left * 100, geom.right * 100, jy * 100
+                )
+            } else {
+                statusMessage = String(
+                    format: "기어 좌우 영역 자동 감지 완료 (%.1f%% ~ %.1f%%). 노란 판정선 높이만 맞춰 주세요.",
+                    geom.left * 100, geom.right * 100
+                )
+            }
         } else {
             errorMessage = "어두운 기어 영역을 자동으로 찾지 못했습니다. 곡 플레이 화면에서 스냅샷을 찍거나 아래 슬라이더로 직접 맞춰 주세요."
         }
+    }
+
+    func applyFourBKeyPreset(_ keyCodes: [UInt16], label: String) {
+        layout.buttonMode = .fourB
+        layout.laneKeyCodes = keyCodes
+        saveLayout()
+        statusMessage = "4B 레인 키를 '\(label)' 배열로 변경했습니다."
+    }
+
+    func lockCurrentAsZeroBaseline(fromReport report: SyncAnalysisReport) {
+        guard report.matchedNotes >= 20, report.silentLaneIndices.isEmpty else {
+            errorMessage = "모든 레인에 충분한 노트가 매칭된 뒤 기준 영점을 잠글 수 있습니다."
+            return
+        }
+        let bias = -report.rawTrimmedMeanErrorMs
+        layout.calibratedCaptureZeroBiasMs = bias
+        saveLayout()
+        errorMessage = nil
+        statusMessage = String(format: "현재 플레이의 캡처 지연 오차(%+.1fms)를 기준(0ms)으로 고정했습니다. 이제부터 측정되는 오차가 실제 인게임 영점 차이입니다.", bias)
+    }
+
+    func clearZeroBaseline() {
+        layout.calibratedCaptureZeroBiasMs = nil
+        saveLayout()
+        statusMessage = "저장된 캡처 기준 영점을 초기화했습니다. 다음 측정에서 FAST/SLOW 글자로 다시 자동 교정합니다."
     }
 
     func startMeasurement() {
@@ -188,7 +226,8 @@ final class SyncCalibratorViewModel: ObservableObject {
         guard isMeasuring else { return }
         statusMessage = "수집된 노트 도달 시각과 키 입력 타임스탬프를 분석 중..."
         let timing = currentInGameTiming
-        let fallbackBias = existingProfileForCurrentDevice?.captureZeroBiasMs ?? 0.0
+        let fallbackBias: Double? = layout.calibratedCaptureZeroBiasMs
+            ?? existingProfileForCurrentDevice.flatMap { abs($0.captureZeroBiasMs) > 0.01 ? $0.captureZeroBiasMs : nil }
 
         Task { [weak self] in
             guard let self else { return }
@@ -199,6 +238,10 @@ final class SyncCalibratorViewModel: ObservableObject {
             self.isMeasuring = false
             self.telemetry = nil
             self.lastReport = report
+            if report.zeroBiasLockedFromLabels && report.silentLaneIndices.isEmpty {
+                self.layout.calibratedCaptureZeroBiasMs = report.captureZeroBiasMs
+                self.saveLayout()
+            }
             self.statusMessage = report.matchedNotes > 0
                 ? "분석 완료! 총 \(report.matchedNotes)개 노트를 정밀 매칭했습니다."
                 : nil
@@ -638,33 +681,81 @@ struct SyncCalibratorView: View {
                     .clipShape(Capsule())
             }
 
-            // Hero Recommendation Banner
-            HStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("추천 인게임 판정 타이밍 조절")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(formatSigned(r.recommendedInGameTiming))
-                            .font(.system(size: 32, weight: .bold, design: .rounded))
-                            .foregroundStyle(Color.accentColor)
-                        Text(r.timingDelta == 0 ? "(현재 값 유지)" : "(현재 \(formatSigned(r.currentInGameTiming))에서 \(formatSigned(r.timingDelta)) 조정)")
-                            .font(.subheadline.weight(.medium))
+            // Hero Recommendation Banner (guarded against key mismatches & uncalibrated capture lag)
+            if !r.silentLaneIndices.isEmpty {
+                HStack(spacing: 12) {
+                    Image(systemName: "keyboard.badge.exclamationmark")
+                        .font(.title2)
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("레인 키 설정이 실제 게임과 다릅니다")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.orange)
+                        Text("아래 '레인 키' 설정을 실제 인게임 키 배열(예: D F K L)과 똑같이 맞춘 뒤 다시 1곡 측정해 주세요.")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    Spacer()
                 }
-                Spacer()
-                Button {
-                    vm.saveCurrentDeviceProfile(timing: r.recommendedInGameTiming, fromReport: r)
-                } label: {
-                    Label("추천값 \(formatSigned(r.recommendedInGameTiming))을 이 장치 영점으로 저장", systemImage: "checkmark.seal.fill")
+                .padding(14)
+                .background(Color.orange.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else if !r.hasCalibratedZeroBias {
+                HStack(spacing: 14) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("캡처 지연 자동 교정 대기 중 (FAST/SLOW 글자 \(r.observedFastLabels + r.observedSlowLabels)건 감지)")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.orange)
+                        Text(String(format: "원시 측정값(%+.1fms)에는 macOS 화면 캡처 지연(~20~40ms)이 포함되어 있어 추천값을 숨겼습니다. FAST/SLOW가 3회 이상 뜨게 치거나, 현재 판정이 잘 맞는 상태라면 오른쪽 버튼으로 기준(0ms)을 1회 잠가 주세요.", r.rawTrimmedMeanErrorMs))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    Button {
+                        vm.lockCurrentAsZeroBaseline(fromReport: r)
+                    } label: {
+                        Text("현재를 기준(0ms)으로 잠그기")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .disabled(r.matchedNotes < 20)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(r.matchedNotes < 15)
+                .padding(14)
+                .background(Color.orange.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else {
+                HStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("추천 인게임 판정 타이밍 조절")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(formatSigned(r.recommendedInGameTiming))
+                                .font(.system(size: 32, weight: .bold, design: .rounded))
+                                .foregroundStyle(Color.accentColor)
+                            Text(r.timingDelta == 0 ? "(현재 값 유지)" : "(현재 \(formatSigned(r.currentInGameTiming))에서 \(formatSigned(r.timingDelta)) 조정)")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button {
+                        vm.saveCurrentDeviceProfile(timing: r.recommendedInGameTiming, fromReport: r)
+                    } label: {
+                        Label("추천값 \(formatSigned(r.recommendedInGameTiming))을 이 장치 영점으로 저장", systemImage: "checkmark.seal.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(r.matchedNotes < 15)
+                }
+                .padding(14)
+                .background(Color.accentColor.opacity(0.09))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
-            .padding(14)
-            .background(Color.accentColor.opacity(0.09))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
 
             // 4 Metrics Grid
             HStack(spacing: 10) {
@@ -698,9 +789,20 @@ struct SyncCalibratorView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     if r.zeroBiasLockedFromLabels {
-                        Text(String(format: "FAST/SLOW 교차 보정 적용 (%+.1fms)", r.captureZeroBiasMs))
+                        Text(String(format: "FAST/SLOW 자동 교정 완료 (캡처 지연 %+.1fms 보정)", r.captureZeroBiasMs))
                             .font(.caption2)
                             .foregroundStyle(.green)
+                    } else if r.hasCalibratedZeroBias {
+                        HStack(spacing: 6) {
+                            Text(String(format: "저장된 캡처 기준 보정 적용 (%+.1fms)", r.captureZeroBiasMs))
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                            Button("기준 초기화") {
+                                vm.clearZeroBaseline()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption2)
+                        }
                     }
                 }
                 let maxCount = max(1, r.histogram.map(\.count).max() ?? 1)
@@ -740,11 +842,20 @@ struct SyncCalibratorView: View {
                     ForEach(0..<vm.layout.buttonMode.laneCount, id: \.self) { lane in
                         let keyName = lane < vm.layout.laneKeyCodes.count ? MacKeyCodeMapper.label(for: vm.layout.laneKeyCodes[lane]) : "L\(lane + 1)"
                         if let m = r.perLaneMeanMs[lane] {
-                            Text(String(format: "%@: %+.1fms", keyName, m))
+                            let cnt = r.perLaneMatchCounts[lane] ?? 0
+                            Text(String(format: "%@: %+.1fms (%d)", keyName, m, cnt))
                                 .font(.caption.monospacedDigit())
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
                                 .background(Color(nsColor: .textBackgroundColor))
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                        } else {
+                            Text("\(keyName): 입력 0회")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(0.14))
                                 .clipShape(RoundedRectangle(cornerRadius: 5))
                         }
                     }
@@ -851,13 +962,26 @@ struct SyncCalibratorView: View {
                     }
                     .buttonStyle(.plain)
                 }
+                if vm.layout.buttonMode == .fourB {
+                    Divider().frame(height: 16)
+                    Button("DFJK") {
+                        vm.applyFourBKeyPreset([2, 3, 38, 40], label: "D F J K")
+                    }
+                    .controlSize(.small)
+                    .disabled(vm.isMeasuring)
+                    Button("DFKL") {
+                        vm.applyFourBKeyPreset([2, 3, 40, 37], label: "D F K L")
+                    }
+                    .controlSize(.small)
+                    .disabled(vm.isMeasuring)
+                }
                 Spacer()
                 Button("게임 화면 스냅샷 가져오기") {
                     vm.captureSnapshot()
                 }
                 .disabled(vm.isMeasuring)
 
-                Button("기어 자동 감지") {
+                Button("기어 + 판정선 자동 감지") {
                     vm.autoDetectGearBounds()
                 }
                 .disabled(vm.snapshot == nil || vm.isMeasuring)

@@ -288,6 +288,103 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         return (Double(picked.start) / Double(w), Double(picked.end) / Double(w))
     }
 
+    /// Auto-detects horizontal gear boundaries (`left`, `right`) AND the vertical `judgmentLineY` center
+    /// by locating the full-width horizontal judgment bar right below the dark note track.
+    public static func autoDetectGearGeometry(from image: CGImage) -> (left: Double, right: Double, judgmentLineY: Double?)? {
+        guard let horiz = autoDetectGearHorizontalBounds(from: image) else { return nil }
+        let w = image.width
+        let h = image.height
+        guard w >= 320, h >= 200 else { return (horiz.left, horiz.right, nil) }
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        ), let data = ctx.data else {
+            return (horiz.left, horiz.right, nil)
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let bytes = data.assumingMemoryBound(to: UInt8.self)
+
+        let gearW = horiz.right - horiz.left
+        let x0 = max(0, Int((horiz.left + gearW * 0.06) * Double(w)))
+        let x1 = min(w, Int((horiz.right - gearW * 0.06) * Double(w)))
+        guard x1 > x0 + 16 else { return (horiz.left, horiz.right, nil) }
+        let xStep = max(1, (x1 - x0) / 80)
+
+        let yMin = Int(Double(h) * 0.48)
+        let yMax = min(h - 2, Int(Double(h) * 0.88))
+        var rowMean = [Double](repeating: 0, count: h)
+        var rowDarkFrac = [Double](repeating: 1, count: h)
+
+        for y in yMin...yMax {
+            var sum = 0
+            var dark = 0
+            var cnt = 0
+            var x = x0
+            while x < x1 {
+                let off = (y * w + x) * 4
+                let lum = (Int(bytes[off + 2]) * 77 + Int(bytes[off + 1]) * 150 + Int(bytes[off]) * 29) >> 8
+                sum += lum
+                if lum < 26 { dark += 1 }
+                cnt += 1
+                x += xStep
+            }
+            if cnt > 0 {
+                rowMean[y] = Double(sum) / Double(cnt)
+                rowDarkFrac[y] = Double(dark) / Double(cnt)
+            }
+        }
+
+        // Walk downward from y = 55%..85% looking for the first full-width bright bar (`darkFrac <= 0.25`)
+        // immediately below a predominantly dark lane track (`aboveDarkFrac >= 0.50`, `meanLum` jump >= +25).
+        let lookbackPx = max(8, Int(Double(h) * 0.035))
+        let scanStart = max(yMin + lookbackPx, Int(Double(h) * 0.55))
+        let scanEnd = min(yMax - 4, Int(Double(h) * 0.85))
+        var barStartY: Int?
+        var barEndY: Int?
+
+        for y in scanStart...scanEnd {
+            let aboveStart = max(yMin, y - lookbackPx)
+            let aboveEnd = max(aboveStart + 1, y - max(2, lookbackPx / 4))
+            var aboveLumSum = 0.0
+            var aboveDarkSum = 0.0
+            var aboveCnt = 0
+            for ay in aboveStart..<aboveEnd {
+                aboveLumSum += rowMean[ay]
+                aboveDarkSum += rowDarkFrac[ay]
+                aboveCnt += 1
+            }
+            let aboveLum = aboveCnt > 0 ? aboveLumSum / Double(aboveCnt) : 255
+            let aboveDark = aboveCnt > 0 ? aboveDarkSum / Double(aboveCnt) : 0
+
+            let isFullWidthBar = rowDarkFrac[y] <= 0.25 && rowMean[y] >= max(42.0, aboveLum + 25.0)
+            if barStartY == nil {
+                if isFullWidthBar && aboveDark >= 0.48 && aboveLum <= 30.0 {
+                    barStartY = y
+                    barEndY = y
+                }
+            } else {
+                // Extend through the contiguous bright bar (capped at 4.5% of height so we don't bleed into DANCING POINT)
+                let maxBarHeight = max(6, Int(Double(h) * 0.045))
+                if rowDarkFrac[y] <= 0.30 && rowMean[y] >= 40.0 && (y - barStartY!) <= maxBarHeight {
+                    barEndY = y
+                } else {
+                    break
+                }
+            }
+        }
+
+        if let s = barStartY, let e = barEndY {
+            let centerY = (Double(s + e) * 0.5) / Double(h)
+            return (horiz.left, horiz.right, centerY)
+        }
+        return (horiz.left, horiz.right, nil)
+    }
+
     // MARK: - Live Measurement State
 
     private let stateLock = NSLock()
@@ -381,13 +478,13 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             throw error
         }
 
-        // 2. Start ScreenCaptureKit stream at 60fps, capped at 720p height for <0.15ms/frame zero-lag processing
+        // 2. Start ScreenCaptureKit stream at 120fps, capped at 720p height for <0.15ms/frame low-latency tracking
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let cfg = SCStreamConfiguration()
         cfg.showsCursor = false
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
-        cfg.queueDepth = 3
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 120)
+        cfg.queueDepth = 2
         let aspect = max(0.5, window.frame.width / max(1.0, window.frame.height))
         let capH = min(720, max(480, Int(window.frame.height)))
         let capW = (Int((Double(capH) * aspect).rounded()) & ~1)
@@ -416,7 +513,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     /// Stops live capture cleanly and returns the full precision `SyncAnalysisReport`.
     public func stopAndAnalyze(
         currentInGameTiming: Int,
-        fallbackZeroBiasMs: Double = 0.0
+        fallbackZeroBiasMs: Double? = nil
     ) async -> SyncAnalysisReport {
         stopTelemetryTimer()
         stopKeyEventTap()
@@ -434,14 +531,14 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         }
 
         // Flush any remaining in-flight tracks and snapshot collected events
-        let (finalArrivals, finalKeys, finalLabels): ([NoteArrivalEvent], [LaneKeyPressEvent], [GameJudgmentLabelEvent]) = stateLock.withLock {
+        let (finalArrivals, finalKeys, finalLabels, laneCount): ([NoteArrivalEvent], [LaneKeyPressEvent], [GameJudgmentLabelEvent], Int) = stateLock.withLock {
             if let tr = self.tracker {
                 let h = Double(self.lastCapturedHeight)
                 let judgeY = self.layout.judgmentLineY * h
                 let gearSpan = max(40.0, (self.layout.judgmentLineY - self.layout.gearTop) * h)
                 self.arrivals.append(contentsOf: tr.flushRemaining(judgeYPx: judgeY, gearSpan: gearSpan))
             }
-            return (self.arrivals, self.keyEvents, self.gameLabels)
+            return (self.arrivals, self.keyEvents, self.gameLabels, self.layout.buttonMode.laneCount)
         }
 
         return SyncEstimator.analyze(
@@ -449,7 +546,8 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             keyEvents: finalKeys,
             gameLabels: finalLabels,
             currentInGameTiming: currentInGameTiming,
-            fallbackZeroBiasMs: fallbackZeroBiasMs
+            fallbackZeroBiasMs: fallbackZeroBiasMs,
+            expectedLaneCount: laneCount
         )
     }
 
@@ -642,7 +740,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
     private func maybeScheduleVisionLabelScan(pixelBuffer: CVPixelBuffer, timestampSec: Double, layout: GearLayoutConfig) {
         stateLock.lock()
-        let shouldRun = !isVisionBusy && (timestampSec - lastVisionScanSec >= 0.14)
+        let shouldRun = !isVisionBusy && (timestampSec - lastVisionScanSec >= 0.075)
         if shouldRun {
             isVisionBusy = true
             lastVisionScanSec = timestampSec
@@ -650,14 +748,15 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         stateLock.unlock()
         guard shouldRun else { return }
 
-        // Crop a compact region around the center gear where DJMAX draws `FAST` / `SLOW` text
+        // Crop the entire gear column from TOP (4%) down to judgmentLineY + 4% so FAST/SLOW labels
+        // are detected regardless of HUD preset (Default, CUSTOM 1 top/mid/bottom).
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
         let gearW = (layout.gearRight - layout.gearLeft) * Double(w)
-        let cropX = max(0, Int((layout.gearLeft * Double(w) + gearW * 0.10).rounded()))
-        let cropW = max(60, min(w - cropX, Int((gearW * 0.80).rounded())))
-        let cropY = max(0, Int(((layout.judgmentLineY - 0.34) * Double(h)).rounded()))
-        let cropH = max(60, min(h - cropY, Int((0.30 * Double(h)).rounded())))
+        let cropX = max(0, Int(((layout.gearLeft * Double(w)) - gearW * 0.06).rounded()))
+        let cropW = max(80, min(w - cropX, Int((gearW * 1.12).rounded())))
+        let cropY = max(0, Int((0.04 * Double(h)).rounded()))
+        let cropH = max(100, min(h - cropY, Int(((layout.judgmentLineY + 0.04 - 0.04) * Double(h)).rounded())))
 
         guard let croppedCG = copyCroppedCGImage(from: pixelBuffer, rect: CGRect(x: cropX, y: cropY, width: cropW, height: cropH)) else {
             stateLock.lock()
@@ -673,10 +772,11 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 self?.stateLock.unlock()
             }
             let req = VNRecognizeTextRequest()
-            req.recognitionLevel = .fast
+            req.recognitionLevel = .accurate
+            req.recognitionLanguages = ["en-US"]
             req.usesLanguageCorrection = false
             req.customWords = ["FAST", "SLOW"]
-            req.minimumTextHeight = 0.06
+            req.minimumTextHeight = 0.012
             let handler = VNImageRequestHandler(cgImage: croppedCG, options: [:])
             guard (try? handler.perform([req])) != nil,
                   let observations = req.results else {
@@ -691,7 +791,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             }
             guard sawFast != sawSlow, let self else { return }
             self.stateLock.lock()
-            if self.isRunningSession && (timestampSec - self.lastVisionLabelSec >= 0.18) {
+            if self.isRunningSession && (timestampSec - self.lastVisionLabelSec >= 0.12) {
                 self.lastVisionLabelSec = timestampSec
                 self.gameLabels.append(GameJudgmentLabelEvent(timestampSec: timestampSec, isFast: sawFast))
             }

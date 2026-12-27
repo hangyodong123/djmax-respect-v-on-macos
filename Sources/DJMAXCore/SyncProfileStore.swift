@@ -80,14 +80,18 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
     public var judgmentLineY: Double
     /// Mapped macOS virtual key codes per lane (`count == buttonMode.laneCount`).
     public var laneKeyCodes: [UInt16]
+    /// Locked capture-to-game zero-point bias (ms) learned from FAST/SLOW ML calibration or manual reference lock.
+    /// Shared across audio devices on this Mac/gear skin so ScreenCaptureKit pipeline lag is permanently canceled.
+    public var calibratedCaptureZeroBiasMs: Double?
 
     public init(
         buttonMode: SyncButtonMode = .fourB,
         gearLeft: Double = 0.31,
         gearRight: Double = 0.69,
         gearTop: Double = 0.05,
-        judgmentLineY: Double = 0.74,
-        laneKeyCodes: [UInt16]? = nil
+        judgmentLineY: Double = 0.725,
+        laneKeyCodes: [UInt16]? = nil,
+        calibratedCaptureZeroBiasMs: Double? = nil
     ) {
         self.buttonMode = buttonMode
         self.gearLeft = gearLeft
@@ -95,6 +99,7 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         self.gearTop = gearTop
         self.judgmentLineY = judgmentLineY
         self.laneKeyCodes = laneKeyCodes ?? buttonMode.defaultKeyCodes
+        self.calibratedCaptureZeroBiasMs = calibratedCaptureZeroBiasMs
     }
 
     public var isValid: Bool {

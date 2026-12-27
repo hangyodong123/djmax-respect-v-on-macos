@@ -53,8 +53,16 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-# Ad-hoc codesign for clean local Apple Silicon execution
-codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+# Sign with persistent local Code Signing certificate if present (preserves macOS TCC permissions across rebuilds),
+# or fall back to ad-hoc signing (`-`) for public releases and machines without a local cert.
+SIGN_IDENTITY="${DJMAX_CODESIGN_IDENTITY:-DJMAX Mac Local Dev}"
+if [ "${DJMAX_CODESIGN_ADHOC:-0}" != "1" ] && security find-identity -p codesigning 2>/dev/null | grep -Fq "\"$SIGN_IDENTITY\""; then
+    echo "==> Signing with persistent local certificate: $SIGN_IDENTITY"
+    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
+else
+    # Ad-hoc codesign for clean local Apple Silicon execution
+    codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+fi
 
 echo "==> Packaged native macOS app at: $APP_DIR"
 

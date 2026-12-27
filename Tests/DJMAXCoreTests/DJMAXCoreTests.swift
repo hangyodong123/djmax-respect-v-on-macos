@@ -583,22 +583,39 @@ struct DJMAXCoreTests {
         let report = SyncEstimator.analyze(
             arrivals: arrivals,
             keyEvents: keys,
-            currentInGameTiming: 2
+            currentInGameTiming: 2,
+            fallbackZeroBiasMs: 0.0,
+            expectedLaneCount: 4
         )
         #expect(report.matchedNotes == 160)
         #expect(report.chatterCount == 8)
+        #expect(report.silentLaneIndices.isEmpty)
+        #expect(report.hasCalibratedZeroBias == true)
         #expect(abs(report.effectiveMeanErrorMs - (-12.0)) < 0.5)
         // Hitting 12ms FAST at +2 -> recommends +14 (+12 adjustment)
         #expect(report.recommendedInGameTiming == 14)
         #expect(report.timingDelta == 12)
         #expect(report.confidence == .high)
 
-        // Verify ML zero-bias solver recovers a hidden +6.0ms capture offset from FAST/SLOW boundary labels
-        let trueBias = 6.0
+        // Verify uncalibrated zero bias guard & silent-lane mismatch detection (e.g. DFJK vs DFKL where L3 has 0 hits)
+        let keysWithoutLane2 = keys.filter { $0.lane != 2 }
+        let mismatchReport = SyncEstimator.analyze(
+            arrivals: arrivals,
+            keyEvents: keysWithoutLane2,
+            currentInGameTiming: 0,
+            fallbackZeroBiasMs: nil,
+            expectedLaneCount: 4
+        )
+        #expect(mismatchReport.silentLaneIndices == [2])
+        #expect(mismatchReport.hasCalibratedZeroBias == false)
+        #expect(mismatchReport.confidence == .low)
+
+        // Verify ML zero-bias solver recovers a large +42.0ms ScreenCaptureKit + line offset from FAST/SLOW boundary labels
+        let trueBias = 42.0
         var hits: [MatchedNoteHit] = []
         for idx in 0..<120 {
-            // Spread raw errors from -60ms to +50ms; true game error = raw + trueBias
-            let raw = -60.0 + Double(idx) * (110.0 / 119.0)
+            // Spread raw errors from -100ms to +10ms; true game error = raw + trueBias (-58ms .. +52ms)
+            let raw = -100.0 + Double(idx) * (110.0 / 119.0)
             let gameErr = raw + trueBias
             let label: Int = gameErr < -41.67 ? -1 : (gameErr > 41.67 ? 1 : 0)
             hits.append(MatchedNoteHit(lane: idx % 4, arrivalTimeSec: Double(idx), pressTimeSec: Double(idx) + raw / 1000.0, rawErrorMs: raw, gameLabel: label))

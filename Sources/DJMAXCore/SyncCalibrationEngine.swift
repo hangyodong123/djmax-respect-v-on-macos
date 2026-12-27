@@ -102,6 +102,8 @@ public struct SyncAnalysisReport: Sendable, Equatable {
     public let captureZeroBiasMs: Double
     /// Whether `captureZeroBiasMs` was freshly locked from real in-game FAST/SLOW labels in this session.
     public let zeroBiasLockedFromLabels: Bool
+    /// Whether `captureZeroBiasMs` is calibrated (either freshly from FAST/SLOW labels or from a previously locked baseline).
+    public let hasCalibratedZeroBias: Bool
     /// Final game-aligned mean error in ms (`rawTrimmedMeanErrorMs + captureZeroBiasMs`). Negative = FAST, Positive = SLOW.
     public let effectiveMeanErrorMs: Double
     /// Standard deviation of timing error (ms).
@@ -110,6 +112,10 @@ public struct SyncAnalysisReport: Sendable, Equatable {
     public let robustJitterMs: Double
     /// Per-lane game-aligned mean error (ms).
     public let perLaneMeanMs: [Int: Double]
+    /// Per-lane matched note counts (helps detect unmapped/mismatched lane keys like DFKL vs DFJK!).
+    public let perLaneMatchCounts: [Int: Int]
+    /// Lanes that had zero matched notes while other lanes were actively played.
+    public let silentLaneIndices: [Int]
     /// 5ms histogram bins from `-50ms` to `+50ms`.
     public let histogram: [TimingHistogramBin]
 
@@ -415,8 +421,9 @@ public enum SyncEstimator {
         keyEvents: [LaneKeyPressEvent],
         gameLabels: [GameJudgmentLabelEvent] = [],
         currentInGameTiming: Int,
-        fallbackZeroBiasMs: Double = 0.0,
-        matchWindowMs: Double = 110.0,
+        fallbackZeroBiasMs: Double? = nil,
+        expectedLaneCount: Int? = nil,
+        matchWindowMs: Double = 130.0,
         chatterThresholdMs: Double = 25.0
     ) -> SyncAnalysisReport {
         // 1. Filter key-downs & count chatter (< 25ms bounce after key-up on same lane)
@@ -445,11 +452,10 @@ public enum SyncEstimator {
             arrivalsByLane[a.lane, default: []].append(a)
         }
 
-        let sortedLabels = gameLabels.sorted(by: { $0.timestampSec < $1.timestampSec })
-        var usedLabelIndices = Set<Int>()
-        var hits: [MatchedNoteHit] = []
+        var rawHits: [(lane: Int, arrivalTimeSec: Double, pressTimeSec: Double, rawErrorMs: Double, gameLabel: Int)] = []
 
-        for (lane, laneArrivals) in arrivalsByLane {
+        for lane in arrivalsByLane.keys.sorted() {
+            let laneArrivals = arrivalsByLane[lane] ?? []
             let presses = keyDownsByLane[lane] ?? []
             var usedPressIndices = Set<Int>()
             for arr in laneArrivals {
@@ -467,27 +473,46 @@ public enum SyncEstimator {
                     usedPressIndices.insert(pi)
                     let tPress = presses[pi]
                     let rawMs = (tPress - arr.arrivalTimeSec) * 1000.0
-
-                    // Attach any Vision FAST/SLOW label appearing 0..180ms after this key press
-                    var labelVal = 0
-                    for (li, lbl) in sortedLabels.enumerated() where !usedLabelIndices.contains(li) {
-                        let dtMs = (lbl.timestampSec - tPress) * 1000.0
-                        if dtMs >= -20.0 && dtMs <= 200.0 {
-                            labelVal = lbl.isFast ? -1 : 1
-                            usedLabelIndices.insert(li)
-                            break
-                        }
-                    }
-
-                    hits.append(MatchedNoteHit(
-                        lane: lane,
-                        arrivalTimeSec: arr.arrivalTimeSec,
-                        pressTimeSec: tPress,
-                        rawErrorMs: rawMs,
-                        gameLabel: labelVal
-                    ))
+                    rawHits.append((lane: lane, arrivalTimeSec: arr.arrivalTimeSec, pressTimeSec: tPress, rawErrorMs: rawMs, gameLabel: 0))
                 }
             }
+        }
+
+        // Pair Vision FAST/SLOW labels globally across all lanes to the most plausible triggering hit
+        // (most negative rawErrorMs for FAST, most positive rawErrorMs for SLOW within 0..260ms before label appearance).
+        let sortedLabels = gameLabels.sorted(by: { $0.timestampSec < $1.timestampSec })
+        for lbl in sortedLabels {
+            var candidateIdx: Int?
+            var bestExtreme = lbl.isFast ? Double.greatestFiniteMagnitude : -Double.greatestFiniteMagnitude
+            for idx in rawHits.indices where rawHits[idx].gameLabel == 0 {
+                let dtMs = (lbl.timestampSec - rawHits[idx].pressTimeSec) * 1000.0
+                guard dtMs >= -15.0 && dtMs <= 260.0 else { continue }
+                let err = rawHits[idx].rawErrorMs
+                if lbl.isFast {
+                    if err < bestExtreme {
+                        bestExtreme = err
+                        candidateIdx = idx
+                    }
+                } else {
+                    if err > bestExtreme {
+                        bestExtreme = err
+                        candidateIdx = idx
+                    }
+                }
+            }
+            if let ci = candidateIdx {
+                rawHits[ci].gameLabel = lbl.isFast ? -1 : 1
+            }
+        }
+
+        let hits = rawHits.map {
+            MatchedNoteHit(
+                lane: $0.lane,
+                arrivalTimeSec: $0.arrivalTimeSec,
+                pressTimeSec: $0.pressTimeSec,
+                rawErrorMs: $0.rawErrorMs,
+                gameLabel: $0.gameLabel
+            )
         }
 
         let fastLabels = gameLabels.filter { $0.isFast }.count
@@ -503,12 +528,15 @@ public enum SyncEstimator {
                 observedSlowLabels: slowLabels,
                 rawMedianErrorMs: 0,
                 rawTrimmedMeanErrorMs: 0,
-                captureZeroBiasMs: fallbackZeroBiasMs,
+                captureZeroBiasMs: fallbackZeroBiasMs ?? 0.0,
                 zeroBiasLockedFromLabels: false,
+                hasCalibratedZeroBias: fallbackZeroBiasMs != nil,
                 effectiveMeanErrorMs: 0,
                 jitterSDMs: 0,
                 robustJitterMs: 0,
                 perLaneMeanMs: [:],
+                perLaneMatchCounts: [:],
+                silentLaneIndices: [],
                 histogram: makeEmptyHistogram(),
                 currentInGameTiming: currentInGameTiming,
                 recommendedInGameTiming: currentInGameTiming,
@@ -516,7 +544,7 @@ public enum SyncEstimator {
                 currentMax100RatioPct: 0,
                 projectedMax100RatioPct: 0,
                 confidence: .low,
-                diagnosisText: "매칭된 노트가 없습니다. 기어 영역/판정선 위치와 키 설정이 게임과 일치하는지 확인해 주세요."
+                diagnosisText: "매칭된 노트가 없습니다. 기어 영역/판정선 위치와 레인 키 설정(예: D F J K / D F K L)이 실제 게임과 같은지 확인해 주세요."
             )
         }
 
@@ -530,8 +558,9 @@ public enum SyncEstimator {
         let solvedBias: Double? = (labeledHits.count >= 3 && hits.count >= 20)
             ? solveCaptureZeroBiasML(hits: hits, halfWindowMs: normalMax100HalfWindowMs)
             : nil
-        let effectiveBias = solvedBias ?? fallbackZeroBiasMs
+        let effectiveBias = solvedBias ?? fallbackZeroBiasMs ?? 0.0
         let biasLocked = solvedBias != nil
+        let hasCalibratedBias = (solvedBias != nil) || (fallbackZeroBiasMs != nil)
 
         let alignedErrors = rawErrors.map { $0 + effectiveBias }
         let sortedAligned = alignedErrors.sorted()
@@ -541,15 +570,21 @@ public enum SyncEstimator {
         let q75 = percentile(sortedAligned, 0.75)
         let robustJitter = (q75 - q25) / 1.3489795
 
-        // Per-lane mean
+        // Per-lane mean & silent-lane check (catches DFKL vs DFJK key mismatch immediately!)
         var laneBuckets: [Int: [Double]] = [:]
         for h in hits {
             laneBuckets[h.lane, default: []].append(h.rawErrorMs + effectiveBias)
         }
         var perLaneMean: [Int: Double] = [:]
+        var perLaneCounts: [Int: Int] = [:]
         for (lane, vals) in laneBuckets {
             perLaneMean[lane] = trimmedMean(vals.sorted(), trimFraction: 0.10)
+            perLaneCounts[lane] = vals.count
         }
+        let inferredLanes = expectedLaneCount ?? ((arrivals.map(\.lane).max() ?? 3) + 1)
+        let silentLanes: [Int] = (hits.count >= 40)
+            ? (0..<inferredLanes).filter { (perLaneCounts[$0] ?? 0) == 0 && (arrivalsByLane[$0]?.count ?? 0) >= 5 }
+            : []
 
         // Recommendation: 1 DJMAX step = 1 ms. Negative error (FAST) -> increase (+) timing.
         let delta = Int((-effectiveMean).rounded())
@@ -562,7 +597,13 @@ public enum SyncEstimator {
         let projPct = (Double(projInWin) / Double(alignedErrors.count)) * 100.0
 
         let confidence: SyncConfidenceLevel = {
-            if hits.count >= 120 && robustJitter <= 18.0 {
+            if !silentLanes.isEmpty {
+                return .low
+            }
+            if !hasCalibratedBias && abs(effectiveMean) >= 22.0 {
+                return .low
+            }
+            if hits.count >= 120 && robustJitter <= 18.0 && hasCalibratedBias {
                 return .high
             } else if hits.count >= 40 && robustJitter <= 28.0 {
                 return .medium
@@ -571,6 +612,17 @@ public enum SyncEstimator {
         }()
 
         let diagnosis: String = {
+            if !silentLanes.isEmpty {
+                let laneStr = silentLanes.map { "L\($0 + 1)" }.joined(separator: ", ")
+                return "키 설정 불일치 감지: \(laneStr) 레인에서 키 입력이 0회였습니다. 인게임 키 배열(예: D F K L)과 아래 '레인 키' 설정을 똑같이 맞춘 뒤 다시 측정해 주세요."
+            }
+            if !hasCalibratedBias {
+                return String(
+                    format: "FAST/SLOW 글자가 충분히 감지되지 않아(%d회) 화면 캡처 지연 오차가 아직 보정되지 않았습니다(원시 오차 %+.1fms). 인게임에서 FAST/SLOW 표시를 켠 상태로 1곡 더 치거나, 지금 판정이 잘 맞는 상태라면 위 '현재 상태를 기준(0ms)으로 잠그기'를 1회 눌러 캡처 지연을 고정해 주세요.",
+                    labeledHits.count,
+                    rawTrimmedMean
+                )
+            }
             if confidence == .low {
                 return "표본이 적거나(\(hits.count)개) 흔들림이 큽니다(±\(String(format: "%.1f", robustJitter))ms). 기어 박스와 판정선 위치를 한 번 더 확인한 뒤 1곡을 끝까지 쳐 주세요."
             }
@@ -604,10 +656,13 @@ public enum SyncEstimator {
             rawTrimmedMeanErrorMs: rawTrimmedMean,
             captureZeroBiasMs: effectiveBias,
             zeroBiasLockedFromLabels: biasLocked,
+            hasCalibratedZeroBias: hasCalibratedBias,
             effectiveMeanErrorMs: effectiveMean,
             jitterSDMs: sd,
             robustJitterMs: robustJitter,
             perLaneMeanMs: perLaneMean,
+            perLaneMatchCounts: perLaneCounts,
+            silentLaneIndices: silentLanes,
             histogram: buildHistogram(alignedErrors),
             currentInGameTiming: currentInGameTiming,
             recommendedInGameTiming: recommended,
@@ -619,7 +674,7 @@ public enum SyncEstimator {
         )
     }
 
-    /// Solves the capture-to-game clock offset `bias` (in `-25.0 ... +25.0` ms, `0.25ms` steps)
+    /// Solves the capture-to-game clock offset `bias` (in `-40.0 ... +90.0` ms, `0.25ms` steps)
     /// that maximizes log-likelihood against observed game FAST (`-1`) / SLOW (`+1`) boundary labels.
     public static func solveCaptureZeroBiasML(
         hits: [MatchedNoteHit],
@@ -631,15 +686,11 @@ public enum SyncEstimator {
         let sigma = 2.5
         let q = 0.75
         let r = 0.005
-        var bestBias = 0.0
-        var bestLL = -Double.greatestFiniteMagnitude
 
-        var k = -25.0
-        while k <= 25.0001 {
+        func logLikelihood(_ k: Double) -> Double {
             var ll = 0.0
             for h in hits {
                 let g = h.rawErrorMs + k
-                // Probability of hitting outside Normal window on FAST side (`g < -W`) or SLOW side (`g > +W`)
                 let pFast = normalCDF((-halfWindowMs - g) / sigma)
                 let pSlow = 1.0 - normalCDF((halfWindowMs - g) / sigma)
                 let pOut = min(0.999, pFast + pSlow)
@@ -651,11 +702,33 @@ public enum SyncEstimator {
                     ll += log(max(1e-9, 1.0 - q * pOut))
                 }
             }
+            return ll
+        }
+
+        // Coarse pass (1.0ms) over wide [-40, +90] ms range to handle 60/120fps capture lag cleanly
+        var bestBias = 0.0
+        var bestLL = -Double.greatestFiniteMagnitude
+        var k = -40.0
+        while k <= 90.0001 {
+            let ll = logLikelihood(k)
             if ll > bestLL {
                 bestLL = ll
                 bestBias = k
             }
-            k += 0.25
+            k += 1.0
+        }
+
+        // Fine pass (0.25ms) around coarse optimum
+        let lo = max(-40.0, bestBias - 2.0)
+        let hi = min(90.0, bestBias + 2.0)
+        var kf = lo
+        while kf <= hi + 0.0001 {
+            let ll = logLikelihood(kf)
+            if ll > bestLL {
+                bestLL = ll
+                bestBias = kf
+            }
+            kf += 0.25
         }
         return bestBias
     }

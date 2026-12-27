@@ -98,8 +98,11 @@ public struct SyncAnalysisReport: Sendable, Equatable {
     public let rawMedianErrorMs: Double
     /// 10%-trimmed mean raw visual timing error in ms.
     public let rawTrimmedMeanErrorMs: Double
-    /// Capture-to-game zero-point bias (ms) solved from FAST/SLOW cross-calibration (or existing profile bias).
+    /// Capture-to-game total alignment offset (ms) applied at `currentInGameTiming`.
     public let captureZeroBiasMs: Double
+    /// Hardware-only capture zero-bias normalized to `판정 타이밍 조절 = 0` (`captureZeroBiasMs - currentInGameTiming`),
+    /// invariant across changes to in-game judgment timing so re-testing at the new setting stays centered at 0ms.
+    public let captureZeroBiasAtTimingZeroMs: Double
     /// Whether `captureZeroBiasMs` was freshly locked from real in-game FAST/SLOW labels in this session.
     public let zeroBiasLockedFromLabels: Bool
     /// Whether `captureZeroBiasMs` is calibrated (either freshly from FAST/SLOW labels or from a previously locked baseline).
@@ -416,12 +419,13 @@ public enum SyncEstimator {
     public static let normalMax100HalfWindowMs: Double = 125.0 / 3.0
 
     /// Matches key-down events against note arrival events per lane and computes full sync statistics.
+    /// `fallbackZeroBiasAtTimingZeroMs` is the previously locked hardware capture bias at `판정 타이밍 조절 = 0`.
     public static func analyze(
         arrivals: [NoteArrivalEvent],
         keyEvents: [LaneKeyPressEvent],
         gameLabels: [GameJudgmentLabelEvent] = [],
         currentInGameTiming: Int,
-        fallbackZeroBiasMs: Double? = nil,
+        fallbackZeroBiasAtTimingZeroMs: Double? = nil,
         expectedLaneCount: Int? = nil,
         matchWindowMs: Double = 130.0,
         chatterThresholdMs: Double = 25.0
@@ -528,9 +532,10 @@ public enum SyncEstimator {
                 observedSlowLabels: slowLabels,
                 rawMedianErrorMs: 0,
                 rawTrimmedMeanErrorMs: 0,
-                captureZeroBiasMs: fallbackZeroBiasMs ?? 0.0,
+                captureZeroBiasMs: fallbackZeroBiasAtTimingZeroMs.map { $0 + Double(currentInGameTiming) } ?? 0.0,
+                captureZeroBiasAtTimingZeroMs: fallbackZeroBiasAtTimingZeroMs ?? 0.0,
                 zeroBiasLockedFromLabels: false,
-                hasCalibratedZeroBias: fallbackZeroBiasMs != nil,
+                hasCalibratedZeroBias: fallbackZeroBiasAtTimingZeroMs != nil,
                 effectiveMeanErrorMs: 0,
                 jitterSDMs: 0,
                 robustJitterMs: 0,
@@ -553,14 +558,29 @@ public enum SyncEstimator {
         let rawMedian = percentile(sortedRaw, 0.5)
         let rawTrimmedMean = trimmedMean(sortedRaw, trimFraction: 0.10)
 
-        // 3. Solve game-locked capture zero-bias if sufficient Vision FAST/SLOW labels were paired
+        // 3. Solve game-locked capture zero-bias if sufficient Vision FAST/SLOW labels were paired.
+        // Because `판정 타이밍 조절 (T)` shifts DJMAX's internal judgment window without moving visual notes,
+        // a freshly solved total offset `K` satisfies `K = B_0 + T`, so hardware-only `B_0 = K - T`.
+        // When reusing a previously locked `B_0` at a new `T` (e.g. after applying recommended timing when FAST/SLOW drops to 0),
+        // total offset is `B_0 + T` so re-measuring at the recommended timing cleanly reports ~0ms!
         let labeledHits = hits.filter { $0.gameLabel != 0 }
         let solvedBias: Double? = (labeledHits.count >= 3 && hits.count >= 20)
             ? solveCaptureZeroBiasML(hits: hits, halfWindowMs: normalMax100HalfWindowMs)
             : nil
-        let effectiveBias = solvedBias ?? fallbackZeroBiasMs ?? 0.0
+        let effectiveBias: Double
+        let biasAtTimingZero: Double
+        if let solved = solvedBias {
+            effectiveBias = solved
+            biasAtTimingZero = solved - Double(currentInGameTiming)
+        } else if let b0 = fallbackZeroBiasAtTimingZeroMs {
+            effectiveBias = b0 + Double(currentInGameTiming)
+            biasAtTimingZero = b0
+        } else {
+            effectiveBias = 0.0
+            biasAtTimingZero = 0.0
+        }
         let biasLocked = solvedBias != nil
-        let hasCalibratedBias = (solvedBias != nil) || (fallbackZeroBiasMs != nil)
+        let hasCalibratedBias = (solvedBias != nil) || (fallbackZeroBiasAtTimingZeroMs != nil)
 
         let alignedErrors = rawErrors.map { $0 + effectiveBias }
         let sortedAligned = alignedErrors.sorted()
@@ -655,6 +675,7 @@ public enum SyncEstimator {
             rawMedianErrorMs: rawMedian,
             rawTrimmedMeanErrorMs: rawTrimmedMean,
             captureZeroBiasMs: effectiveBias,
+            captureZeroBiasAtTimingZeroMs: biasAtTimingZero,
             zeroBiasLockedFromLabels: biasLocked,
             hasCalibratedZeroBias: hasCalibratedBias,
             effectiveMeanErrorMs: effectiveMean,

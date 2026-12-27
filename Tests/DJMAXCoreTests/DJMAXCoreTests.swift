@@ -584,7 +584,7 @@ struct DJMAXCoreTests {
             arrivals: arrivals,
             keyEvents: keys,
             currentInGameTiming: 2,
-            fallbackZeroBiasMs: 0.0,
+            fallbackZeroBiasAtTimingZeroMs: -2.0,
             expectedLaneCount: 4
         )
         #expect(report.matchedNotes == 160)
@@ -597,13 +597,26 @@ struct DJMAXCoreTests {
         #expect(report.timingDelta == 12)
         #expect(report.confidence == .high)
 
+        // Re-testing after user applies recommended +14 (visual rawError unchanged at -12ms, 0 FAST/SLOW labels):
+        // B_0 = -2.0 + T(+14) = +12.0 -> effectiveMean = -12.0 + 12.0 = 0.0ms -> keeps +14 (delta == 0)!
+        let verifiedCentered = SyncEstimator.analyze(
+            arrivals: arrivals,
+            keyEvents: keys,
+            currentInGameTiming: 14,
+            fallbackZeroBiasAtTimingZeroMs: report.captureZeroBiasAtTimingZeroMs,
+            expectedLaneCount: 4
+        )
+        #expect(abs(verifiedCentered.effectiveMeanErrorMs) < 0.5)
+        #expect(verifiedCentered.recommendedInGameTiming == 14)
+        #expect(verifiedCentered.timingDelta == 0)
+
         // Verify uncalibrated zero bias guard & silent-lane mismatch detection (e.g. DFJK vs DFKL where L3 has 0 hits)
         let keysWithoutLane2 = keys.filter { $0.lane != 2 }
         let mismatchReport = SyncEstimator.analyze(
             arrivals: arrivals,
             keyEvents: keysWithoutLane2,
             currentInGameTiming: 0,
-            fallbackZeroBiasMs: nil,
+            fallbackZeroBiasAtTimingZeroMs: nil,
             expectedLaneCount: 4
         )
         #expect(mismatchReport.silentLaneIndices == [2])

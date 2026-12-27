@@ -178,11 +178,12 @@ final class SyncCalibratorViewModel: ObservableObject {
             errorMessage = "모든 레인에 충분한 노트가 매칭된 뒤 기준 영점을 잠글 수 있습니다."
             return
         }
-        let bias = -report.rawTrimmedMeanErrorMs
-        layout.calibratedCaptureZeroBiasMs = bias
+        // Store hardware-only capture bias normalized to `판정 타이밍 조절 = 0` (`B_0 = -rawMean - T`)
+        let biasAtZero = -report.rawTrimmedMeanErrorMs - Double(report.currentInGameTiming)
+        layout.calibratedCaptureZeroBiasMs = biasAtZero
         saveLayout()
         errorMessage = nil
-        statusMessage = String(format: "현재 플레이의 캡처 지연 오차(%+.1fms)를 기준(0ms)으로 고정했습니다. 이제부터 측정되는 오차가 실제 인게임 영점 차이입니다.", bias)
+        statusMessage = String(format: "현재 플레이의 캡처 지연(기준0 환산 %+.1fms)을 고정했습니다. 이제 인게임 판정 값을 바꿔 다시 측정해도 정확히 반영됩니다.", biasAtZero)
     }
 
     func clearZeroBaseline() {
@@ -226,20 +227,20 @@ final class SyncCalibratorViewModel: ObservableObject {
         guard isMeasuring else { return }
         statusMessage = "수집된 노트 도달 시각과 키 입력 타임스탬프를 분석 중..."
         let timing = currentInGameTiming
-        let fallbackBias: Double? = layout.calibratedCaptureZeroBiasMs
+        let fallbackBiasAtZero: Double? = layout.calibratedCaptureZeroBiasMs
             ?? existingProfileForCurrentDevice.flatMap { abs($0.captureZeroBiasMs) > 0.01 ? $0.captureZeroBiasMs : nil }
 
         Task { [weak self] in
             guard let self else { return }
             let report = await self.calibrator.stopAndAnalyze(
                 currentInGameTiming: timing,
-                fallbackZeroBiasMs: fallbackBias
+                fallbackZeroBiasAtTimingZeroMs: fallbackBiasAtZero
             )
             self.isMeasuring = false
             self.telemetry = nil
             self.lastReport = report
             if report.zeroBiasLockedFromLabels && report.silentLaneIndices.isEmpty {
-                self.layout.calibratedCaptureZeroBiasMs = report.captureZeroBiasMs
+                self.layout.calibratedCaptureZeroBiasMs = report.captureZeroBiasAtTimingZeroMs
                 self.saveLayout()
             }
             self.statusMessage = report.matchedNotes > 0
@@ -259,7 +260,7 @@ final class SyncCalibratorViewModel: ObservableObject {
             measuredAudioLatencyMs: currentEffectiveAudioLatencyMs,
             judgmentTiming: timing,
             noteOutputTimingMs: 0,
-            captureZeroBiasMs: report?.captureZeroBiasMs ?? existingProfileForCurrentDevice?.captureZeroBiasMs ?? 0.0,
+            captureZeroBiasMs: report?.captureZeroBiasAtTimingZeroMs ?? existingProfileForCurrentDevice?.captureZeroBiasMs ?? 0.0,
             lastMeasuredMeanMs: report?.effectiveMeanErrorMs ?? existingProfileForCurrentDevice?.lastMeasuredMeanMs,
             lastMeasuredJitterMs: report?.robustJitterMs ?? existingProfileForCurrentDevice?.lastMeasuredJitterMs,
             lastSampleCount: report?.matchedNotes ?? existingProfileForCurrentDevice?.lastSampleCount,

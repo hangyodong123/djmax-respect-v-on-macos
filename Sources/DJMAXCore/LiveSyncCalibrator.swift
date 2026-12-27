@@ -513,7 +513,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     /// Stops live capture cleanly and returns the full precision `SyncAnalysisReport`.
     public func stopAndAnalyze(
         currentInGameTiming: Int,
-        fallbackZeroBiasMs: Double? = nil
+        fallbackZeroBiasAtTimingZeroMs: Double? = nil
     ) async -> SyncAnalysisReport {
         stopTelemetryTimer()
         stopKeyEventTap()
@@ -546,7 +546,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             keyEvents: finalKeys,
             gameLabels: finalLabels,
             currentInGameTiming: currentInGameTiming,
-            fallbackZeroBiasMs: fallbackZeroBiasMs,
+            fallbackZeroBiasAtTimingZeroMs: fallbackZeroBiasAtTimingZeroMs,
             expectedLaneCount: laneCount
         )
     }
@@ -791,7 +791,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             }
             guard sawFast != sawSlow, let self else { return }
             self.stateLock.lock()
-            if self.isRunningSession && (timestampSec - self.lastVisionLabelSec >= 0.12) {
+            if self.isRunningSession && (timestampSec - self.lastVisionLabelSec >= 0.22) {
                 self.lastVisionLabelSec = timestampSec
                 self.gameLabels.append(GameJudgmentLabelEvent(timestampSec: timestampSec, isFast: sawFast))
             }

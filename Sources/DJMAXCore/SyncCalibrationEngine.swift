@@ -189,10 +189,14 @@ public final class LaneNoteTracker {
         let scanHeight = yBot - yTop
         guard scanHeight >= 20 else { return [] }
 
-        // Vertical half-bar offset used for local bar-contrast subtraction (~2.8% of gear span, clamped 6..40px for 1x/2x Retina).
-        let halfBar = max(6, min(40, Int((gearSpan * 0.028).rounded())))
-        let padTop = max(0, yTop - halfBar)
-        let padBot = min(height - 1, yBot + halfBar)
+        // Wide local background offset strictly larger than a full tap-note height (~5.8% of gear span, 14..52px).
+        // Ensures multi-stripe / gradient / blue note skins (e.g. Blue Sky) stay ONE contiguous object
+        // instead of splitting into top-rim vs center peaks, while canceling uniform & gradient key beams!
+        let wideOff = max(14, min(52, Int((gearSpan * 0.058).rounded())))
+        let minTapHeightPx = max(3, Int((gearSpan * 0.010).rounded()))
+        let maxTapHeightPx = max(24, Int((gearSpan * 0.115).rounded()))
+        let padTop = max(0, yTop - wideOff)
+        let padBot = min(height - 1, yBot + wideOff)
         let padLen = padBot - padTop + 1
 
         var emitted: [NoteArrivalEvent] = []
@@ -220,43 +224,63 @@ public final class LaneNoteTracker {
                 rowLum[r] = cnt > 0 ? Double(sum) / Double(cnt) : 0
             }
 
-            // 2. Detect sharp bright horizontal bar peaks (cancels uniform key beams & smooth BGA).
-            //    Compute exact weighted vertical centroid across each contiguous bar so flat-topped notes
-            //    yield sub-pixel true center coordinates (zero top-edge bias!).
+            // 2. Detect contiguous note bodies above local background and compute their UNWEIGHTED geometric
+            //    midpoint with sub-pixel edge interpolation. This yields identical 0.0px-bias centers for
+            //    solid white notes, multi-stripe blue notes, and gradient skins alike!
             var peaks: [Double] = []
-            let minContrast = 38.0
-            let minAbsoluteLum = 75.0
-            let minPeakSpacing = Double(max(halfBar * 2, 16))
+            let minExcess = 42.0
+            let minAbsoluteLum = 65.0
+            let minPeakSpacing = Double(max(minTapHeightPx * 2, 14))
 
-            var runWeightSum = 0.0
-            var runWeightedYSum = 0.0
             var runStartY = -1
+            var runStartThresh = 0.0
+            var lastThresh = 0.0
+
             for y in yTop..<yBot {
                 let idx = y - padTop
-                let upIdx = max(0, idx - halfBar)
-                let dnIdx = min(padLen - 1, idx + halfBar)
-                let center = rowLum[idx]
-                let above = rowLum[upIdx]
-                let below = rowLum[dnIdx]
-                let avgSide = 0.5 * (above + below)
-                let contrast = center - avgSide
-                let edgeDrop = center - min(above, below)
+                let upIdx = max(0, idx - wideOff)
+                let dnIdx = min(padLen - 1, idx + wideOff)
+                let lum = rowLum[idx]
+                let localBg = min(rowLum[upIdx], rowLum[dnIdx])
+                let thresh = max(minAbsoluteLum, localBg + minExcess)
 
-                if center >= minAbsoluteLum && contrast >= minContrast && edgeDrop >= minContrast * 1.15 {
-                    if runStartY < 0 { runStartY = y }
-                    let w = max(1.0, contrast)
-                    runWeightSum += w
-                    runWeightedYSum += Double(y) * w
-                } else if runWeightSum > 0 {
-                    // Ignore bars clipped by the top edge (`yTop`) so partial bars never bias centroid Y
-                    if runStartY > yTop {
-                        let centroidY = runWeightedYSum / runWeightSum
-                        if peaks.last.map({ centroidY - $0 >= minPeakSpacing }) ?? true {
-                            peaks.append(centroidY)
+                if lum >= thresh {
+                    if runStartY < 0 {
+                        runStartY = y
+                        runStartThresh = thresh
+                    }
+                    lastThresh = thresh
+                } else if runStartY >= 0 {
+                    let runEndY = y - 1
+                    let runH = runEndY - runStartY + 1
+                    // Ignore bars clipped by top edge (`yTop`) or overly tall long-note bodies (`> maxTapHeightPx`)
+                    if runStartY > yTop && runH >= minTapHeightPx && runH <= maxTapHeightPx {
+                        // Sub-pixel edge interpolation on top and bottom crossings
+                        var topEdge = Double(runStartY)
+                        let sIdx = runStartY - padTop
+                        if sIdx > 0 {
+                            let lIn = rowLum[sIdx]
+                            let lOut = rowLum[sIdx - 1]
+                            if lIn > lOut {
+                                let frac = max(0.0, min(1.0, (lIn - runStartThresh) / (lIn - lOut)))
+                                topEdge = Double(runStartY) - frac
+                            }
+                        }
+                        var botEdge = Double(runEndY)
+                        let eIdx = runEndY - padTop
+                        if eIdx + 1 < padLen {
+                            let lIn = rowLum[eIdx]
+                            let lOut = rowLum[eIdx + 1]
+                            if lIn > lOut {
+                                let frac = max(0.0, min(1.0, (lIn - lastThresh) / (lIn - lOut)))
+                                botEdge = Double(runEndY) + frac
+                            }
+                        }
+                        let midY = 0.5 * (topEdge + botEdge)
+                        if peaks.last.map({ midY - $0 >= minPeakSpacing }) ?? true {
+                            peaks.append(midY)
                         }
                     }
-                    runWeightSum = 0
-                    runWeightedYSum = 0
                     runStartY = -1
                 }
             }
@@ -319,7 +343,7 @@ public final class LaneNoteTracker {
             var remaining: [ActiveTrack] = []
             for tr in activeTracks[lane] {
                 let stale = (timestampSec - tr.lastSeenTime) > 0.055
-                let nearExit = tr.lastY >= Double(yBot) - Double(halfBar) * 1.2
+                let nearExit = tr.lastY >= Double(yBot) - Double(wideOff) * 0.7
                 if stale || (nearExit && tr.samples.count >= 4) {
                     if let arrival = finalizeTrack(tr, lane: lane, judgeYPx: Double(judgeYPx), gearSpan: gearSpan) {
                         emitted.append(arrival)

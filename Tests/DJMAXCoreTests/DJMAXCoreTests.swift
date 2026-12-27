@@ -522,17 +522,28 @@ struct DJMAXCoreTests {
                 }
             }
 
-            // Lane 1 falling note bar centered at exact y(t) = judgeY - speed * (trueArrivalSec - t)
+            // Lane 0: asymmetric bright white note (brighter bottom half like Blue Sky white note, height 21px)
             let noteY = judgeY - speedPxPerSec * (trueArrivalSec - t)
+            let lane0X0 = Int(Double(w) * (0.25 + 0.5 * 0.0 / 4.0)) + 4
+            let lane0X1 = Int(Double(w) * (0.25 + 0.5 * 1.0 / 4.0)) - 4
+            // Lane 1: 3-stripe darker blue note (bright top/mid/bottom rims with lum=90 interior, exact Blue Sky blue profile!)
             let lane1X0 = Int(Double(w) * (0.25 + 0.5 * 1.0 / 4.0)) + 4
             let lane1X1 = Int(Double(w) * (0.25 + 0.5 * 2.0 / 4.0)) - 4
-            let yLo = max(0, Int((noteY - 6.0).rounded()))
-            let yHi = min(h - 1, Int((noteY + 6.0).rounded()))
+            let yLo = max(0, Int((noteY - 10.0).rounded()))
+            let yHi = min(h - 1, Int((noteY + 10.0).rounded()))
             if yLo <= yHi {
                 for y in yLo...yHi {
+                    let dy = Double(y) - noteY
+                    let whiteLum: UInt8 = dy > 2.0 ? 250 : 195
+                    for x in lane0X0..<lane0X1 {
+                        let off = y * bpr + x * 4
+                        buffer[off] = whiteLum; buffer[off + 1] = whiteLum; buffer[off + 2] = whiteLum; buffer[off + 3] = 255
+                    }
+                    let isRimOrCenter = abs(dy) >= 8.0 || abs(dy) <= 1.5
+                    let blueLum: UInt8 = isRimOrCenter ? 175 : 90
                     for x in lane1X0..<lane1X1 {
                         let off = y * bpr + x * 4
-                        buffer[off] = 255; buffer[off + 1] = 230; buffer[off + 2] = 180; buffer[off + 3] = 255
+                        buffer[off] = 240; buffer[off + 1] = blueLum; buffer[off + 2] = 55; buffer[off + 3] = 255
                     }
                 }
             }
@@ -548,13 +559,17 @@ struct DJMAXCoreTests {
             }
         }
 
-        // Only Lane 1 real note detected (zero false triggers on Lane 2 key beam!)
-        #expect(emitted.count == 1)
-        #expect(emitted.first?.lane == 1)
-        if let arr = emitted.first {
-            let errMs = abs(arr.arrivalTimeSec - trueArrivalSec) * 1000.0
-            #expect(errMs < 1.5)
-            #expect(abs(arr.scrollSpeedPxPerSec - speedPxPerSec) < 25.0)
+        // Both Lane 0 (white) and Lane 1 (3-stripe blue) detected with ZERO false triggers on Lane 2 key beam,
+        // and white vs blue chord arrival agreement must be < 0.8ms (fixes 15ms Blue Sky skin split!)
+        #expect(emitted.count == 2)
+        let arr0 = emitted.first(where: { $0.lane == 0 })
+        let arr1 = emitted.first(where: { $0.lane == 1 })
+        #expect(arr0 != nil && arr1 != nil)
+        if let arr0, let arr1 {
+            #expect(abs(arr0.arrivalTimeSec - trueArrivalSec) * 1000.0 < 1.5)
+            #expect(abs(arr1.arrivalTimeSec - trueArrivalSec) * 1000.0 < 1.5)
+            #expect(abs(arr0.arrivalTimeSec - arr1.arrivalTimeSec) * 1000.0 < 0.8)
+            #expect(abs(arr1.scrollSpeedPxPerSec - speedPxPerSec) < 25.0)
         }
     }
 

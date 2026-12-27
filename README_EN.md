@@ -2,9 +2,11 @@
 
 # DJMAX Mac Launcher
 
-![DJMAX Mac Launcher Main Screen](docs/img/launcher-main.png)
+| Main Launcher Window | Built-in 120fps Precision Sync Calibrator |
+|---|---|
+| ![DJMAX Mac Launcher Main Screen](docs/img/launcher-main.png) | ![Precision Sync Calibrator Report](docs/img/sync-calibrator-result.png) |
 
-A free, open-source dedicated launcher built to play [DJMAX RESPECT V](https://store.steampowered.com/app/960170/DJMAX_RESPECT_V/) smoothly on Apple Silicon Macs (M1 to M4) with low-latency audio, stable 240fps frame pacing, and consistent rhythm-game judgment.
+A free, open-source dedicated launcher built to play [DJMAX RESPECT V](https://store.steampowered.com/app/960170/DJMAX_RESPECT_V/) smoothly on Apple Silicon Macs (M1 to M4) with low-latency audio, stable 240–400fps frame pacing, and consistent rhythm-game judgment.
 
 > [!IMPORTANT]
 > Launches strictly through the official Steam client. Game binaries and anti-cheat modules are never modified. Only macOS host settings and the open-source compatibility stack (`Wine`, `DXMT`, `MacCoreASIO`) are optimized.
@@ -26,26 +28,43 @@ General tools like CrossOver, Sikarugir, or Parallels can boot DJMAX, but rhythm
 
 ## Real Gameplay Verification
 
-Tested during continuous real-world play on Apple Silicon:
+Tested extensively on Apple Silicon across both the built-in MacBook setup and an external 165Hz monitor + wired earphones desk setup:
 
 ![Real macOS In-Game Gameplay Demo](docs/img/gameplay-demo.gif)
 
-| Cross Destiny (feat. Moreen) (4B SC 5) | Tok! Tok! Tok! (Lena) (4B SC 4) |
+| Cross Destiny (feat. Moreen) (4B SC 5) | BORDERLINE (4B SC 7) |
 |---|---|
-| ![Cross Destiny 4B SC 100.00% PERFECT PLAY](docs/img/result-cross-destiny-pp.jpg) | ![Tok! Tok! Tok! 4B SC 99.98% MAX COMBO](docs/img/ingame-result-9998.jpg) |
+| ![Cross Destiny 4B SC 5 100.00% PERFECT PLAY](docs/img/result-cross-destiny-pp.jpg) | ![BORDERLINE 4B SC 7 99.99% MAX COMBO](docs/img/result-borderline.jpg) |
 
-| Cattleya (4B SC 13) | Eternal Devotion (4B SC 12) |
+| Aria (feat. DIEIN) (4B SC 10) | To. Jealousy (feat. uyu) (4B SC 9) |
 |---|---|
-| ![Cattleya 4B SC 13 99.29% MAX COMBO](docs/img/result-cattleya.jpg) | ![Eternal Devotion 4B SC 12 99.57% MAX COMBO](docs/img/result-eternal-devotion.jpg) |
+| ![Aria 4B SC 10 99.97% MAX COMBO](docs/img/result-aria.jpg) | ![To. Jealousy 4B SC 9 99.95% MAX COMBO](docs/img/result-to-jealousy.jpg) |
 
-| Eternalize (4B SC 10) | Sync-Holic (feat. VOYOON) (4B SC 8) |
+| Eternalize (4B SC 10) | PARALLAX TRACE (feat. H1AH) (4B SC 12) |
 |---|---|
-| ![Eternalize 4B SC 10 99.90% MAX COMBO](docs/img/result-eternalize.jpg) | ![Sync-Holic 4B SC 8 99.90% MAX COMBO](docs/img/result-sync-holic.jpg) |
+| ![Eternalize 4B SC 10 99.93% MAX COMBO](docs/img/result-eternalize.jpg) | ![PARALLAX TRACE 4B SC 12 99.75% MAX COMBO](docs/img/result-parallax-trace.jpg) |
 
 - **Verified Machine**: MacBook Pro (Apple M4 Pro, 48GB). Designed for all Apple Silicon Macs (`M1` to `M4`, `macOS 14.0+`); community reports on M1/M2/M3 are welcome via Issues.
-- **Launcher Settings**: Auto Optimal Mode (64 Samples audio, Unlimited refresh rate, Hide background apps, Do Not Disturb automation)
-- **In-Game Settings**: Windowed `1800 × 1013`, `240 fps` (internal render on 120Hz built-in ProMotion display), Anti-Aliasing `Off`, `MacCoreASIO 64`, Input Polling `1000`, `BGA OFF` (`BGA ON` also supported via Apple VideoToolbox hardware decoding), Judgment Timing `2`
-- **42-Minute Continuous Session (`BGA OFF`)**: Held **239.8 to 240.0 FPS** throughout active play with zero thermal throttling or perceptible frame drops. Also verified at ~`400 FPS` in `Direct` mode on an external 165Hz monitor (`Unlimited`).
+- **Built-In Setup (42-Min Continuous Benchmark)**: Built-in 120Hz ProMotion + Built-in Speakers (`18.0ms`) + External Keyboard held **239.8 to 240.0 FPS** (`Windowed 1800 × 1013`) with zero thermal throttling or frame drops.
+- **Desk Setup (External 165Hz + Wired Earphones)**: External 165Hz Monitor + 3.5mm Wired Earphones (`4.0ms`) + External Keyboard held **~400 FPS Direct** (`Unlimited`, frame interval p99 `3.79ms`).
+- **Sync Calibrator Validation (13,422 Notes)**: Switching from built-in speakers (`+2`) to wired earphones (`-14ms` lower audio latency) shifted judgment heavily FAST; the built-in calibrator converged cleanly to **`+20`** across 11 songs (`13,422` notes), lifting `Crazy` (`98.82% -> 99.87%`) and `Rush` (`99.34% -> 99.86%`) and enabling `BORDERLINE 99.99%` and `Cross Destiny 100.00% PERFECT PLAY`.
+
+---
+
+## Built-In Precision Sync Calibrator (Why We Built It)
+
+Initially, playing on the **MacBook built-in 120Hz display + built-in speakers (`18.0ms`) + external keyboard** felt dialed-in at in-game `Judgment Timing +2`. However, switching to an **external 165Hz monitor + 3.5mm wired earphones (`4.0ms`) + external keyboard** dropped audio delay by ~14ms and changed display pacing, causing constant FAST hits under the old setting.
+
+To eliminate guesswork whenever you swap earphones, DACs, speakers, or monitors, we built a **native zero-overlay 120fps Precision Sync Calibrator** directly into the launcher:
+
+- **Zero-Overlay 120fps Tracking**: Uses native `ScreenCaptureKit`, `CGEventTap`, and Apple `Vision` OCR without drawing any overlay over the game (keeping `Direct` scanout intact) to measure exact per-note `ms` offset and in-game `FAST`/`SLOW` ratios.
+- **Cumulative Convergence & Per-Device `1ms` Auto-Conversion**: Averages across 3 consecutive songs to cancel chart-to-chart variance, accumulates note-weighted multi-session history so one device converges to a single rock-solid number, and automatically converts CoreAudio hardware latency deltas (`1ms` per step) when you switch output devices.
+
+### How to Use (30-Second One-Time Setup)
+1. Click **Sync Calibrator** in the launcher header, grant macOS `Screen Recording` and `Input Monitoring` permissions once, and reopen the launcher.
+2. Pick your button mode and lane keys (e.g. `DFJK` / `DFKL`), then click **Capture Game Snapshot -> Auto-Detect Gear & Judgment Line** on a gameplay screen.
+3. Match the **Current DJMAX Timing** stepper to your in-game value, click **Start Precision Calibration**, play **3 different songs back-to-back**, and click **Stop & Analyze** (enable in-game `FAST/SLOW` display).
+4. Apply the recommended value in-game and save it as your device profile. (If you forgot to update the stepper before playing, you can adjust it directly on the result card for instant recalculation.)
 
 ---
 
@@ -95,17 +114,20 @@ cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
 
 ---
 
-## Recommended Settings
+## Recommended Settings (Built-In vs External Monitor + Wired Earphones)
 
-These settings delivered the cleanest timing and scrolling across 42 minutes of continuous play:
+Frame cap and Judgment Timing should be tailored to your display refresh rate and audio output latency:
 
-| Category | Recommended Setting | Notes |
+| Category | Built-In MacBook Setup (120Hz ProMotion + Built-In Speakers + External Keyboard) | Desk Setup (External 165Hz Monitor + Wired Earphones + External Keyboard) |
 |---|---|---|
-| **Launcher Mode** | `Auto Optimal (Recommended)` | Auto-configures 64 Samples (128 on fanless Air), Unlimited refresh cap, Hide background apps |
-| **DISPLAY (`F10`)** | `Windowed`, `1800 × 1013`, Anti-Aliasing `Off`, `240 fps` | Windowed is recommended (`240 fps` for lowest latency / `120 fps` for cooler temps or 60Hz Macs) |
-| **SOUND (`F10`)** | `[ASIO] DJMAX Mac CoreASIO`, Buffer `Min (64)` | Background sound `OFF`. Wired headphones or USB DAC recommended (built-in speakers also work) |
-| **CONTROL (`F10`)** | `Input Rate 1000 (1ms)`, Vibration `OFF` | Best balance for built-in and wired keyboards (`4000` adds heat without noticeable gain) |
-| **GAME (`F10`)** | `BGA OFF` (or `ON`), Opening Movie `OFF`, **Judgment Timing `2`**, Note Output `0ms` | Auto Pause on Focus Out `ON`. Fine-tune Judgment Timing (`2`) to match your speakers or DAC |
+| **Effective Audio Latency** | ~`18.0 ms` (`MacCoreASIO 64 Samples`) | ~`4.0 ms` (`MacCoreASIO 64 Samples`, ~14ms lower) |
+| **DISPLAY (`F10`)** | `Windowed`, `1800 × 1013`, Anti-Aliasing `Off`, **`240 fps`** | `Windowed`, Anti-Aliasing `Off`, **`Unlimited`** (~400 FPS Direct) |
+| **SOUND (`F10`)** | `[ASIO] DJMAX Mac CoreASIO`, Buffer `Min (64)`, Background Sound `OFF` | Same (`[ASIO] DJMAX Mac CoreASIO`, Buffer `Min (64)`) |
+| **CONTROL (`F10`)** | `Input Rate 1000 (1ms)`, Vibration `OFF` | Same (`Input Rate 1000 (1ms)`, Vibration `OFF`) |
+| **GAME (`F10`)** | `BGA OFF` (or `ON`), Opening Movie `OFF`, **Judgment Timing `+2`**, Note Output `0ms` | `BGA OFF` (or `ON`), Opening Movie `OFF`, **Judgment Timing `+20`**, Note Output `0ms` |
+
+> [!TIP]
+> The Judgment Timing values above (`+2` / `+20`) are real verified examples for those specific setups. Run one 3-song measurement in **Sync Calibrator** to dial in the exact number for your own speakers, earphones, DAC, and monitor.
 
 <details>
 <summary><b>📸 View Verified In-Game Settings Screenshots (DISPLAY / GAME / SOUND / CONTROL)</b></summary>
@@ -125,18 +147,6 @@ These settings delivered the cleanest timing and scrolling across 42 minutes of 
 ---
 
 ## Detailed Guides (Click to Expand)
-
-<details>
-<summary><b>🎯 Precision Sync Calibrator & Per-Device Auto-Converting Profiles</b></summary>
-
-<br>
-
-Built-in MacBook speakers and wired earphones differ by ~14ms in hardware audio latency. Click **Sync Calibrator** in the launcher header to dial in your exact zero-point without guesswork:
-
-- **In-Game Precision Measurement (No Overlay)**: Uses native `ScreenCaptureKit`, `CGEventTap`, and Apple `Vision` text recognition without drawing any window over the game (keeping `Direct` scanout intact) to measure per-note `ms` timing error and FAST/SLOW distribution, then recommends your exact in-game `Judgment Timing` value. (Requires one-time macOS `Screen Recording` and `Input Monitoring` permissions.)
-- **Per-Device Sync Profiles**: Saves your confirmed judgment timing per audio and display setup and automatically converts the hardware audio latency delta (`1ms` per step) whenever you switch between speakers, wired earphones, USB DACs, or external monitors.
-
-</details>
 
 <details>
 <summary><b>🍎 macOS Checklist & Focus Mode (Do Not Disturb) Automation</b></summary>

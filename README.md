@@ -2,7 +2,9 @@
 
 # DJMAX Mac Launcher
 
-![DJMAX Mac Launcher 메인 화면](docs/img/launcher-main.png)
+| 런처 메인 화면 | 내장 정밀 영점 조절기 (120fps 타점 분석) |
+|---|---|
+| ![DJMAX Mac Launcher 메인 화면](docs/img/launcher-main.png) | ![정밀 영점 조절기 분석 화면](docs/img/sync-calibrator-result.png) |
 
 Apple Silicon(M1~M4) 맥북에서 [DJMAX RESPECT V](https://store.steampowered.com/app/960170/DJMAX_RESPECT_V/)를 윈도우처럼 쾌적하게 플레이하기 위해 만든 무료 오픈소스 전용 런처입니다.
 
@@ -26,26 +28,43 @@ CrossOver, Sikarugir, Parallels 같은 범용 도구로도 디제이맥스를 �
 
 ## 실제 구동 및 플레이 검증
 
-Apple Silicon 맥북에서 직접 연속 플레이하며 검증한 결과입니다.
+Apple Silicon 맥북에서 내장 스피커 환경과 외장 165Hz 모니터 + 유선 이어폰 환경을 모두 직접 플레이하며 검증한 결과입니다.
 
 ![실제 맥북 인게임 플레이 데모](docs/img/gameplay-demo.gif)
 
-| Cross Destiny (feat. Moreen) (4B SC 5) | Tok! Tok! Tok! (Lena) (4B SC 4) |
+| Cross Destiny (feat. Moreen) (4B SC 5) | BORDERLINE (4B SC 7) |
 |---|---|
-| ![Cross Destiny 4B SC 100.00% PERFECT PLAY](docs/img/result-cross-destiny-pp.jpg) | ![Tok! Tok! Tok! 4B SC 99.98% MAX COMBO](docs/img/ingame-result-9998.jpg) |
+| ![Cross Destiny 4B SC 5 100.00% PERFECT PLAY](docs/img/result-cross-destiny-pp.jpg) | ![BORDERLINE 4B SC 7 99.99% MAX COMBO](docs/img/result-borderline.jpg) |
 
-| Cattleya (4B SC 13) | Eternal Devotion (4B SC 12) |
+| Aria (feat. DIEIN) (4B SC 10) | To. Jealousy (feat. uyu) (4B SC 9) |
 |---|---|
-| ![Cattleya 4B SC 13 99.29% MAX COMBO](docs/img/result-cattleya.jpg) | ![Eternal Devotion 4B SC 12 99.57% MAX COMBO](docs/img/result-eternal-devotion.jpg) |
+| ![Aria 4B SC 10 99.97% MAX COMBO](docs/img/result-aria.jpg) | ![To. Jealousy 4B SC 9 99.95% MAX COMBO](docs/img/result-to-jealousy.jpg) |
 
-| Eternalize (4B SC 10) | Sync-Holic (feat. VOYOON) (4B SC 8) |
+| Eternalize (4B SC 10) | PARALLAX TRACE (feat. H1AH) (4B SC 12) |
 |---|---|
-| ![Eternalize 4B SC 10 99.90% MAX COMBO](docs/img/result-eternalize.jpg) | ![Sync-Holic 4B SC 8 99.90% MAX COMBO](docs/img/result-sync-holic.jpg) |
+| ![Eternalize 4B SC 10 99.93% MAX COMBO](docs/img/result-eternalize.jpg) | ![PARALLAX TRACE 4B SC 12 99.75% MAX COMBO](docs/img/result-parallax-trace.jpg) |
 
 - **실측 검증 기기**: MacBook Pro (Apple M4 Pro, 48GB). M1 / M2 / M3 맥북도 동일한 Apple Silicon 구조(macOS 14+)를 지원하도록 설계되었으며, 기기별 실사용 피드백은 Issues로 받고 있습니다.
-- **런처 설정**: 자동 최적 모드 (오디오 64 Samples, 주사율 제한 없음, 다른 앱 창 숨기기, 방해 금지 모드 자동화)
-- **인게임 설정**: 창모드 1800 × 1013, 240 fps (120Hz 내장 화면 내부 렌더 기준), 계단현상 방지 Off, MacCoreASIO 64, 입력 확인 빈도 1000, BGA OFF (BGA ON 시 Apple VideoToolbox 하드웨어 가속 지원), 판정 타이밍 2
-- **42분 연속 플레이 측정 (BGA OFF 기준)**: 240 fps 게임 구간 내내 평균 **239.8 ~ 240.0 FPS**로 흔들림 없이 유지되었고, 게임 중 체감 끊김이나 장시간 발열 저하도 없었습니다. (외부 165Hz 모니터 + `Unlimited` 설정에서도 약 `400 FPS` 직결 구동을 추가 확인했습니다.)
+- **내장 환경 (42분 연속 측정)**: 내장 120Hz 화면 + 내장 스피커(`18.0ms`) + 외장 키보드 조합에서 `240 fps` 창모드 평균 **239.8 ~ 240.0 FPS** 유지, 체감 끊김 및 발열 저하 없음.
+- **데스크 환경 (외장 165Hz + 유선 이어폰)**: 외장 165Hz 모니터 + 3.5mm 유선 이어폰(`4.0ms`) + 외장 키보드 조합에서 `Unlimited` 창모드 약 **400 FPS Direct 직결**(프레임 간격 p99 `3.79ms`) 확인.
+- **정밀 영점 조절기 검증 (총 13,422노트)**: 내장 스피커(`+2`)에서 유선 이어폰(`4.0ms`, 약 14ms 단축)으로 옮길 때 발생한 FAST 쏠림을 내장 영점 조절기로 측정해 **+20**으로 수렴시켰으며, 적용 전후로 `Crazy` (`98.82% -> 99.87%`), `Rush` (`99.34% -> 99.86%`)부터 `BORDERLINE 99.99%`, `Cross Destiny 100.00% PERFECT PLAY`까지 안정적으로 기록했습니다.
+
+---
+
+## 내장 정밀 영점 조절기 (왜 만들었나요?)
+
+처음에는 **맥북 내장 화면(120Hz) + 맥북 내장 스피커(`18.0ms`) + 외장 키보드** 환경에서 인게임 `판정 타이밍 조절 +2`로 쾌적하게 플레이했습니다. 하지만 **외장 165Hz 모니터 + 3.5mm 유선 이어폰(`4.0ms`) + 외장 키보드** 환경으로 바꾸자 소리가 약 14ms 빨라지고 화면 주사율도 달라지면서, 기존 세팅으로는 계속 FAST 판정이 쏟아졌습니다.
+
+이처럼 출력 장치나 모니터를 바꿀 때마다 감으로 판정 숫자를 다시 찾는 스트레스를 없애기 위해 런처 안에 **정밀 영점 조절기**를 직접 내장했습니다.
+
+- **오버레이 없는 120fps 정밀 측정**: 게임 위에 창을 띄우지 않고(`Direct` 화면 직결 유지) 백그라운드에서 노트 도달 시각과 키 입력 시각(`ms`), 화면의 `FAST`/`SLOW` 비율을 함께 분석해 정확한 인게임 판정 숫자를 계산합니다.
+- **누적 수렴 및 장치별 1ms 자동 환산**: 서로 다른 3곡을 연속 측정해 곡별 채보 편차를 상쇄하고, 여러 번 측정할수록 노트 수 가중 평균으로 단 하나의 영점에 수렴합니다. 저장된 영점은 스피커/이어폰/DAC/모니터를 바꿀 때 CoreAudio 실측 지연 차이를 `1ms` 단위로 자동 환산해 추천합니다.
+
+### 사용 순서 (최초 1회 설정 30초)
+1. 런처 상단의 **영점 조절**을 열고 macOS 권한 2개(`화면 기록`, `입력 모니터링`)를 허용한 뒤 런처를 다시 엽니다.
+2. 기어 설정에서 본인 버튼 모드와 키 배열(예: `DFJK` / `DFKL`)을 고르고, 게임 플레이 화면에서 **게임 화면 스냅샷 가져오기 -> 기어 + 판정선 자동 감지**를 누릅니다.
+3. 상단 `현재 디맥 판정`을 실제 인게임 값에 맞춘 뒤 **정밀 영점 측정 시작**을 누르고, 서로 다른 **3곡을 연속 플레이**한 뒤 **측정 종료 및 영점 계산**을 누릅니다. (인게임 `FAST/SLOW 표시 ON` 권장)
+4. 추천된 값을 인게임에 적용하고 **영점 저장**을 누르면 끝납니다. (실수로 시작 전 판정값을 잘못 적었더라도 결과 화면에서 바로 고쳐 재계산할 수 있습니다.)
 
 ---
 
@@ -95,17 +114,20 @@ cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
 
 ---
 
-## 핵심 권장 세팅
+## 핵심 권장 세팅 (내장 환경 vs 외장 모니터 + 유선 이어폰)
 
-42분 연속 실전 플레이에서 가장 쾌적했던 조합입니다. 런처 우측 상단의 **인게임 권장 세팅** 버튼에서도 언제든 확인할 수 있습니다.
+사용 환경(모니터 주사율, 스피커 vs 유선 이어폰)에 따라 프레임 제한과 판정 타이밍을 다르게 맞추는 것이 핵심입니다.
 
-| 구분 | 권장 설정 | 비고 |
+| 구분 | 맥북 내장 환경 (내장 120Hz + 내장 스피커 + 외장 키보드) | 데스크 환경 (외장 165Hz 모니터 + 유선 이어폰 + 외장 키보드) |
 |---|---|---|
-| **런처 모드** | `자동 최적 모드 (권장)` | 오디오 64 Samples, 주사율 제한 없음, 다른 앱 창 숨기기 자동 적용 |
-| **DISPLAY (F10)** | `Windowed`, `1800 × 1013`, 계단현상 방지 `Off`, `240 fps` | 창모드 권장 (`240 fps` 가장 부드러움 / 발열을 줄이려면 `120 fps`) |
-| **SOUND (F10)** | `[ASIO] DJMAX Mac CoreASIO`, 오디오 버퍼 `최소(64)` | 백그라운드 소리 `OFF`. 유선 이어폰이나 오디오 인터페이스 우선 권장 (내장 스피커 가능) |
-| **CONTROL (F10)** | `입력 확인 빈도 1000 (1ms)`, 진동 `OFF` | 내장 및 유선 키보드 공통 권장 (`4000`은 체감 차이 대비 발열만 증가) |
-| **GAME (F10)** | `BGA OFF` (또는 `ON`), 오프닝 영상 `OFF`, **판정 타이밍 조절 `2`**, 노트 출력 타이밍 `0ms` | 포커스 아웃 자동 PAUSE `ON`. 판정 타이밍(`2`)은 사용 중인 스피커나 이어폰에 맞춰 미세 조정 |
+| **실효 오디오 지연** | 약 `18.0 ms` (`MacCoreASIO 64 Samples`) | 약 `4.0 ms` (`MacCoreASIO 64 Samples`, 약 14ms 단축) |
+| **DISPLAY (F10)** | `Windowed`, `1800 × 1013`, 계단현상 방지 `Off`, **`240 fps`** | `Windowed`, 계단현상 방지 `Off`, **`Unlimited`** (약 400 FPS 직결) |
+| **SOUND (F10)** | `[ASIO] DJMAX Mac CoreASIO`, 오디오 버퍼 `최소(64)`, 백그라운드 소리 `OFF` | 동일 (`[ASIO] DJMAX Mac CoreASIO`, 오디오 버퍼 `최소(64)`) |
+| **CONTROL (F10)** | `입력 확인 빈도 1000 (1ms)`, 진동 `OFF` | 동일 (`입력 확인 빈도 1000 (1ms)`, 진동 `OFF`) |
+| **GAME (F10)** | `BGA OFF` (또는 `ON`), 오프닝 영상 `OFF`, **판정 타이밍 조절 `+2`**, 노트 출력 `0ms` | `BGA OFF` (또는 `ON`), 오프닝 영상 `OFF`, **판정 타이밍 조절 `+20`**, 노트 출력 `0ms` |
+
+> [!TIP]
+> 위 판정 타이밍(`+2` / `+20`)은 실측 기준 예시이며, 사용 중인 이어폰이나 DAC, 모니터에 따라 달라집니다. 런처 상단 **영점 조절** 버튼으로 3곡만 측정하면 본인 장비의 정확한 숫자를 바로 찾을 수 있습니다.
 
 <details>
 <summary><b>📸 실제 쾌적 구동 인게임 세팅 스크린샷 보기 (DISPLAY / GAME / SOUND / CONTROL)</b></summary>
@@ -125,18 +147,6 @@ cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
 ---
 
 ## 상세 가이드 (클릭해서 펼치기)
-
-<details>
-<summary><b>🎯 정밀 영점 조절기 및 장치별 1ms 자동 환산 프로필 사용법</b></summary>
-
-<br>
-
-내장 스피커와 유선 이어폰은 출력 지연 차이가 약 14ms 이상 나기 때문에, 장치를 바꿀 때마다 판정 타이밍을 감으로 맞추기 어렵습니다. 런처 상단의 **영점 조절** 버튼을 열면 두 가지 기능을 바로 쓸 수 있습니다.
-
-- **실시간 인게임 영점 측정 (오버레이 없음)**: `ScreenCaptureKit`과 `CGEventTap`, Apple `Vision` 인식을 이용해 게임 화면 위에 별도 오버레이를 띄우지 않고(`Direct` 화면 직결 유지) 플레이 중 타점 오차(`ms`)와 FAST/SLOW 비율을 집계해 최적의 인게임 `판정 타이밍 조절` 숫자를 추천해 줍니다. (최초 1회 macOS `화면 기록` 및 `입력 모니터링` 권한 허용 필요)
-- **장치별 영점 프로필 자동 기억 및 환산**: 한 번 찾은 영점을 저장해 두면, 다음에 내장 스피커, 유선 이어폰, USB DAC, 외장 모니터로 바꿀 때 실제 측정된 오디오 지연 차이를 `1ms` 단위로 자동 환산해 추천 판정값을 바로 띄워 줍니다.
-
-</details>
 
 <details>
 <summary><b>🍎 macOS 필수 체크 및 게임 중 방해 금지 모드 자동화 (1분 설정)</b></summary>

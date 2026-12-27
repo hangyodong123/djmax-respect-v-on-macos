@@ -83,6 +83,8 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
     /// Locked capture-to-game zero-point bias (ms) learned from FAST/SLOW ML calibration or manual reference lock.
     /// Shared across audio devices on this Mac/gear skin so ScreenCaptureKit pipeline lag is permanently canceled.
     public var calibratedCaptureZeroBiasMs: Double?
+    /// Whether the user has already verified/configured their gear & key layout at least once.
+    public var isConfigured: Bool?
 
     public init(
         buttonMode: SyncButtonMode = .fourB,
@@ -91,7 +93,8 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         gearTop: Double = 0.05,
         judgmentLineY: Double = 0.725,
         laneKeyCodes: [UInt16]? = nil,
-        calibratedCaptureZeroBiasMs: Double? = nil
+        calibratedCaptureZeroBiasMs: Double? = nil,
+        isConfigured: Bool? = nil
     ) {
         self.buttonMode = buttonMode
         self.gearLeft = gearLeft
@@ -100,6 +103,12 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         self.judgmentLineY = judgmentLineY
         self.laneKeyCodes = laneKeyCodes ?? buttonMode.defaultKeyCodes
         self.calibratedCaptureZeroBiasMs = calibratedCaptureZeroBiasMs
+        self.isConfigured = isConfigured
+    }
+
+    public var hasBeenConfigured: Bool {
+        if let isConfigured { return isConfigured }
+        return calibratedCaptureZeroBiasMs != nil || abs(gearLeft - 0.31) > 0.005 || abs(gearRight - 0.69) > 0.005
     }
 
     public var isValid: Bool {
@@ -128,7 +137,21 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
     public var lastMeasuredMeanMs: Double?
     public var lastMeasuredJitterMs: Double?
     public var lastSampleCount: Int?
+    /// Cumulative note count across pooled calibration sessions for this device (enables rock-solid convergence).
+    public var accumulatedNotes: Int?
+    /// Sum of `Double(notes) * exactOptimalTiming` across pooled sessions.
+    public var accumulatedWeightedTimingSum: Double?
+    /// Number of pooled calibration sessions recorded for this device.
+    public var accumulatedSessionCount: Int?
     public var updatedAt: Date
+
+    public var cumulativeOptimalTimingExact: Double? {
+        guard let notes = accumulatedNotes, notes > 0,
+              let sum = accumulatedWeightedTimingSum else {
+            return nil
+        }
+        return sum / Double(notes)
+    }
 
     public init(
         audioDeviceName: String,
@@ -141,6 +164,9 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
         lastMeasuredMeanMs: Double? = nil,
         lastMeasuredJitterMs: Double? = nil,
         lastSampleCount: Int? = nil,
+        accumulatedNotes: Int? = nil,
+        accumulatedWeightedTimingSum: Double? = nil,
+        accumulatedSessionCount: Int? = nil,
         updatedAt: Date = Date()
     ) {
         self.audioDeviceName = audioDeviceName
@@ -153,12 +179,23 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
         self.lastMeasuredMeanMs = lastMeasuredMeanMs
         self.lastMeasuredJitterMs = lastMeasuredJitterMs
         self.lastSampleCount = lastSampleCount
+        self.accumulatedNotes = accumulatedNotes
+        self.accumulatedWeightedTimingSum = accumulatedWeightedTimingSum
+        self.accumulatedSessionCount = accumulatedSessionCount
         self.updatedAt = updatedAt
     }
 
     public static func makeProfileKey(audioDeviceName: String, displayName: String, displayRefreshHz: Int) -> String {
         "\(audioDeviceName)|\(displayName)|\(displayRefreshHz)Hz"
     }
+}
+
+public struct CumulativeSyncProjection: Sendable, Equatable {
+    public let totalNotes: Int
+    public let totalSessions: Int
+    public let weightedSum: Double
+    public let exactOptimalTiming: Double
+    public let roundedOptimalTiming: Int
 }
 
 /// Result of resolving the recommended in-game judgment timing for the currently connected Audio + Display pair.
@@ -255,6 +292,32 @@ public struct SyncProfileStore {
         let rate = max(telemetry.sampleRateHz, 44_100.0)
         let totalFrames = Double(telemetry.deviceLatencyFrames + telemetry.streamLatencyFrames + telemetry.safetyOffsetFrames + targetBufferFrames)
         return (totalFrames / rate) * 1000.0
+    }
+
+    /// Projects the new note-weighted cumulative optimal judgment timing when adding a calibrated session
+    /// onto an existing device profile (eliminates single-session ±1~2ms ping-pong!).
+    public static func projectCumulativeOptimal(
+        existingProfile: DeviceSyncProfile?,
+        newMatchedNotes: Int,
+        newExactOptimalTiming: Double
+    ) -> CumulativeSyncProjection {
+        let prevNotes = max(0, existingProfile?.accumulatedNotes ?? 0)
+        let prevSum = existingProfile?.accumulatedWeightedTimingSum ?? 0.0
+        let prevSessions = max(0, existingProfile?.accumulatedSessionCount ?? (prevNotes > 0 ? 1 : 0))
+
+        let clampedNewNotes = max(1, newMatchedNotes)
+        let totalNotes = prevNotes + clampedNewNotes
+        let totalSessions = prevSessions + 1
+        let weightedSum = prevSum + Double(clampedNewNotes) * newExactOptimalTiming
+        let exact = weightedSum / Double(totalNotes)
+        let rounded = max(-50, min(50, Int(exact.rounded())))
+        return CumulativeSyncProjection(
+            totalNotes: totalNotes,
+            totalSessions: totalSessions,
+            weightedSum: weightedSum,
+            exactOptimalTiming: exact,
+            roundedOptimalTiming: rounded
+        )
     }
 
     /// Resolves either the exact saved sync profile for the current Audio + Display pair,

@@ -480,6 +480,34 @@ struct DJMAXCoreTests {
             displayRefreshHz: 120
         )
         #expect(converted.suggestedJudgmentTiming == 16)
+
+        // Verify note-weighted cumulative convergence across 3 real multi-song sessions (13,422 notes -> +20!)
+        let p1 = SyncProfileStore.projectCumulativeOptimal(existingProfile: nil, newMatchedNotes: 4442, newExactOptimalTiming: 18.8)
+        #expect(p1.totalNotes == 4442)
+        #expect(p1.roundedOptimalTiming == 19)
+
+        var profile = DeviceSyncProfile(
+            audioDeviceName: "외장 헤드폰",
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165,
+            measuredAudioLatencyMs: 4.04,
+            judgmentTiming: p1.roundedOptimalTiming,
+            accumulatedNotes: p1.totalNotes,
+            accumulatedWeightedTimingSum: p1.weightedSum,
+            accumulatedSessionCount: p1.totalSessions
+        )
+        let p2 = SyncProfileStore.projectCumulativeOptimal(existingProfile: profile, newMatchedNotes: 5349, newExactOptimalTiming: 20.6)
+        #expect(p2.totalNotes == 9791)
+        #expect(p2.roundedOptimalTiming == 20)
+
+        profile.accumulatedNotes = p2.totalNotes
+        profile.accumulatedWeightedTimingSum = p2.weightedSum
+        profile.accumulatedSessionCount = p2.totalSessions
+        let p3 = SyncProfileStore.projectCumulativeOptimal(existingProfile: profile, newMatchedNotes: 3631, newExactOptimalTiming: 19.6)
+        #expect(p3.totalNotes == 13422)
+        #expect(p3.totalSessions == 3)
+        #expect(abs(p3.exactOptimalTiming - 19.73) < 0.05)
+        #expect(p3.roundedOptimalTiming == 20)
     }
 
     @Test("LaneNoteTracker achieves sub-millisecond arrival prediction while ignoring uniform vertical key beams")

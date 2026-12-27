@@ -7,6 +7,8 @@ final class SyncCalibratorViewModel: ObservableObject {
     @Published var profiles: [DeviceSyncProfile]
     @Published var layout: GearLayoutConfig
     @Published var currentInGameTiming: Int = 0
+    @Published var reportPlayedTiming: Int = 0
+    @Published var isGearSetupExpanded: Bool = true
     @Published var snapshot: CapturedGameSnapshot?
     @Published var hasScreenPermission: Bool = false
     @Published var hasInputPermission: Bool = false
@@ -37,11 +39,14 @@ final class SyncCalibratorViewModel: ObservableObject {
         self.onProfilesChanged = onProfilesChanged
         let loadedProfiles = SyncProfileStore.loadProfiles()
         self.profiles = loadedProfiles
-        self.layout = SyncProfileStore.loadGearLayout()
+        let loadedLayout = SyncProfileStore.loadGearLayout()
+        self.layout = loadedLayout
+        self.isGearSetupExpanded = !loadedLayout.hasBeenConfigured
         refreshPermissions()
 
         if let rec = currentRecommendation.suggestedJudgmentTiming {
             self.currentInGameTiming = rec
+            self.reportPlayedTiming = rec
         }
     }
 
@@ -151,6 +156,7 @@ final class SyncCalibratorViewModel: ObservableObject {
                 }
                 layout.judgmentLineY = jy
             }
+            layout.isConfigured = true
             saveLayout()
             errorMessage = nil
             if let jy = geom.judgmentLineY {
@@ -172,6 +178,7 @@ final class SyncCalibratorViewModel: ObservableObject {
     func applyFourBKeyPreset(_ keyCodes: [UInt16], label: String) {
         layout.buttonMode = .fourB
         layout.laneKeyCodes = keyCodes
+        layout.isConfigured = true
         saveLayout()
         statusMessage = "4B 레인 키를 '\(label)' 배열로 변경했습니다."
     }
@@ -241,9 +248,11 @@ final class SyncCalibratorViewModel: ObservableObject {
             )
             self.isMeasuring = false
             self.telemetry = nil
+            self.reportPlayedTiming = timing
             self.lastReport = report
             if report.zeroBiasLockedFromLabels && report.silentLaneIndices.isEmpty {
                 self.layout.calibratedCaptureZeroBiasMs = report.captureZeroBiasAtTimingZeroMs
+                self.layout.isConfigured = true
                 self.saveLayout()
             }
             self.statusMessage = report.matchedNotes > 0
@@ -255,29 +264,94 @@ final class SyncCalibratorViewModel: ObservableObject {
         }
     }
 
-    func saveCurrentDeviceProfile(timing: Int, fromReport report: SyncAnalysisReport? = nil) {
+    func saveCurrentDeviceProfile(
+        timing: Int,
+        fromReport report: SyncAnalysisReport? = nil,
+        accumulate: Bool = false
+    ) {
+        let existing = existingProfileForCurrentDevice
+        let resolvedTiming: Int
+        let accNotes: Int?
+        let accSum: Double?
+        let accSessions: Int?
+        let resolvedBiasAtZero: Double
+
+        if let report {
+            // Re-derive hardware-only B_0 using the user-confirmed `reportPlayedTiming` in case they fixed it on the report card!
+            resolvedBiasAtZero = report.zeroBiasLockedFromLabels
+                ? (report.captureZeroBiasMs - Double(reportPlayedTiming))
+                : report.captureZeroBiasAtTimingZeroMs
+            if report.zeroBiasLockedFromLabels && report.silentLaneIndices.isEmpty {
+                layout.calibratedCaptureZeroBiasMs = resolvedBiasAtZero
+                saveLayout()
+            }
+            let exactOptimal = Double(reportPlayedTiming) - report.effectiveMeanErrorMs
+            if accumulate && report.matchedNotes >= 40 && report.hasCalibratedZeroBias {
+                let proj = SyncProfileStore.projectCumulativeOptimal(
+                    existingProfile: existing,
+                    newMatchedNotes: report.matchedNotes,
+                    newExactOptimalTiming: exactOptimal
+                )
+                resolvedTiming = proj.roundedOptimalTiming
+                accNotes = proj.totalNotes
+                accSum = proj.weightedSum
+                accSessions = proj.totalSessions
+            } else {
+                resolvedTiming = timing
+                accNotes = report.matchedNotes >= 40 ? report.matchedNotes : existing?.accumulatedNotes
+                accSum = report.matchedNotes >= 40 ? (Double(report.matchedNotes) * exactOptimal) : existing?.accumulatedWeightedTimingSum
+                accSessions = report.matchedNotes >= 40 ? 1 : existing?.accumulatedSessionCount
+            }
+        } else {
+            resolvedTiming = timing
+            resolvedBiasAtZero = existing?.captureZeroBiasMs ?? 0.0
+            accNotes = existing?.accumulatedNotes
+            accSum = existing?.accumulatedWeightedTimingSum
+            accSessions = existing?.accumulatedSessionCount
+        }
+
         let profile = DeviceSyncProfile(
             audioDeviceName: currentAudioDeviceName,
             displayName: hardware.displayName,
             displayRefreshHz: hardware.displayMaxRefreshHz,
             measuredAudioLatencyMs: currentEffectiveAudioLatencyMs,
-            judgmentTiming: timing,
+            judgmentTiming: resolvedTiming,
             noteOutputTimingMs: 0,
-            captureZeroBiasMs: report?.captureZeroBiasAtTimingZeroMs ?? existingProfileForCurrentDevice?.captureZeroBiasMs ?? 0.0,
-            lastMeasuredMeanMs: report?.effectiveMeanErrorMs ?? existingProfileForCurrentDevice?.lastMeasuredMeanMs,
-            lastMeasuredJitterMs: report?.robustJitterMs ?? existingProfileForCurrentDevice?.lastMeasuredJitterMs,
-            lastSampleCount: report?.matchedNotes ?? existingProfileForCurrentDevice?.lastSampleCount,
+            captureZeroBiasMs: resolvedBiasAtZero,
+            lastMeasuredMeanMs: report?.effectiveMeanErrorMs ?? existing?.lastMeasuredMeanMs,
+            lastMeasuredJitterMs: report?.robustJitterMs ?? existing?.lastMeasuredJitterMs,
+            lastSampleCount: report?.matchedNotes ?? existing?.lastSampleCount,
+            accumulatedNotes: accNotes,
+            accumulatedWeightedTimingSum: accSum,
+            accumulatedSessionCount: accSessions,
             updatedAt: Date()
         )
         do {
             profiles = try SyncProfileStore.upsertProfile(profile)
-            currentInGameTiming = timing
+            currentInGameTiming = resolvedTiming
             onProfilesChanged(profiles)
-            let sign = timing > 0 ? "+\(timing)" : "\(timing)"
+            let sign = resolvedTiming > 0 ? "+\(resolvedTiming)" : "\(resolvedTiming)"
             errorMessage = nil
-            statusMessage = "'\(currentAudioDeviceName) + \(hardware.displayName) (\(hardware.displayMaxRefreshHz)Hz)' 영점(\(sign))을 저장했습니다."
+            if accumulate, let n = accNotes, let s = accSessions {
+                statusMessage = "누적 \(s)회 (\(n)노트) 합산 완료! '\(currentAudioDeviceName)' 종합 영점을 \(sign)으로 저장했습니다."
+            } else {
+                statusMessage = "'\(currentAudioDeviceName) + \(hardware.displayName) (\(hardware.displayMaxRefreshHz)Hz)' 영점(\(sign))을 저장했습니다."
+            }
         } catch {
             errorMessage = "프로필 저장 실패: \(error.localizedDescription)"
+        }
+    }
+
+    func resetAccumulatedHistory(for profile: DeviceSyncProfile) {
+        var updated = profile
+        updated.accumulatedNotes = nil
+        updated.accumulatedWeightedTimingSum = nil
+        updated.accumulatedSessionCount = nil
+        updated.updatedAt = Date()
+        if let saved = try? SyncProfileStore.upsertProfile(updated) {
+            profiles = saved
+            onProfilesChanged(saved)
+            statusMessage = "'\(profile.audioDeviceName)'의 누적 측정 기록을 초기화했습니다."
         }
     }
 
@@ -407,7 +481,18 @@ struct SyncCalibratorView: View {
                             Text(String(format: "오디오 %.1fms", p.measuredAudioLatencyMs))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
-                            if let jitter = p.lastMeasuredJitterMs {
+                            if let accNotes = p.accumulatedNotes, accNotes > 0, let accSessions = p.accumulatedSessionCount {
+                                Text("누적 \(accNotes)노트(\(accSessions)회)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Button {
+                                    vm.resetAccumulatedHistory(for: p)
+                                } label: {
+                                    Text("초기화")
+                                        .font(.caption2)
+                                }
+                                .buttonStyle(.link)
+                            } else if let jitter = p.lastMeasuredJitterMs {
                                 Text(String(format: "흔들림 ±%.1fms", jitter))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
@@ -485,18 +570,23 @@ struct SyncCalibratorView: View {
                 }
             }
 
-            HStack(spacing: 10) {
-                Label("macOS 정책상 스위치를 켠 뒤 DJMAX Launcher를 한 번 껐다가 다시 열어야 권한이 적용됩니다.", systemImage: "info.circle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    vm.refreshPermissions()
-                } label: {
-                    Label("권한 다시 확인", systemImage: "arrow.clockwise")
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    Label("macOS 정책상 스위치를 켠 뒤 DJMAX Launcher를 한 번 껐다가 다시 열어야 권한이 적용됩니다.", systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        vm.refreshPermissions()
+                    } label: {
+                        Label("권한 다시 확인", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                Text("팁: 앱 업데이트 후 스위치가 이미 켜져 있는데도 '허용 필요'로 뜨면, 시스템 설정 목록에서 DJMAX Launcher를 '-' 버튼으로 삭제한 뒤 '+'로 다시 추가해 주세요.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(16)
@@ -566,9 +656,25 @@ struct SyncCalibratorView: View {
     private var liveMeasurementSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("실전 1곡 정밀 측정 (노트 도달 vs 키 입력 ms)", systemImage: "waveform.path.ecg")
+                Label("실전 3곡 연속 정밀 측정 (노트 도달 vs 키 입력 ms)", systemImage: "waveform.path.ecg")
                     .font(.headline)
                 Spacer()
+                HStack(spacing: 6) {
+                    Text("현재 디맥 판정:")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Stepper(value: $vm.currentInGameTiming, in: -50...50) {
+                        Text(formatSigned(vm.currentInGameTiming))
+                            .font(.callout.monospacedDigit().bold())
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                    .disabled(vm.isMeasuring)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+
                 permissionPill("화면 기록", granted: vm.hasScreenPermission) {
                     LiveSyncCalibrator.requestScreenRecordingPermission()
                     LiveSyncCalibrator.openScreenRecordingSettings()
@@ -624,10 +730,10 @@ struct SyncCalibratorView: View {
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(Color.accentColor)
                     } else {
-                        Text("1. 아래에서 기어/판정선을 한 번 맞춘 뒤 '정밀 영점 측정 시작'을 누릅니다.")
+                        Text("1. 위 '현재 디맥 판정'을 인게임 설정과 맞춘 뒤 '정밀 영점 측정 시작'을 누릅니다 (인게임 FAST/SLOW 표시 ON 권장).")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text("2. 디맥 창에서 평소처럼 1~2곡 플레이한 뒤 '측정 종료 및 영점 계산'을 누르면 추천 숫자가 나옵니다.")
+                        Text("2. 디맥 창에서 서로 다른 3곡을 연속 플레이한 뒤 '측정 종료 및 영점 계산'을 누르면 곡별 편차가 상쇄된 영점이 나옵니다.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -733,31 +839,95 @@ struct SyncCalibratorView: View {
                 .background(Color.orange.opacity(0.12))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
             } else {
-                HStack(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("추천 인게임 판정 타이밍 조절")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(formatSigned(r.recommendedInGameTiming))
-                                .font(.system(size: 32, weight: .bold, design: .rounded))
-                                .foregroundStyle(Color.accentColor)
-                            Text(r.timingDelta == 0 ? "(현재 값 유지)" : "(현재 \(formatSigned(r.currentInGameTiming))에서 \(formatSigned(r.timingDelta)) 조정)")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.secondary)
+                // Live recalculation from `vm.reportPlayedTiming` so fixing a forgotten stepper updates immediately!
+                let liveDelta = Int((-r.effectiveMeanErrorMs).rounded())
+                let liveRecommended = max(-50, min(50, vm.reportPlayedTiming + liveDelta))
+                let liveExactOptimal = Double(vm.reportPlayedTiming) - r.effectiveMeanErrorMs
+                let isAlreadyOptimal = abs(r.effectiveMeanErrorMs) <= 2.0
+                let existingPrevNotes = vm.existingProfileForCurrentDevice?.accumulatedNotes ?? 0
+                let cumulativeProj = SyncProfileStore.projectCumulativeOptimal(
+                    existingProfile: vm.existingProfileForCurrentDevice,
+                    newMatchedNotes: r.matchedNotes,
+                    newExactOptimalTiming: liveExactOptimal
+                )
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 14) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            if isAlreadyOptimal {
+                                Label("영점 정렬 완료! 지금 값(\(formatSigned(vm.reportPlayedTiming)))을 그대로 유지하세요", systemImage: "checkmark.seal.fill")
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.green)
+                                Text(String(format: "이번 세션 미세 오차 %+.1fms (최적 ±2.0ms 이내 · 정밀 추정 %+.1f)", r.effectiveMeanErrorMs, liveExactOptimal))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("추천 인게임 판정 타이밍 조절")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text(formatSigned(liveRecommended))
+                                        .font(.system(size: 32, weight: .bold, design: .rounded))
+                                        .foregroundStyle(Color.accentColor)
+                                    Text(String(format: "(방금 설정 %@에서 %+d 조정 · 정밀 %+.1f)", formatSigned(vm.reportPlayedTiming), liveDelta, liveExactOptimal))
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 6) {
+                            if existingPrevNotes > 0 && r.matchedNotes >= 40 {
+                                Button {
+                                    vm.saveCurrentDeviceProfile(timing: cumulativeProj.roundedOptimalTiming, fromReport: r, accumulate: true)
+                                } label: {
+                                    Label("누적 합산 \(formatSigned(cumulativeProj.roundedOptimalTiming)) 저장 (\(cumulativeProj.totalNotes)노트)", systemImage: "checkmark.seal.fill")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(isAlreadyOptimal ? .green : .accentColor)
+
+                                Button("이번 결과(\(formatSigned(isAlreadyOptimal ? vm.reportPlayedTiming : liveRecommended)))만 단독 저장") {
+                                    vm.saveCurrentDeviceProfile(timing: isAlreadyOptimal ? vm.reportPlayedTiming : liveRecommended, fromReport: r, accumulate: false)
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption2)
+                            } else {
+                                Button {
+                                    vm.saveCurrentDeviceProfile(timing: isAlreadyOptimal ? vm.reportPlayedTiming : liveRecommended, fromReport: r, accumulate: true)
+                                } label: {
+                                    Label("영점 \(formatSigned(isAlreadyOptimal ? vm.reportPlayedTiming : liveRecommended)) 저장", systemImage: "checkmark.seal.fill")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(isAlreadyOptimal ? .green : .accentColor)
+                                .disabled(r.matchedNotes < 15)
+                            }
                         }
                     }
-                    Spacer()
-                    Button {
-                        vm.saveCurrentDeviceProfile(timing: r.recommendedInGameTiming, fromReport: r)
-                    } label: {
-                        Label("추천값 \(formatSigned(r.recommendedInGameTiming))을 이 장치 영점으로 저장", systemImage: "checkmark.seal.fill")
+
+                    // Inline correction stepper in case user forgot to update launcher before playing
+                    HStack(spacing: 10) {
+                        Text("방금 플레이한 실제 디맥 판정값:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Stepper(value: $vm.reportPlayedTiming, in: -50...50) {
+                            Text(formatSigned(vm.reportPlayedTiming))
+                                .font(.caption.monospacedDigit().bold())
+                                .frame(width: 34, alignment: .trailing)
+                        }
+                        Text("(실수로 다르게 적었으면 여기서 바로 수정)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if existingPrevNotes > 0 && r.matchedNotes >= 40 {
+                            Text(String(format: "누적 %d회 종합: %@ (%+.1f)", cumulativeProj.totalSessions, formatSigned(cumulativeProj.roundedOptimalTiming), cumulativeProj.exactOptimalTiming))
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.green)
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(r.matchedNotes < 15)
+                    .padding(.top, 4)
                 }
                 .padding(14)
-                .background(Color.accentColor.opacity(0.09))
+                .background((isAlreadyOptimal ? Color.green : Color.accentColor).opacity(0.09))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
             }
 
@@ -905,30 +1075,68 @@ struct SyncCalibratorView: View {
     // MARK: - 4. One-Time Visual Gear & Key Setup
 
     private var gearSetupSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                Label("기어 영역 / 판정선 / 키 설정 (최초 1회)", systemImage: "viewfinder")
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer()
-                HStack(spacing: 8) {
-                    Text("버튼 모드")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
-                    Picker("", selection: Binding(
-                        get: { vm.layout.buttonMode },
-                        set: { vm.setButtonMode($0) }
-                    )) {
-                        ForEach(SyncButtonMode.allCases) { m in
-                            Text(m.displayName).tag(m)
-                        }
+        let keySummary = vm.layout.laneKeyCodes.map { MacKeyCodeMapper.label(for: $0) }.joined(separator: " ")
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        vm.isGearSetupExpanded.toggle()
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 295)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: vm.isGearSetupExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        Label("기어 영역 / 판정선 / 키 설정 (최초 1회)", systemImage: "viewfinder")
+                            .font(.headline)
+                            .lineLimit(1)
+                        if !vm.isGearSetupExpanded {
+                            Text(String(
+                                format: "완료: %@ (%@) · 기어 %.0f~%.0f%% · 판정선 %.1f%%",
+                                vm.layout.buttonMode.rawValue,
+                                keySummary,
+                                vm.layout.gearLeft * 100,
+                                vm.layout.gearRight * 100,
+                                vm.layout.judgmentLineY * 100
+                            ))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.12))
+                            .clipShape(Capsule())
+                        }
+                        Spacer()
+                        Text(vm.isGearSetupExpanded ? "접기" : "위치 / 키 수정")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
+
+            if vm.isGearSetupExpanded {
+                HStack(spacing: 12) {
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Text("버튼 모드")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        Picker("", selection: Binding(
+                            get: { vm.layout.buttonMode },
+                            set: { vm.setButtonMode($0) }
+                        )) {
+                            ForEach(SyncButtonMode.allCases) { m in
+                                Text(m.displayName).tag(m)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 295)
+                    }
+                }
 
             if let cap = vm.snapshot {
                 HStack(spacing: 6) {
@@ -1075,11 +1283,13 @@ struct SyncCalibratorView: View {
                             vm.layout.calibratedCaptureZeroBiasMs = nil
                         }
                         vm.layout.judgmentLineY = $0
+                        vm.layout.isConfigured = true
                         vm.saveLayout()
                     }
                 ), range: 0.45...0.94)
             }
             .disabled(vm.isMeasuring)
+            } // end if vm.isGearSetupExpanded
         }
         .padding(14)
         .background(Color(nsColor: .controlBackgroundColor))

@@ -660,6 +660,28 @@ struct DJMAXCoreTests {
         // Inflating BOTH F and S by 2x gives the EXACT same mean error!
         let muRatio2x = SyncEstimator.solveMeanErrorFromTailRatio(fastCount: 142, slowCount: 24, sigmaMs: 16.0)
         #expect(abs(muRatio2x - muRatio) < 0.01)
+
+        // Verify two-pass centered matching prevents 16th-note jack press stealing under -35ms capture lag!
+        var jackArrivals: [NoteArrivalEvent] = []
+        var jackKeys: [LaneKeyPressEvent] = []
+        for i in 0..<40 {
+            let tArr = 2.0 + Double(i) * 0.100 // 100ms rapid single-lane jack (150 BPM 16ths)
+            let rawMs = (i == 10) ? -55.0 : -35.0 // Note 10 hit 20ms early (-55ms raw); next press is at +65ms from Note 10
+            let tPress = tArr + rawMs / 1000.0
+            jackArrivals.append(NoteArrivalEvent(lane: 0, arrivalTimeSec: tArr, scrollSpeedPxPerSec: 1200, observations: 8, fitResidualPx: 0.4))
+            jackKeys.append(LaneKeyPressEvent(lane: 0, timestampSec: tPress, isDown: true))
+            jackKeys.append(LaneKeyPressEvent(lane: 0, timestampSec: tPress + 0.03, isDown: false))
+        }
+        let jackReport = SyncEstimator.analyze(
+            arrivals: jackArrivals,
+            keyEvents: jackKeys,
+            currentInGameTiming: 0,
+            fallbackZeroBiasAtTimingZeroMs: 35.0,
+            expectedLaneCount: 1
+        )
+        #expect(jackReport.matchedNotes == 40)
+        #expect(abs(jackReport.rawMedianErrorMs - (-35.0)) < 0.5)
+        #expect(abs(jackReport.effectiveMeanErrorMs) < 1.0)
     }
 
     @Test("selectDJMAXWindowIndex strictly picks DJMAX Wine window and rejects larger IDE/Launcher windows")

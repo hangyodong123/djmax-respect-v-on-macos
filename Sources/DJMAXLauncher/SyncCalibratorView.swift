@@ -146,6 +146,9 @@ final class SyncCalibratorViewModel: ObservableObject {
             layout.gearLeft = geom.left
             layout.gearRight = geom.right
             if let jy = geom.judgmentLineY {
+                if abs(jy - layout.judgmentLineY) >= 0.002 {
+                    layout.calibratedCaptureZeroBiasMs = nil
+                }
                 layout.judgmentLineY = jy
             }
             saveLayout()
@@ -768,7 +771,7 @@ struct SyncCalibratorView: View {
                 metricBox(
                     title: "타점 흔들림 (일관성)",
                     value: String(format: "±%.1f ms", r.robustJitterMs),
-                    subtitle: r.robustJitterMs <= 10.0 ? "매우 안정적" : (r.robustJitterMs <= 16.0 ? "정상 범위" : "환경/창 점검 권장")
+                    subtitle: r.robustJitterMs <= 12.0 ? "매우 안정적" : (r.robustJitterMs <= 18.5 ? "정상 범위" : "환경/창 점검 권장")
                 )
                 metricBox(
                     title: "매칭 노트 수",
@@ -1067,7 +1070,13 @@ struct SyncCalibratorView: View {
 
                 sliderField("노란 판정선 높이", value: Binding(
                     get: { vm.layout.judgmentLineY },
-                    set: { vm.layout.judgmentLineY = $0; vm.saveLayout() }
+                    set: {
+                        if abs($0 - vm.layout.judgmentLineY) >= 0.002 {
+                            vm.layout.calibratedCaptureZeroBiasMs = nil
+                        }
+                        vm.layout.judgmentLineY = $0
+                        vm.saveLayout()
+                    }
                 ), range: 0.45...0.94)
             }
             .disabled(vm.isMeasuring)

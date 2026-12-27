@@ -473,36 +473,51 @@ public enum SyncEstimator {
             }
         }
 
-        // 2. Pair each lane's arrivals to its nearest unmatched key-down within ±matchWindowMs
+        // 2. Two-pass centered pairing per lane:
+        //    Pass 1 locates the coarse capture-shifted raw median (e.g. -33ms), then Pass 2 matches
+        //    every note symmetrically around that center (±90ms) so fast 16th-note jacks never steal adjacent presses!
         let sortedArrivals = arrivals.sorted(by: { $0.arrivalTimeSec < $1.arrivalTimeSec })
         var arrivalsByLane: [Int: [NoteArrivalEvent]] = [:]
         for a in sortedArrivals {
             arrivalsByLane[a.lane, default: []].append(a)
         }
 
-        var rawHits: [(lane: Int, arrivalTimeSec: Double, pressTimeSec: Double, rawErrorMs: Double, gameLabel: Int)] = []
-
-        for lane in arrivalsByLane.keys.sorted() {
-            let laneArrivals = arrivalsByLane[lane] ?? []
-            let presses = keyDownsByLane[lane] ?? []
-            var usedPressIndices = Set<Int>()
-            for arr in laneArrivals {
-                var bestIdx: Int?
-                var bestAbsMs = Double.greatestFiniteMagnitude
-                for (pi, tPress) in presses.enumerated() where !usedPressIndices.contains(pi) {
-                    let diffMs = (tPress - arr.arrivalTimeSec) * 1000.0
-                    let absMs = abs(diffMs)
-                    if absMs <= matchWindowMs && absMs < bestAbsMs {
-                        bestAbsMs = absMs
-                        bestIdx = pi
+        func pairHits(centerMs: Double, windowMs: Double) -> [(lane: Int, arrivalTimeSec: Double, pressTimeSec: Double, rawErrorMs: Double, gameLabel: Int)] {
+            var out: [(lane: Int, arrivalTimeSec: Double, pressTimeSec: Double, rawErrorMs: Double, gameLabel: Int)] = []
+            for lane in arrivalsByLane.keys.sorted() {
+                let laneArrivals = arrivalsByLane[lane] ?? []
+                let presses = keyDownsByLane[lane] ?? []
+                var usedPressIndices = Set<Int>()
+                for arr in laneArrivals {
+                    var bestIdx: Int?
+                    var bestDist = Double.greatestFiniteMagnitude
+                    for (pi, tPress) in presses.enumerated() where !usedPressIndices.contains(pi) {
+                        let diffMs = (tPress - arr.arrivalTimeSec) * 1000.0
+                        let dist = abs(diffMs - centerMs)
+                        if dist <= windowMs && dist < bestDist {
+                            bestDist = dist
+                            bestIdx = pi
+                        }
+                    }
+                    if let pi = bestIdx {
+                        usedPressIndices.insert(pi)
+                        let tPress = presses[pi]
+                        let rawMs = (tPress - arr.arrivalTimeSec) * 1000.0
+                        out.append((lane: lane, arrivalTimeSec: arr.arrivalTimeSec, pressTimeSec: tPress, rawErrorMs: rawMs, gameLabel: 0))
                     }
                 }
-                if let pi = bestIdx {
-                    usedPressIndices.insert(pi)
-                    let tPress = presses[pi]
-                    let rawMs = (tPress - arr.arrivalTimeSec) * 1000.0
-                    rawHits.append((lane: lane, arrivalTimeSec: arr.arrivalTimeSec, pressTimeSec: tPress, rawErrorMs: rawMs, gameLabel: 0))
-                }
+            }
+            return out
+        }
+
+        var rawHits = pairHits(centerMs: 0.0, windowMs: matchWindowMs)
+        if rawHits.count >= 10 {
+            let coarseSorted = rawHits.map(\.rawErrorMs).sorted()
+            let coarseCenter = percentile(coarseSorted, 0.5)
+            let centeredWindow = min(matchWindowMs, 90.0)
+            let refined = pairHits(centerMs: coarseCenter, windowMs: centeredWindow)
+            if refined.count >= Int(Double(rawHits.count) * 0.7) {
+                rawHits = refined
             }
         }
 
@@ -592,6 +607,7 @@ public enum SyncEstimator {
         // to duplicate lingering flash counts, yellow-line height shifts, and per-hit label pairing noise!
         // Tier B (One-sided ML boundary solver): When mostly one-sided (e.g. far off zero), solve via ML.
         let labeledHits = hits.filter { $0.gameLabel != 0 }
+        let minOneSidedMLCount = (fallbackZeroBiasAtTimingZeroMs != nil) ? 12 : 3
         let solvedBias: Double? = {
             if fastLabels >= 5 && slowLabels >= 5 && hits.count >= 100 && robustJitter >= 4.0 {
                 let muFromRatio = solveMeanErrorFromTailRatio(
@@ -602,7 +618,7 @@ public enum SyncEstimator {
                 )
                 return muFromRatio - rawTrimmedMean
             }
-            if labeledHits.count >= 3 && hits.count >= 20 {
+            if labeledHits.count >= minOneSidedMLCount && hits.count >= 20 {
                 return solveCaptureZeroBiasML(hits: hits, halfWindowMs: normalMax100HalfWindowMs)
             }
             return nil
@@ -691,9 +707,9 @@ public enum SyncEstimator {
                 dirText = String(format: "평균 %.1fms 느리게(SLOW) 치고 있습니다. 인게임 판정 타이밍을 %@ → %@ (%+d)로 내리세요.", abs(effectiveMean), formatSigned(currentInGameTiming), formatSigned(recommended), delta)
             }
             let jitterNote: String
-            if robustJitter <= 10.0 {
+            if robustJitter <= 12.0 {
                 jitterNote = String(format: " 타점 흔들림은 ±%.1fms로 장비와 프레임이 매우 안정적입니다.", robustJitter)
-            } else if robustJitter <= 16.0 {
+            } else if robustJitter <= 18.5 {
                 jitterNote = String(format: " 타점 흔들림은 ±%.1fms로 정상 범위입니다.", robustJitter)
             } else {
                 jitterNote = String(format: " 타점 흔들림이 ±%.1fms로 다소 큽니다(배경 창 숨김 Cmd+Opt+H 및 주사율 설정을 함께 점검하세요).", robustJitter)

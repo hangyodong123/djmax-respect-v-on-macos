@@ -417,6 +417,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var lastScrollSpeed: Double?
     private var lastVisionScanSec: Double = 0
     private var lastVisionLabelSec: Double = -10
+    private var lastGameplayActivitySec: Double = -10
     private var lastVisionSawFast = false
     private var lastVisionSawSlow = false
     private var isVisionBusy = false
@@ -469,6 +470,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             self.lastScrollSpeed = nil
             self.lastVisionScanSec = 0
             self.lastVisionLabelSec = -10
+            self.lastGameplayActivitySec = -10
             self.lastVisionSawFast = false
             self.lastVisionSawSlow = false
             self.isVisionBusy = false
@@ -742,6 +744,9 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             guard isRunningSession, isGameFocused, let lane = keyCodeToLane[keyCode] else {
                 return
             }
+            if isDown {
+                lastGameplayActivitySec = max(lastGameplayActivitySec, tsSec)
+            }
             keyEvents.append(LaneKeyPressEvent(lane: lane, timestampSec: tsSec, isDown: isDown))
         }
     }
@@ -750,10 +755,16 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
     private func maybeScheduleVisionLabelScan(pixelBuffer: CVPixelBuffer, timestampSec: Double, layout: GearLayoutConfig) {
         stateLock.lock()
-        let shouldRun = !isVisionBusy && (timestampSec - lastVisionScanSec >= 0.075)
+        // Only run Vision OCR while actively playing (recent note arrival or lane key press within 1.2s)
+        // so song-select menus, pause overlays, and result screens between songs never emit fake FAST/SLOW labels!
+        let isActivelyPlaying = (timestampSec - lastGameplayActivitySec) <= 1.2
+        let shouldRun = isActivelyPlaying && !isVisionBusy && (timestampSec - lastVisionScanSec >= 0.075)
         if shouldRun {
             isVisionBusy = true
             lastVisionScanSec = timestampSec
+        } else if !isActivelyPlaying {
+            lastVisionSawFast = false
+            lastVisionSawSlow = false
         }
         stateLock.unlock()
         guard shouldRun else { return }
@@ -886,6 +897,7 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
         if !newArrivals.isEmpty {
             self.arrivals.append(contentsOf: newArrivals)
             self.lastScrollSpeed = newArrivals.last?.scrollSpeedPxPerSec
+            self.lastGameplayActivitySec = max(self.lastGameplayActivitySec, ptsSec)
         }
         stateLock.unlock()
 

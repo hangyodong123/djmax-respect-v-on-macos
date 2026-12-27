@@ -40,9 +40,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -56,7 +56,8 @@ PLIST
 # Sign with persistent local Code Signing certificate if present (preserves macOS TCC permissions across rebuilds),
 # or fall back to ad-hoc signing (`-`) for public releases and machines without a local cert.
 SIGN_IDENTITY="${DJMAX_CODESIGN_IDENTITY:-DJMAX Mac Local Dev}"
-if [ "${DJMAX_CODESIGN_ADHOC:-0}" != "1" ] && security find-identity -p codesigning 2>/dev/null | grep -Fq "\"$SIGN_IDENTITY\""; then
+CODESIGN_IDENTITIES="$(security find-identity -p codesigning 2>/dev/null || true)"
+if [ "${DJMAX_CODESIGN_ADHOC:-0}" != "1" ] && grep -Fq "\"$SIGN_IDENTITY\"" <<<"$CODESIGN_IDENTITIES"; then
     echo "==> Signing with persistent local certificate: $SIGN_IDENTITY"
     codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
 else
@@ -66,7 +67,7 @@ fi
 
 echo "==> Packaged native macOS app at: $APP_DIR"
 
-if [ -d "/Applications/$APP_NAME" ] && [ -w "/Applications" ] && [ -w "/Applications/$APP_NAME" ]; then
+if [ "${DJMAX_SKIP_APPLICATIONS_SYNC:-0}" != "1" ] && [ -d "/Applications/$APP_NAME" ] && [ -w "/Applications" ] && [ -w "/Applications/$APP_NAME" ]; then
     rm -rf "/Applications/$APP_NAME"
     cp -R "$APP_DIR" "/Applications/$APP_NAME"
     echo "==> Synced existing install at: /Applications/$APP_NAME"

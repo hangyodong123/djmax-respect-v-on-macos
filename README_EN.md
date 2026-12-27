@@ -76,7 +76,7 @@ To eliminate guesswork whenever you swap earphones, DACs, speakers, or monitors,
 
 ### Option 1. Download Ready-to-Run App (Recommended, No Terminal Build)
 
-1. Download **`DJMAX-Launcher-v0.1.0.dmg`** from [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest).
+1. Download **`DJMAX-Launcher-v0.2.0.dmg`** from [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest).
 2. Open the DMG and drag **`DJMAX Launcher.app`** into your **`Applications`** folder.
 3. Open **`DJMAX Launcher.app`** and click:
    - **Step 1: One-Click Engine Install** (automatically downloads and verifies the custom Wine + DXMT + MacCoreASIO engine)

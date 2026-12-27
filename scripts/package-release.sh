@@ -2,17 +2,23 @@
 set -euo pipefail
 
 # Packages GitHub Release artifacts:
-#   1. dist/DJMAX-Launcher-<version>.dmg (+ .sha256)
-#   2. dist/djmax-mac-engine-<version>.tar.xz (+ .sha256) — sanitized & relocatable
-VERSION="${1:-v0.1.0}"
+#   1. dist/DJMAX-Launcher-<version>.dmg (+ .sha256) — always ad-hoc signed for public release
+#   2. dist/djmax-mac-engine-<version>.tar.xz (+ .sha256) — sanitized & relocatable (skipped with --dmg-only)
+VERSION="${1:-v0.2.0}"
+DMG_ONLY="${DJMAX_SKIP_ENGINE_ARCHIVE:-0}"
+for arg in "${@:2}"; do
+  if [ "$arg" = "--dmg-only" ]; then
+    DMG_ONLY="1"
+  fi
+done
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 ENGINE_SRC="${DJMAX_ENGINE_SRC:-$HOME/Library/Application Support/DJMAXMac/Engines/wine-djmax-patched}"
 STAGING_ROOT="$(mktemp -d /tmp/djmax-release-XXXXXX)"
 trap 'rm -rf "$STAGING_ROOT"' EXIT
 
-echo "==> [1/4] Building Release app bundle via scripts/package-app.sh..."
-"$ROOT_DIR/scripts/package-app.sh"
+echo "==> [1/4] Building Release app bundle via scripts/package-app.sh (ad-hoc signed for public release)..."
+DJMAX_CODESIGN_ADHOC=1 DJMAX_SKIP_APPLICATIONS_SYNC=1 "$ROOT_DIR/scripts/package-app.sh"
 
 echo "==> [2/4] Creating drag-and-drop DMG (DJMAX-Launcher-${VERSION}.dmg)..."
 DMG_STAGE="$STAGING_ROOT/dmg"
@@ -20,6 +26,12 @@ mkdir -p "$DMG_STAGE"
 cp -R "$DIST_DIR/DJMAX Launcher.app" "$DMG_STAGE/DJMAX Launcher.app"
 ln -s /Applications "$DMG_STAGE/Applications"
 xattr -cr "$DMG_STAGE/DJMAX Launcher.app" 2>/dev/null || true
+
+CODESIGN_INFO="$(codesign -dvv "$DMG_STAGE/DJMAX Launcher.app" 2>&1 || true)"
+if ! printf '%s\n' "$CODESIGN_INFO" | grep -Fq "Signature=adhoc"; then
+  echo "ERROR: Public DMG app bundle must be ad-hoc signed (Signature=adhoc)." >&2
+  exit 1
+fi
 
 DMG_OUT="$DIST_DIR/DJMAX-Launcher-${VERSION}.dmg"
 rm -f "$DMG_OUT" "$DMG_OUT.sha256"
@@ -30,6 +42,13 @@ hdiutil create \
   "$DMG_OUT" >/dev/null
 (cd "$DIST_DIR" && shasum -a 256 "$(basename "$DMG_OUT")" > "$(basename "$DMG_OUT").sha256")
 echo "    Created: $DMG_OUT ($(du -h "$DMG_OUT" | awk '{print $1}'))"
+
+if [ "$DMG_ONLY" = "1" ]; then
+  echo "==> [3/4] Skipping engine archive (--dmg-only)."
+  echo "==> [4/4] Release DMG artifacts ready in $DIST_DIR:"
+  ls -lh "$DMG_OUT" "$DMG_OUT.sha256"
+  exit 0
+fi
 
 echo "==> [3/4] Sanitizing & archiving prebuilt engine (djmax-mac-engine-${VERSION}.tar.xz)..."
 if [ ! -x "$ENGINE_SRC/bin/wine" ]; then

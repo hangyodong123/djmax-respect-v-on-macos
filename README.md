@@ -76,7 +76,7 @@ Apple Silicon 맥북에서 내장 스피커 환경과 외장 165Hz 모니터 + �
 
 ### 방법 1. 원클릭 앱 설치 (추천, 터미널 빌드 불필요)
 
-1. [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest)에서 **DJMAX-Launcher-v0.1.0.dmg** 파일을 내려받습니다.
+1. [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest)에서 **DJMAX-Launcher-v0.2.0.dmg** 파일을 내려받습니다.
 2. DMG를 열어 **DJMAX Launcher.app**을 **Applications(응용 프로그램)** 폴더로 드래그합니다.
 3. 앱을 실행한 뒤 화면의 버튼만 순서대로 누르면 끝납니다.
    - **1단계: 원클릭 엔진 설치** (검증된 커스텀 Wine + DXMT + MacCoreASIO 엔진 자동 다운로드)

@@ -115,6 +115,10 @@ Frame cap and Judgment Timing vary depending on your display refresh rate and au
 
 Switching from MacBook built-in speakers (`18ms`) to wired earphones (`4ms`) or an external monitor shifts audio and display timing enough to throw off your previous Judgment Timing. Click **Sync Calibrator** in the launcher header to measure exact per-note `ms` timing error and `FAST`/`SLOW` ratios in the background (zero overlay, keeping `Direct` scanout intact).
 
+| 1. Grant Permissions (One-Time) | 2. Auto-Detect Gear, Line & Keys | 3. 3-Song Report & Save |
+|---|---|---|
+| ![Permission Setup Gate](docs/img/sync-calibrator-permissions.png) | ![Gear and Judgment Line Auto-Detect](docs/img/sync-calibrator-gear.jpg) | ![Precision Sync Analysis Report](docs/img/sync-calibrator-result.png) |
+
 1. Grant macOS `Screen Recording` and `Input Monitoring` permissions once and reopen the launcher.
 2. Select your button mode and lane keys (e.g. `DFJK` / `DFKL`), then click **Capture Game Snapshot → Auto-Detect Gear & Judgment Line** on a gameplay screen (one-time setup).
 3. Match **Current DJMAX Timing** to your in-game value, click **Start Precision Calibration**, play **3 different songs back-to-back**, and click **Stop & Analyze** (enable in-game `FAST/SLOW` display).

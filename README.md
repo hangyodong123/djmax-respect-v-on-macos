@@ -4,7 +4,7 @@
 
 ![DJMAX Mac Launcher 메인 화면](docs/img/launcher-main.png)
 
-| 정밀 영점 조절기 (기어 / 판정선 / 키 설정) | 120fps 타점 분석 결과 |
+| 정밀 영점 조절기 (기어 / 판정선 / 키 설정) | 타점 오차 분석 결과 (`ms`) |
 |---|---|
 | ![기어 및 판정선 자동 감지 화면](docs/img/sync-calibrator-gear.jpg) | ![정밀 영점 분석 결과 화면](docs/img/sync-calibrator-result.png) |
 

@@ -4,7 +4,7 @@
 
 ![DJMAX Mac Launcher Main Screen](docs/img/launcher-main.png)
 
-| Precision Sync Calibrator (Gear, Judgment Line & Keys) | 120fps Timing Analysis Report |
+| Precision Sync Calibrator (Gear, Judgment Line & Keys) | Timing Offset Analysis Report (`ms`) |
 |---|---|
 | ![Gear and Judgment Line Auto-Detect](docs/img/sync-calibrator-gear.jpg) | ![Precision Sync Analysis Report](docs/img/sync-calibrator-result.png) |
 

@@ -653,6 +653,13 @@ struct DJMAXCoreTests {
         if let solved {
             #expect(abs(solved - trueBias) <= 1.5)
         }
+
+        // Verify duplicate-invariant two-sided Gaussian tail-ratio solver (real 3-song case: F=71, S=12, sigma=16.0 -> -4.9ms)
+        let muRatio = SyncEstimator.solveMeanErrorFromTailRatio(fastCount: 71, slowCount: 12, sigmaMs: 16.0)
+        #expect(abs(muRatio - (-4.87)) < 0.2)
+        // Inflating BOTH F and S by 2x gives the EXACT same mean error!
+        let muRatio2x = SyncEstimator.solveMeanErrorFromTailRatio(fastCount: 142, slowCount: 24, sigmaMs: 16.0)
+        #expect(abs(muRatio2x - muRatio) < 0.01)
     }
 
     @Test("selectDJMAXWindowIndex strictly picks DJMAX Wine window and rejects larger IDE/Launcher windows")

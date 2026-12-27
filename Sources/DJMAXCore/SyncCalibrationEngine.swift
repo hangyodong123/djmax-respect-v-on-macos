@@ -581,16 +581,32 @@ public enum SyncEstimator {
         let sortedRaw = rawErrors.sorted()
         let rawMedian = percentile(sortedRaw, 0.5)
         let rawTrimmedMean = trimmedMean(sortedRaw, trimFraction: 0.10)
+        // Robust jitter (`IQR / 1.349`) is completely invariant to any constant capture bias `K`!
+        let rawQ25 = percentile(sortedRaw, 0.25)
+        let rawQ75 = percentile(sortedRaw, 0.75)
+        let robustJitter = (rawQ75 - rawQ25) / 1.3489795
 
-        // 3. Solve game-locked capture zero-bias if sufficient Vision FAST/SLOW labels were paired.
-        // Because `판정 타이밍 조절 (T)` shifts DJMAX's internal judgment window without moving visual notes,
-        // a freshly solved total offset `K` satisfies `K = B_0 + T`, so hardware-only `B_0 = K - T`.
-        // When reusing a previously locked `B_0` at a new `T` (e.g. after applying recommended timing when FAST/SLOW drops to 0),
-        // total offset is `B_0 + T` so re-measuring at the recommended timing cleanly reports ~0ms!
+        // 3. Solve game-locked capture zero-bias from real in-game FAST/SLOW labels.
+        // Tier A (Two-sided tail-ratio solver): When BOTH FAST >= 5 and SLOW >= 5 are observed,
+        // the ratio `F / S` equals `Phi((-W - mu)/sigma) / Phi((-W + mu)/sigma)` — completely invariant
+        // to duplicate lingering flash counts, yellow-line height shifts, and per-hit label pairing noise!
+        // Tier B (One-sided ML boundary solver): When mostly one-sided (e.g. far off zero), solve via ML.
         let labeledHits = hits.filter { $0.gameLabel != 0 }
-        let solvedBias: Double? = (labeledHits.count >= 3 && hits.count >= 20)
-            ? solveCaptureZeroBiasML(hits: hits, halfWindowMs: normalMax100HalfWindowMs)
-            : nil
+        let solvedBias: Double? = {
+            if fastLabels >= 5 && slowLabels >= 5 && hits.count >= 100 && robustJitter >= 4.0 {
+                let muFromRatio = solveMeanErrorFromTailRatio(
+                    fastCount: fastLabels,
+                    slowCount: slowLabels,
+                    sigmaMs: robustJitter,
+                    halfWindowMs: normalMax100HalfWindowMs
+                )
+                return muFromRatio - rawTrimmedMean
+            }
+            if labeledHits.count >= 3 && hits.count >= 20 {
+                return solveCaptureZeroBiasML(hits: hits, halfWindowMs: normalMax100HalfWindowMs)
+            }
+            return nil
+        }()
         let effectiveBias: Double
         let biasAtTimingZero: Double
         if let solved = solvedBias {
@@ -607,12 +623,8 @@ public enum SyncEstimator {
         let hasCalibratedBias = (solvedBias != nil) || (fallbackZeroBiasAtTimingZeroMs != nil)
 
         let alignedErrors = rawErrors.map { $0 + effectiveBias }
-        let sortedAligned = alignedErrors.sorted()
         let effectiveMean = rawTrimmedMean + effectiveBias
         let sd = standardDeviation(alignedErrors)
-        let q25 = percentile(sortedAligned, 0.25)
-        let q75 = percentile(sortedAligned, 0.75)
-        let robustJitter = (q75 - q25) / 1.3489795
 
         // Per-lane mean & silent-lane check (catches DFKL vs DFJK key mismatch immediately!)
         var laneBuckets: [Int: [Double]] = [:]
@@ -719,6 +731,36 @@ public enum SyncEstimator {
         )
     }
 
+    /// Solves the exact true mean timing error `mu` (ms) whose Gaussian tail ratio
+    /// `Phi((-W - mu) / sigma) / (1 - Phi((W - mu) / sigma))` equals `fastCount / slowCount`.
+    /// Completely invariant to duplicate lingering flash inflation (since `c*F / (c*S) == F / S`)!
+    public static func solveMeanErrorFromTailRatio(
+        fastCount: Int,
+        slowCount: Int,
+        sigmaMs: Double,
+        halfWindowMs: Double = normalMax100HalfWindowMs
+    ) -> Double {
+        let f = Double(max(1, fastCount))
+        let s = Double(max(1, slowCount))
+        let targetRatio = f / s
+        let sig = max(4.0, sigmaMs)
+
+        var lo = -35.0
+        var hi = 35.0
+        for _ in 0..<50 {
+            let mid = 0.5 * (lo + hi)
+            let pFast = normalCDF((-halfWindowMs - mid) / sig)
+            let pSlow = max(1e-12, 1.0 - normalCDF((halfWindowMs - mid) / sig))
+            let ratio = pFast / pSlow
+            if ratio > targetRatio {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        return 0.5 * (lo + hi)
+    }
+
     /// Solves the capture-to-game clock offset `bias` (in `-40.0 ... +90.0` ms, `0.25ms` steps)
     /// that maximizes log-likelihood against observed game FAST (`-1`) / SLOW (`+1`) boundary labels.
     public static func solveCaptureZeroBiasML(
@@ -728,9 +770,11 @@ public enum SyncEstimator {
         let labeled = hits.filter { $0.gameLabel != 0 }
         guard labeled.count >= 3 else { return nil }
 
-        let sigma = 2.5
-        let q = 0.75
-        let r = 0.005
+        // Moderated boundary sharpness (`sigma = 4.0`, `r = 0.015`) prevents occasional mis-attached
+        // lingering labels from over-pulling `bias` away from the true boundary.
+        let sigma = 4.0
+        let q = 0.72
+        let r = 0.015
 
         func logLikelihood(_ k: Double) -> Double {
             var ll = 0.0

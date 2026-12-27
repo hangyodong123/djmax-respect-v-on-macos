@@ -340,14 +340,18 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         }
 
         // Walk downward from y = 55%..85% looking for the first full-width bright bar (`darkFrac <= 0.25`)
+        // at least ~0.8% tall (ignores thin 1-2px horizontal beat lines above the bar!)
         // immediately below a predominantly dark lane track (`aboveDarkFrac >= 0.50`, `meanLum` jump >= +25).
         let lookbackPx = max(8, Int(Double(h) * 0.035))
+        let minBarHeight = max(4, Int(Double(h) * 0.008))
+        let maxBarHeight = max(8, Int(Double(h) * 0.045))
         let scanStart = max(yMin + lookbackPx, Int(Double(h) * 0.55))
         let scanEnd = min(yMax - 4, Int(Double(h) * 0.85))
         var barStartY: Int?
         var barEndY: Int?
 
-        for y in scanStart...scanEnd {
+        var y = scanStart
+        while y <= scanEnd {
             let aboveStart = max(yMin, y - lookbackPx)
             let aboveEnd = max(aboveStart + 1, y - max(2, lookbackPx / 4))
             var aboveLumSum = 0.0
@@ -362,20 +366,22 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             let aboveDark = aboveCnt > 0 ? aboveDarkSum / Double(aboveCnt) : 0
 
             let isFullWidthBar = rowDarkFrac[y] <= 0.25 && rowMean[y] >= max(42.0, aboveLum + 25.0)
-            if barStartY == nil {
-                if isFullWidthBar && aboveDark >= 0.48 && aboveLum <= 30.0 {
-                    barStartY = y
-                    barEndY = y
+            if isFullWidthBar && aboveDark >= 0.48 && aboveLum <= 30.0 {
+                var e = y
+                while e + 1 <= scanEnd && (e - y) < maxBarHeight && rowDarkFrac[e + 1] <= 0.30 && rowMean[e + 1] >= 40.0 {
+                    e += 1
                 }
-            } else {
-                // Extend through the contiguous bright bar (capped at 4.5% of height so we don't bleed into DANCING POINT)
-                let maxBarHeight = max(6, Int(Double(h) * 0.045))
-                if rowDarkFrac[y] <= 0.30 && rowMean[y] >= 40.0 && (y - barStartY!) <= maxBarHeight {
-                    barEndY = y
-                } else {
+                if (e - y + 1) >= minBarHeight {
+                    barStartY = y
+                    barEndY = e
                     break
+                } else {
+                    // Thin beat line / transient flash — skip and keep scanning down to the real judgment bar
+                    y = e + 1
+                    continue
                 }
             }
+            y += 1
         }
 
         if let s = barStartY, let e = barEndY {
@@ -411,6 +417,8 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var lastScrollSpeed: Double?
     private var lastVisionScanSec: Double = 0
     private var lastVisionLabelSec: Double = -10
+    private var lastVisionSawFast = false
+    private var lastVisionSawSlow = false
     private var isVisionBusy = false
 
     private var arrivals: [NoteArrivalEvent] = []
@@ -461,6 +469,8 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             self.lastScrollSpeed = nil
             self.lastVisionScanSec = 0
             self.lastVisionLabelSec = -10
+            self.lastVisionSawFast = false
+            self.lastVisionSawSlow = false
             self.isVisionBusy = false
             self.sessionStartHostSec = Self.currentHostTimeSec()
             self.isRunningSession = true
@@ -789,11 +799,21 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 if text.contains("FAST") { sawFast = true }
                 if text.contains("SLOW") { sawSlow = true }
             }
-            guard sawFast != sawSlow, let self else { return }
+            guard let self else { return }
             self.stateLock.lock()
-            if self.isRunningSession && (timestampSec - self.lastVisionLabelSec >= 0.22) {
-                self.lastVisionLabelSec = timestampSec
-                self.gameLabels.append(GameJudgmentLabelEvent(timestampSec: timestampSec, isFast: sawFast))
+            let prevFast = self.lastVisionSawFast
+            let prevSlow = self.lastVisionSawSlow
+            self.lastVisionSawFast = sawFast
+            self.lastVisionSawSlow = sawSlow
+            if sawFast != sawSlow && self.isRunningSession {
+                // Rising-edge trigger prevents a single lingering 300ms FAST/SLOW flash from double-counting,
+                // while still allowing back-to-back stream triggers every >= 380ms.
+                let isRisingEdge = sawFast ? !prevFast : !prevSlow
+                let dt = timestampSec - self.lastVisionLabelSec
+                if (isRisingEdge && dt >= 0.14) || dt >= 0.38 {
+                    self.lastVisionLabelSec = timestampSec
+                    self.gameLabels.append(GameJudgmentLabelEvent(timestampSec: timestampSec, isFast: sawFast))
+                }
             }
             self.stateLock.unlock()
         }

@@ -4,33 +4,29 @@
 
 ![DJMAX Mac Launcher 메인 화면](docs/img/launcher-main.png)
 
-| 내장 정밀 영점 조절기 (기어 / 판정선 / 키 설정) | 120fps 정밀 영점 분석 결과 (타점 분포 및 자동 보정) |
+| 정밀 영점 조절기 (기어 / 판정선 / 키 설정) | 120fps 타점 분석 결과 |
 |---|---|
 | ![기어 및 판정선 자동 감지 화면](docs/img/sync-calibrator-gear.jpg) | ![정밀 영점 분석 결과 화면](docs/img/sync-calibrator-result.png) |
 
-Apple Silicon(M1~M4) 맥북에서 [DJMAX RESPECT V](https://store.steampowered.com/app/960170/DJMAX_RESPECT_V/)를 윈도우처럼 쾌적하게 플레이하기 위해 만든 무료 오픈소스 전용 런처입니다.
+Apple Silicon(M1~M4) 맥북에서 [DJMAX RESPECT V](https://store.steampowered.com/app/960170/DJMAX_RESPECT_V/)를 낮은 지연과 안정적인 판정으로 플레이하기 위한 무료 오픈소스 런처입니다.
 
 > [!IMPORTANT]
-> 정품 Steam을 통해서만 실행하며, 게임 파일이나 안티치트는 일절 건드리지 않습니다. macOS 시스템 설정과 오픈소스 실행 환경만 최적화합니다.
+> 정품 Steam으로만 실행하며, 게임 원본 파일이나 안티치트는 건드리지 않습니다. macOS 설정과 오픈소스 구동 환경(`Wine`, `DXMT`, `MacCoreASIO`)만 최적화합니다.
 
 ---
 
-## 기존 맥북 구동 방식(CrossOver, 가상머신)과 무엇이 다른가요?
+## 주요 기능
 
-CrossOver, Sikarugir, Parallels 같은 범용 도구로도 디제이맥스를 켤 수는 있습니다. 하지만 리듬게임은 "켜지느냐"보다 **키음 지연, 노트 낙하의 부드러움, 판정 일관성**이 훨씬 중요합니다. 이 런처는 디제이맥스 한 게임의 플레이 감각에만 집중해 아래 3가지를 직접 최적화했습니다.
-
-| 핵심 요소 | 기존 도구 (CrossOver, Parallels 등) | DJMAX Mac Launcher |
+| 항목 | 범용 도구 (CrossOver, Parallels 등) | DJMAX Mac Launcher |
 |---|---|---|
-| **소리 밀림 (ASIO)** | 키음이 늦게 들리고 곡이 길어지면 박자가 밀리기 쉬움 | 전용 **MacCoreASIO**를 내장해 인게임 사운드 설정에서 바로 선택 가능. 키음 지연을 줄이고 곡 끝까지 싱크 유지 (Discord, YouTube 소리도 함께 재생) |
-| **주사율과 노트 낙하** | 알림 팝업, HDR 자동 전환, 배경 영상(BGA) 부하로 노트가 미세하게 끊김 | 화면 끊김 원인을 자동으로 차단하고 **120fps / 240fps**로 부드럽게 구동. 맥북 하드웨어 가속으로 BGA를 켜도 쾌적 |
-| **키 입력과 판정** | 한/영 꼬임, 롱노트 끊김, 절전 모드, Steam 백그라운드 부하로 판정이 흔들림 | 일반 키와 좌/우 Shift 입력을 게임으로 바로 전달. 영문 입력기 자동 고정, 절전 방지, Steam 백그라운드 부하 차단까지 자동 적용 |
-| **정밀 영점 조절기** | 스피커, 유선 이어폰, 외장 모니터를 바꿀 때마다 감으로 판정 타이밍을 다시 맞춰야 함 | 런처 내장 **정밀 영점 조절기**로 플레이 중 실제 타점 오차(`ms`)와 FAST/SLOW 비율을 측정해 최적 판정 타이밍 숫자를 추천하고, 장치별 영점 프로필을 1ms 단위로 자동 환산 및 기억 |
+| **사운드 지연 (ASIO)** | 키음이 밀리고 곡이 길어지면 싱크가 어긋나기 쉬움 | 전용 **MacCoreASIO** 내장. 인게임 사운드 설정에서 바로 선택 가능 (Discord, YouTube 동시 출력) |
+| **프레임과 노트 낙하** | 알림, HDR 전환, BGA 부하로 미세 끊김 발생 | 화면 끊김 원인을 자동 차단해 **240fps / 400fps** 직결 구동. Apple 하드웨어 가속 BGA 지원 |
+| **키 입력과 판정** | 한/영 꼬임, 절전 모드, Steam 백그라운드 부하 간섭 | 일반 키와 좌/우 Shift 직결 전달, 영문 입력기 자동 고정, Steam 백그라운드 부하 격리 |
+| **정밀 영점 조절기** | 이어폰이나 모니터를 바꿀 때마다 감으로 판정 재조정 | 플레이 중 실제 타점 오차(`ms`)와 FAST/SLOW 비율을 측정해 최적 판정값 추천 및 장치별 자동 환산 |
 
 ---
 
-## 실제 구동 및 플레이 검증
-
-Apple Silicon 맥북에서 내장 스피커 환경과 외장 165Hz 모니터 + 유선 이어폰 환경을 모두 직접 플레이하며 검증한 결과입니다.
+## 플레이 검증
 
 ![실제 맥북 인게임 플레이 데모](docs/img/gameplay-demo.gif)
 
@@ -46,69 +42,39 @@ Apple Silicon 맥북에서 내장 스피커 환경과 외장 165Hz 모니터 + �
 |---|---|
 | ![Eternalize 4B SC 10 99.93% MAX COMBO](docs/img/result-eternalize.jpg) | ![PARALLAX TRACE 4B SC 12 99.75% MAX COMBO](docs/img/result-parallax-trace.jpg) |
 
-- **실측 검증 기기**: MacBook Pro (Apple M4 Pro, 48GB). M1 / M2 / M3 맥북도 동일한 Apple Silicon 구조(macOS 14+)를 지원하도록 설계되었으며, 기기별 실사용 피드백은 Issues로 받고 있습니다.
-- **내장 환경 (42분 연속 측정)**: 내장 120Hz 화면 + 내장 스피커(`18.0ms`) + 외장 키보드 조합에서 `240 fps` 창모드 평균 **239.8 ~ 240.0 FPS** 유지, 체감 끊김 및 발열 저하 없음.
-- **데스크 환경 (외장 165Hz + 유선 이어폰)**: 외장 165Hz 모니터 + 3.5mm 유선 이어폰(`4.0ms`) + 외장 키보드 조합에서 `Unlimited` 창모드 약 **400 FPS Direct 직결**(프레임 간격 p99 `3.79ms`) 확인.
-- **정밀 영점 조절기 검증 (총 13,422노트)**: 내장 스피커(`+2`)에서 유선 이어폰(`4.0ms`, 약 14ms 단축)으로 옮길 때 발생한 FAST 쏠림을 내장 영점 조절기로 측정해 **+20**으로 수렴시켰으며, 적용 전후로 `Crazy` (`98.82% -> 99.87%`), `Rush` (`99.34% -> 99.86%`)부터 `BORDERLINE 99.99%`, `Cross Destiny 100.00% PERFECT PLAY`까지 안정적으로 기록했습니다.
+- **검증 기기**: MacBook Pro (M4 Pro, 48GB / macOS 14+, M1~M3 Apple Silicon 지원)
+- **내장 화면 (120Hz + 내장 스피커)**: 42분 연속 플레이 평균 **239.8 ~ 240.0 FPS** 유지, 끊김 및 발열 저하 없음
+- **외장 모니터 (165Hz + 유선 이어폰)**: `Unlimited` 창모드 약 **400 FPS** 직결 (p99 `3.79ms`), 영점 조절기 13,422노트 측정으로 `+20` 적용 (`Crazy` `98.82% -> 99.87%`, `Rush` `99.34% -> 99.86%`)
 
 ---
 
-## 내장 정밀 영점 조절기 (왜 만들었나요?)
+## 설치 방법
 
-처음에는 **맥북 내장 화면(120Hz) + 맥북 내장 스피커(`18.0ms`) + 외장 키보드** 환경에서 인게임 `판정 타이밍 조절 +2`로 쾌적하게 플레이했습니다. 하지만 **외장 165Hz 모니터 + 3.5mm 유선 이어폰(`4.0ms`) + 외장 키보드** 환경으로 바꾸자 소리가 약 14ms 빨라지고 화면 주사율도 달라지면서, 기존 세팅으로는 계속 FAST 판정이 쏟아졌습니다.
+**지원 환경**: Apple Silicon Mac (M1~M4), macOS 14.0+, 정품 Steam DJMAX RESPECT V
 
-이처럼 출력 장치나 모니터를 바꿀 때마다 감으로 판정 숫자를 다시 찾는 스트레스를 없애기 위해 런처 안에 **정밀 영점 조절기**를 직접 내장했습니다.
-
-- **오버레이 없는 120fps 정밀 측정**: 게임 위에 창을 띄우지 않고(`Direct` 화면 직결 유지) 백그라운드에서 노트 도달 시각과 키 입력 시각(`ms`), 화면의 `FAST`/`SLOW` 비율을 함께 분석해 정확한 인게임 판정 숫자를 계산합니다.
-- **누적 수렴 및 장치별 1ms 자동 환산**: 서로 다른 3곡을 연속 측정해 곡별 채보 편차를 상쇄하고, 여러 번 측정할수록 노트 수 가중 평균으로 단 하나의 영점에 수렴합니다. 저장된 영점은 스피커/이어폰/DAC/모니터를 바꿀 때 CoreAudio 실측 지연 차이를 `1ms` 단위로 자동 환산해 추천합니다.
-
-### 사용 순서 (최초 1회 설정 30초)
-1. 런처 상단의 **영점 조절**을 열고 macOS 권한 2개(`화면 기록`, `입력 모니터링`)를 허용한 뒤 런처를 다시 엽니다.
-2. 기어 설정에서 본인 버튼 모드와 키 배열(예: `DFJK` / `DFKL`)을 고르고, 게임 플레이 화면에서 **게임 화면 스냅샷 가져오기 -> 기어 + 판정선 자동 감지**를 누릅니다.
-3. 상단 `현재 디맥 판정`을 실제 인게임 값에 맞춘 뒤 **정밀 영점 측정 시작**을 누르고, 서로 다른 **3곡을 연속 플레이**한 뒤 **측정 종료 및 영점 계산**을 누릅니다. (인게임 `FAST/SLOW 표시 ON` 권장)
-4. 추천된 값을 인게임에 적용하고 **영점 저장**을 누르면 끝납니다. (실수로 시작 전 판정값을 잘못 적었더라도 결과 화면에서 바로 고쳐 재계산할 수 있습니다.)
-
----
-
-## 설치 및 빠른 시작
-
-**지원 환경**: Apple Silicon 맥 (`M4 Pro` 실측 검증 완료 / `M1 ~ M3` 동일 아키텍처 지원 예정), macOS 14.0+, 정품 Steam DJMAX RESPECT V
-
-### 방법 1. 원클릭 앱 설치 (추천, 터미널 빌드 불필요)
-
-1. [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest)에서 **DJMAX-Launcher-v0.2.0.dmg** 파일을 내려받습니다.
-2. DMG를 열어 **DJMAX Launcher.app**을 **Applications(응용 프로그램)** 폴더로 드래그합니다.
-3. 앱을 실행한 뒤 화면의 버튼만 순서대로 누르면 끝납니다.
-   - **1단계: 원클릭 엔진 설치** (검증된 커스텀 Wine + DXMT + MacCoreASIO 엔진 자동 다운로드)
-   - **2단계: 원클릭 Steam 설치** → **Steam 열기**로 로그인 및 게임 설치
-   - **DJMAX RESPECT V 실행**
+1. [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest)에서 **DJMAX-Launcher-v0.2.0.dmg**를 내려받아 **Applications** 폴더로 옮깁니다.
+2. 앱을 열고 화면 순서대로 클릭합니다.
+   - **원클릭 엔진 설치** → **원클릭 Steam 설치** → **Steam 열기**로 게임 설치 → **DJMAX RESPECT V 실행**
+3. 내장 SSD 용량이 부족하면 런처의 **저장 폴더 변경 (외장 SSD)...** 버튼으로 게임 폴더만 외장 SSD에 연결할 수 있습니다.
 
 > [!NOTE]
-> 무료 오픈소스 앱이라 Apple 유료 개발자 서명이 없습니다. 처음 켤 때 macOS 보안 경고가 뜨면 **시스템 설정 > 개인정보 보호 및 보안 > 확인 없이 열기**를 누르거나, 터미널에 아래 한 줄만 입력해 주세요.
+> 무료 오픈소스 앱이라 처음 실행 시 macOS 보안 경고가 뜰 수 있습니다. **시스템 설정 > 개인정보 보호 및 보안 > 확인 없이 열기**를 누르거나 터미널에 아래 명령을 한 번 입력해 주세요.
 > ```bash
 > xattr -cr "/Applications/DJMAX Launcher.app"
 > ```
 
-> [!TIP]
-> 내장 SSD 용량이 부족하면 런처의 **저장 폴더 변경 (외장 SSD)...** 버튼으로 게임 폴더만 외장 SSD에 연결해 쓸 수 있습니다.
-
 <details>
-<summary><b>🛠 방법 2. 소스 코드에서 직접 빌드하기 (개발자용, Homebrew 필요)</b></summary>
+<summary><b>🛠 소스 코드에서 직접 빌드하기 (개발자용, Homebrew 필요)</b></summary>
 
 <br>
 
 ```bash
-# 1. 저장소 내려받기 및 런처 앱 설치
 git clone https://github.com/hangyodong123/djmax-respect-v-on-macos.git
 cd djmax-respect-v-on-macos
 chmod +x scripts/package-app.sh scripts/install-engine.sh scripts/build-custom-engine.sh
 ./scripts/package-app.sh
 cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
-
-# 2. 검증된 기본 실행 환경 설치 (Wine Staging 11.23 + DXMT v0.81, ~250 MB)
 ./scripts/install-engine.sh
-
-# 3. 디제이맥스 전용 저지연 엔진 빌드 (약 5분)
 ./scripts/build-custom-engine.sh
 ```
 
@@ -116,23 +82,20 @@ cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
 
 ---
 
-## 핵심 권장 세팅 (내장 환경 vs 외장 모니터 + 유선 이어폰)
+## 권장 세팅
 
-사용 환경(모니터 주사율, 스피커 vs 유선 이어폰)에 따라 프레임 제한과 판정 타이밍을 다르게 맞추는 것이 핵심입니다.
+출력 장치와 모니터 주사율에 따라 프레임 제한과 판정 타이밍이 달라집니다.
 
 | 구분 | 맥북 내장 환경 (내장 120Hz + 내장 스피커 + 외장 키보드) | 데스크 환경 (외장 165Hz 모니터 + 유선 이어폰 + 외장 키보드) |
 |---|---|---|
-| **실효 오디오 지연** | 약 `18.0 ms` (`MacCoreASIO 64 Samples`) | 약 `4.0 ms` (`MacCoreASIO 64 Samples`, 약 14ms 단축) |
-| **DISPLAY (F10)** | `Windowed`, `1800 × 1013`, 계단현상 방지 `Off`, **`240 fps`** | `Windowed`, 계단현상 방지 `Off`, **`Unlimited`** (약 400 FPS 직결) |
-| **SOUND (F10)** | `[ASIO] DJMAX Mac CoreASIO`, 오디오 버퍼 `최소(64)`, 백그라운드 소리 `OFF` | 동일 (`[ASIO] DJMAX Mac CoreASIO`, 오디오 버퍼 `최소(64)`) |
-| **CONTROL (F10)** | `입력 확인 빈도 1000 (1ms)`, 진동 `OFF` | 동일 (`입력 확인 빈도 1000 (1ms)`, 진동 `OFF`) |
-| **GAME (F10)** | `BGA OFF` (또는 `ON`), 오프닝 영상 `OFF`, **판정 타이밍 조절 `+2`**, 노트 출력 `0ms` | `BGA OFF` (또는 `ON`), 오프닝 영상 `OFF`, **판정 타이밍 조절 `+20`**, 노트 출력 `0ms` |
-
-> [!TIP]
-> 위 판정 타이밍(`+2` / `+20`)은 실측 기준 예시이며, 사용 중인 이어폰이나 DAC, 모니터에 따라 달라집니다. 런처 상단 **영점 조절** 버튼으로 3곡만 측정하면 본인 장비의 정확한 숫자를 바로 찾을 수 있습니다.
+| **오디오 지연** | 약 `18.0 ms` (`MacCoreASIO 64`) | 약 `4.0 ms` (`MacCoreASIO 64`, 약 14ms 단축) |
+| **DISPLAY (F10)** | `Windowed`, `1800 × 1013`, 계단현상 방지 `Off`, **`240 fps`** | `Windowed`, 계단현상 방지 `Off`, **`Unlimited`** (약 400 FPS) |
+| **SOUND (F10)** | `[ASIO] DJMAX Mac CoreASIO`, 버퍼 `최소(64)`, 백그라운드 소리 `OFF` | 동일 |
+| **CONTROL (F10)** | `입력 확인 빈도 1000 (1ms)`, 진동 `OFF` | 동일 |
+| **GAME (F10)** | `BGA OFF` (또는 `ON`), 오프닝 `OFF`, **판정 타이밍 `+2`**, 노트 출력 `0ms` | `BGA OFF` (또는 `ON`), 오프닝 `OFF`, **판정 타이밍 `+20`**, 노트 출력 `0ms` |
 
 <details>
-<summary><b>📸 실제 쾌적 구동 인게임 세팅 스크린샷 보기 (DISPLAY / GAME / SOUND / CONTROL)</b></summary>
+<summary><b>📸 인게임 권장 세팅 스크린샷 보기 (DISPLAY / GAME / SOUND / CONTROL)</b></summary>
 
 <br>
 
@@ -148,67 +111,75 @@ cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
 
 ---
 
-## 상세 가이드 (클릭해서 펼치기)
+## 정밀 영점 조절기
+
+맥북 내장 스피커(`18ms`)에서 유선 이어폰(`4ms`)이나 외장 모니터로 바꾸면 소리 지연과 주사율이 달라져 기존 판정 타이밍이 어긋납니다. 런처 상단의 **영점 조절** 기능은 게임 위에 오버레이를 띄우지 않고(`Direct` 출력 유지) 백그라운드에서 노트 도달 시각과 키 입력 시각, `FAST`/`SLOW` 비율을 분석해 본인 장비에 맞는 판정값을 계산합니다.
+
+1. **영점 조절** 창에서 macOS 권한 2개(`화면 기록`, `입력 모니터링`)를 허용하고 런처를 다시 엽니다.
+2. 버튼 모드와 키 배열(예: `DFJK` / `DFKL`)을 맞춘 뒤, 플레이 화면에서 **게임 화면 스냅샷 가져오기 → 기어 + 판정선 자동 감지**를 누릅니다. (최초 1회)
+3. `현재 디맥 판정`을 인게임 값과 맞춘 뒤 **정밀 영점 측정 시작**을 누르고 서로 다른 **3곡을 연속 플레이**한 다음 **측정 종료**를 누릅니다. (인게임 `FAST/SLOW 표시 ON` 권장)
+4. 추천값을 저장하면 이후 스피커, 이어폰, 모니터를 바꿀 때 오디오 지연 차이를 `1ms` 단위로 자동 환산해 줍니다.
+
+---
+
+## 추가 가이드
 
 <details>
-<summary><b>🍎 macOS 필수 체크 및 게임 중 방해 금지 모드 자동화 (1분 설정)</b></summary>
+<summary><b>🍎 macOS 필수 체크 및 방해 금지 모드 자동화 (1분 설정)</b></summary>
 
 <br>
 
-- **저전력 모드 OFF**: `시스템 설정 > 배터리`에서 저전력 모드가 켜지면 120Hz 화면이 60Hz로 내려갑니다.
-- **고정 키, 느린 키 OFF**: `시스템 설정 > 손쉬운 사용 > 키보드`에서 꺼 두어야 사이드 트랙(Shift) 연타 시 방해가 없습니다.
-- **방해 금지 모드 자동화 (Apple 단축어 연동)**: 플레이 도중 알림 배너가 한 번만 떠도 화면이 순간 끊길 수 있습니다. macOS 기본 **단축어** 앱에서 1줄짜리 단축어 2개만 만들어 두면 게임 실행과 종료에 맞춰 자동으로 켜지고 꺼집니다.
-  1. 이름 `DJMAX 방해금지 켜기` → 액션: **집중 모드 설정** → 방해 금지 모드를 **끌 때까지 켬**
-  2. 이름 `DJMAX 방해금지 끄기` → 액션: **집중 모드 설정** → 방해 금지 모드를 **끔**
-  3. 런처 고급 설정에서 **게임 중 방해 금지 모드 자동화 (Apple 단축어 연동)** 토글을 켭니다.
+- **저전력 모드 OFF**: `시스템 설정 > 배터리`에서 켜져 있으면 120Hz 화면이 60Hz로 내려갑니다.
+- **고정 키, 느린 키 OFF**: `시스템 설정 > 손쉬운 사용 > 키보드`에서 꺼 두어야 Shift 연타 시 간섭이 없습니다.
+- **방해 금지 모드 자동화 (Apple 단축어)**: 게임 중 알림 배너가 뜨면 화면이 순간 끊길 수 있습니다. macOS **단축어** 앱에서 아래 2개를 만들고 런처 고급 설정의 자동화 토글을 켜 두면 게임 실행과 종료에 맞춰 자동 전환됩니다.
+  1. `DJMAX 방해금지 켜기` → 액션: **집중 모드 설정** → 방해 금지 모드를 **끌 때까지 켬**
+  2. `DJMAX 방해금지 끄기` → 액션: **집중 모드 설정** → 방해 금지 모드를 **끔**
 
 </details>
 
 <details>
-<summary><b>⚙️ 개발자용 기술 최적화 상세 (Wine 패치 4종, MacCoreASIO, CLI 진단 도구)</b></summary>
+<summary><b>⚙️ 개발자용 기술 상세 (Wine 패치 4종, MacCoreASIO, CLI)</b></summary>
 
 <br>
 
 #### 커스텀 CrossOver 26.3.0 Wine 패치 (`scripts/patches/`)
 - `01-winecoreaudio-lowlatency-period.patch`: 기본 Wine 오디오 버퍼 하한(`5~10ms`)을 `DJMAX_AUDIO_PERIOD_FRAMES`(`0.67~2.67ms`)로 축소
-- `02-kernelbase-steam-inproc-gpu.patch`: Steam 원본 수정 없이 `steamwebhelper.exe`에 `--in-process-gpu`를 자동 적용해 DXMT Steam 검은 화면 해결
-- `03-mfplat-dxmt-bga-video.patch`: Unity 6 `VideoPlayer`의 `MFCreateDXGIDeviceManager` 경로를 정리해 Apple VideoToolbox 풀컬러 BGA 재생 지원 (`GPU < 1ms`)
-- `04-winemac-raw-key-fastpath.patch`: 일반 키(`KeyDown`, `KeyUp`) 및 좌/우 Shift(`FlagsChanged`) 직결, 메인 스레드 IME 조회(`ImmProcessKey`) 캐싱, 게임 프로세스 내부 `NSActivityLatencyCritical` 적용
+- `02-kernelbase-steam-inproc-gpu.patch`: `steamwebhelper.exe`에 `--in-process-gpu` 자동 적용 (DXMT Steam 검은 화면 해결)
+- `03-mfplat-dxmt-bga-video.patch`: Unity 6 `VideoPlayer` 경로 정리로 Apple VideoToolbox 풀컬러 BGA 지원 (`GPU < 1ms`)
+- `04-winemac-raw-key-fastpath.patch`: 일반 키 및 좌/우 Shift 직결, IME 상태 캐싱, 게임 프로세스 내부 `NSActivityLatencyCritical` 적용
 
-#### 화면 및 오디오 세부 제어 (`MacCoreASIO`, `DXMT`, `WatchdogGuard`)
-- **DXMT 화면 직결**: `d3d11.preferredMaxFrameRate=0`과 `dxgi.forceSDR=True`를 명시 적용해 프레임 상한 대기와 HDR 화면 합성을 차단하고 Metal `Direct` 출력을 유지합니다.
-- **MacCoreASIO (`driver/maccoreasio/`)**: CoreAudio 실시간 스레드에 락프리 링버퍼와 원자 시계(seqlock)로 직결하며, Wine 시계(`mach_continuous_time`) 통일, 시작 전 버퍼 사전 충전, 언더런 자동 재동기화를 지원합니다.
-- **프로세스 격리 및 자동 복구 (`WatchdogGuard`)**: `DJMAX RESPECT V.exe`와 `wineserver`는 Apple Silicon P-코어 최우선(`Tier-0`), `steamwebhelper.exe`는 E-코어로 격리하며, 게임 종료나 비정상 종료 시 macOS 설정을 자동 원상복구합니다.
+#### 오디오, 화면, 프로세스 격리
+- **DXMT**: `d3d11.preferredMaxFrameRate=0`, `dxgi.forceSDR=True`로 Metal `Direct` 출력 유지
+- **MacCoreASIO (`driver/maccoreasio/`)**: 락프리 링버퍼 + 원자 시계(`mach_continuous_time`), 시작 전 사전 충전, 언더런 자동 재동기화
+- **WatchdogGuard**: 게임과 `wineserver`는 P-코어 최우선, `steamwebhelper`는 E-코어 격리, 비정상 종료 시 macOS 설정 자동 복구
 
 #### CLI 진단 명령어 (`djmax-cli`)
 ```bash
 CLI="/Applications/DJMAX Launcher.app/Contents/Resources/djmax-cli"
 
-"$CLI" doctor        # 엔진, CoreAudio 지연, SSD 여유 공간, 손쉬운 사용 키 통합 진단
-"$CLI" audio-probe   # 현재 오디오 출력 장치의 실제 버퍼 및 스트림 지연(ms) 조회
-"$CLI" hud-report    # Metal HUD 활성화 플레이 후 프레임 간격(p50/p95/p99/p99.9/최대) 분석
-"$CLI" recover       # 비정상 종료 후 macOS 오디오 및 입력기 설정 수동 원복
+"$CLI" doctor        # 엔진, CoreAudio 지연, SSD 용량, 손쉬운 사용 키 점검
+"$CLI" audio-probe   # 현재 출력 장치의 버퍼 및 스트림 지연(ms) 조회
+"$CLI" hud-report    # Metal HUD 로그 프레임 간격(p50/p95/p99/p99.9/최대) 분석
+"$CLI" recover       # 비정상 종료 후 macOS 오디오 및 입력기 수동 복구
 ```
 
 </details>
 
 <details>
-<summary><b>❓ 자주 묻는 질문 (FAQ) 및 완전 삭제 안내</b></summary>
+<summary><b>❓ FAQ 및 완전 삭제 안내</b></summary>
 
 <br>
 
-#### 자주 묻는 질문
-- **Q. 왜 전체화면 대신 창모드와 주사율 제한 없음을 권장하나요?**
-  macOS에서는 게임 외부에서 프레임 상한을 걸거나 화면 위에 다른 창이 겹치면 화면 표시가 한 박자 늦어집니다. 창모드에 주사율 제한을 풀고 배경 창을 숨기는 조합이 가장 반응이 빠르고 끊김이 적었습니다.
-- **Q. 오디오 버퍼를 64 대신 32로 낮추면 무조건 더 좋은가요?**
-  64와 32의 차이는 0.7ms 미만이라 체감이 거의 없고, 맥북 내장 스피커 자체의 소리 지연이 훨씬 큽니다. 평소에는 안정적인 64를 유지하고, 키음 지연을 확실히 줄이고 싶다면 **3.5mm 유선 이어폰이나 오디오 인터페이스** 연결을 먼저 추천합니다. 장치나 버퍼를 바꾼 뒤에는 인게임 판정 타이밍을 한 번 다시 맞춰 주세요.
-- **Q. 게임이 비정상 종료돼 입력기나 오디오가 그대로 남았어요.**
-  런처를 한 번 다시 열거나 `djmax-cli recover`를 실행하면 원래 macOS 설정으로 자동 복구됩니다.
+- **Q. 왜 전체화면 대신 창모드를 권장하나요?**
+  macOS에서는 창모드 + 배경 창 숨기기 + 주사율 제한 해제 조합이 가장 입력 지연이 적고 프레임이 일정했습니다.
+- **Q. 오디오 버퍼 32 Samples가 64보다 무조건 좋나요?**
+  64와 32의 차이는 0.7ms 미만이라 체감이 거의 없습니다. 안정적인 64를 유지하고, 키음 지연을 줄이려면 **유선 이어폰이나 오디오 인터페이스** 연결을 먼저 추천합니다.
+- **Q. 비정상 종료 후 입력기나 오디오가 그대로 남았어요.**
+  런처를 다시 열거나 `djmax-cli recover`를 실행하면 원래 설정으로 복구됩니다.
 
-#### 완전 삭제 안내
-프로그램과 생성된 보틀, 엔진, 설정을 모두 지우려면 아래 두 경로를 삭제하세요.
-1. 런처 앱: `/Applications/DJMAX Launcher.app` (및 빌드 폴더의 `dist/DJMAX Launcher.app`)
-2. 엔진, 보틀, 설정 폴더: `~/Library/Application Support/DJMAXMac` (외장 SSD에 게임 폴더를 연결했다면 해당 폴더도 별도 정리)
+#### 완전 삭제
+1. `/Applications/DJMAX Launcher.app` 삭제
+2. `~/Library/Application Support/DJMAXMac` 삭제 (외장 SSD에 게임 폴더를 연결했다면 해당 폴더도 정리)
 
 </details>
 
@@ -216,7 +187,7 @@ CLI="/Applications/DJMAX Launcher.app/Contents/Resources/djmax-cli"
 
 ## 버그 제보 및 기여
 
-사용 중 문제가 생기거나 개선 아이디어가 있다면 언제든 [Issues](https://github.com/hangyodong123/djmax-respect-v-on-macos/issues)나 [Pull Requests](https://github.com/hangyodong123/djmax-respect-v-on-macos/pulls)로 남겨 주세요. 확인 후 반영하고 수정하겠습니다.
+사용 중 문제가 생기거나 개선 의견이 있다면 [Issues](https://github.com/hangyodong123/djmax-respect-v-on-macos/issues)나 [Pull Requests](https://github.com/hangyodong123/djmax-respect-v-on-macos/pulls)로 남겨 주세요.
 
 ---
 
@@ -224,5 +195,5 @@ CLI="/Applications/DJMAX Launcher.app/Contents/Resources/djmax-cli"
 
 - 런처 UI, 호스트 최적화 엔진, CLI (`Sources/`, `Tests/`): **MIT License** ([LICENSE](LICENSE))
 - Wine 패치 및 `MacCoreASIO` 드라이버 (`scripts/patches/`, `driver/maccoreasio/`): **LGPL-2.1-or-later** ([LICENSE-LGPL-2.1](LICENSE-LGPL-2.1))
-- 《DJMAX RESPECT V》 게임 본체 및 리소스에 대한 모든 저작권은 NEOWIZ 및 Rocky Studio에 있습니다.
-- 이 프로젝트는 비공식 오픈소스 프로젝트이며 NEOWIZ, Rocky Studio, CodeWeavers, Valve, Steinberg와 아무런 제휴나 공식 관계가 없습니다. 본문에 언급된 모든 제품명과 상표는 각 권리자의 자산입니다.
+- 《DJMAX RESPECT V》 게임 본체 및 리소스의 모든 저작권은 NEOWIZ 및 Rocky Studio에 있습니다.
+- 이 프로젝트는 비공식 오픈소스이며 NEOWIZ, Rocky Studio, CodeWeavers, Valve, Steinberg와 무관합니다. 본문에 언급된 제품명과 상표는 각 권리자의 자산입니다.

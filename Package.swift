@@ -18,7 +18,11 @@ let package = Package(
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("Carbon"),
-                .linkedFramework("AppKit")
+                .linkedFramework("AppKit"),
+                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("Vision"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreVideo")
             ]
         ),
         .executableTarget(

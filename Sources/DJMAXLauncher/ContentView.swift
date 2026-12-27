@@ -16,6 +16,8 @@ final class LauncherViewModel: ObservableObject {
     @Published var engineInstallFraction: Double?
     @Published var showAdvancedSettings: Bool = false
     @Published var showInGameGuidePopover: Bool = false
+    @Published var showSyncCalibratorSheet: Bool = false
+    @Published var syncProfiles: [DeviceSyncProfile] = []
     @Published var consoleLogs: [String] = []
     private var activeActivityToken: NSObjectProtocol?
     private var powerStateObserver: NSObjectProtocol?
@@ -32,6 +34,7 @@ final class LauncherViewModel: ObservableObject {
             loaded.applyPlayMode(loaded.playMode, hardware: detected)
         }
         self.config = loaded
+        self.syncProfiles = SyncProfileStore.loadProfiles()
         try? LauncherPaths.saveConfig(loaded)
 
         appendLog("하드웨어 자동 감지 완료: \(detected.summaryText)")
@@ -134,9 +137,28 @@ final class LauncherViewModel: ObservableObject {
         }
     }
 
+    var currentSyncRecommendation: DeviceSyncRecommendation {
+        let audioName = audioTelemetry?.deviceName ?? "기본 오디오 장치"
+        let effectiveAudioMs: Double = {
+            guard let audio = audioTelemetry else { return 4.0 }
+            return SyncProfileStore.effectiveAudioLatencyMs(
+                telemetry: audio,
+                targetBufferFrames: config.latencyPreset.audioPeriodFrames
+            )
+        }()
+        return SyncProfileStore.resolveRecommendation(
+            profiles: syncProfiles,
+            audioDeviceName: audioName,
+            currentAudioLatencyMs: effectiveAudioMs,
+            displayName: hardware.displayName,
+            displayRefreshHz: hardware.displayMaxRefreshHz
+        )
+    }
+
     func refreshTelemetry() {
         hardware = HardwareDetector.detectCurrentMac()
         audioTelemetry = try? AudioOptimizer.probeDefaultOutputDevice()
+        syncProfiles = SyncProfileStore.loadProfiles()
         let steamExe = BottleManager.steamExecutableURL(bottleRootPath: config.bottleRootPath)
         isSteamInstalled = FileManager.default.fileExists(atPath: steamExe.path)
 
@@ -557,6 +579,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     detectedHardwareBanner
+                    syncRecommendationBanner
                     modeSelectionSection
                     quickSetupOrReadyCard
                     advancedSettingsDisclosure
@@ -566,6 +589,21 @@ struct ContentView: View {
 
             Divider()
             primaryLaunchBar
+        }
+        .sheet(isPresented: $vm.showSyncCalibratorSheet) {
+            SyncCalibratorView(
+                vm: SyncCalibratorViewModel(
+                    hardware: vm.hardware,
+                    audioTelemetry: vm.audioTelemetry,
+                    activeBufferFrames: vm.config.latencyPreset.audioPeriodFrames,
+                    onProfilesChanged: { updated in
+                        vm.syncProfiles = updated
+                    }
+                ),
+                onClose: {
+                    vm.showSyncCalibratorSheet = false
+                }
+            )
         }
     }
 
@@ -589,6 +627,13 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            Button {
+                vm.showSyncCalibratorSheet = true
+            } label: {
+                Label("영점 조절", systemImage: "metronome")
+            }
+            .help("장치별 영점 프로필 관리 및 실전 노트별 ms 정밀 영점 측정을 엽니다.")
+
             Button {
                 vm.showInGameGuidePopover.toggle()
             } label: {
@@ -634,6 +679,39 @@ struct ContentView: View {
                 )
             }
         }
+    }
+
+    private var syncRecommendationBanner: some View {
+        let rec = vm.currentSyncRecommendation
+        let accentColor: Color = {
+            switch rec {
+            case .exactSaved: return .green
+            case .convertedFromReference: return .accentColor
+            case .uncalibrated: return .secondary
+            }
+        }()
+        return HStack(spacing: 12) {
+            Image(systemName: "metronome.fill")
+                .font(.callout)
+                .foregroundStyle(accentColor)
+            Text(rec.summaryBadgeText)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Spacer()
+            Button(rec.suggestedJudgmentTiming == nil ? "정밀 영점 측정 · 등록" : "영점 재측정 / 프로필 관리") {
+                vm.showSyncCalibratorSheet = true
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(accentColor.opacity(0.25), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     private func infoChip(icon: String, title: String, value: String, ok: Bool) -> some View {

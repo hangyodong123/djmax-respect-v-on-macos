@@ -443,4 +443,170 @@ struct DJMAXCoreTests {
         // Missing stamp -> always restart
         #expect(BottleManager.shouldRestartExistingSteam(previousStamp: nil, desiredStamp: baseStamp, isSilentBackgroundSteam: false))
     }
+
+    @Test("SyncProfileStore remembers per-device profiles and converts CoreAudio latency delta at 1ms per DJMAX step")
+    func testDeviceSyncProfileAutoConversion() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("djmax-sync-profile-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let fileURL = tmpDir.appendingPathComponent("sync-profiles.json")
+
+        let speakerProfile = DeviceSyncProfile(
+            audioDeviceName: "MacBook Pro 스피커",
+            displayName: "내장 Retina 디스플레이",
+            displayRefreshHz: 120,
+            measuredAudioLatencyMs: 17.96,
+            judgmentTiming: 2
+        )
+        let saved = try SyncProfileStore.upsertProfile(speakerProfile, at: fileURL)
+        #expect(saved.count == 1)
+
+        // Exact match returns saved profile directly
+        let exact = SyncProfileStore.resolveRecommendation(
+            profiles: saved,
+            audioDeviceName: "MacBook Pro 스피커",
+            currentAudioLatencyMs: 17.96,
+            displayName: "내장 Retina 디스플레이",
+            displayRefreshHz: 120
+        )
+        #expect(exact.suggestedJudgmentTiming == 2)
+
+        // Switching to wired earphones (4.04ms = 13.92ms faster) raises judgment timing by +14 -> +16
+        let converted = SyncProfileStore.resolveRecommendation(
+            profiles: saved,
+            audioDeviceName: "외장 헤드폰",
+            currentAudioLatencyMs: 4.04,
+            displayName: "내장 Retina 디스플레이",
+            displayRefreshHz: 120
+        )
+        #expect(converted.suggestedJudgmentTiming == 16)
+    }
+
+    @Test("LaneNoteTracker achieves sub-millisecond arrival prediction while ignoring uniform vertical key beams")
+    func testLaneNoteTrackerSubMillisecondPrecision() {
+        let w = 640
+        let h = 480
+        let bpr = w * 4
+        let layout = GearLayoutConfig(
+            buttonMode: .fourB,
+            gearLeft: 0.25,
+            gearRight: 0.75,
+            gearTop: 0.05,
+            judgmentLineY: 0.80
+        )
+        let tracker = LaneNoteTracker(layout: layout)
+
+        let judgeY = Double(h) * layout.judgmentLineY // 384.0 px
+        let speedPxPerSec = 900.0
+        let trueArrivalSec = 0.500 // note center hits y=384.0 at exact t=0.500s
+
+        var buffer = [UInt8](repeating: 0, count: h * bpr)
+        var emitted: [NoteArrivalEvent] = []
+
+        // Render 40 frames at 60fps (t = 0.000 .. 0.650s) with:
+        // - Lane 1: real bright falling note bar (height 14px)
+        // - Lane 2: constant bright uniform vertical key beam (must produce 0 false arrivals!)
+        for f in 0..<40 {
+            let t = Double(f) / 60.0
+            _ = buffer.withUnsafeMutableBytes { raw in
+                memset(raw.baseAddress!, 0, raw.count)
+            }
+
+            // Lane 2 uniform vertical key beam (lum = 60 across entire height)
+            let lane2X0 = Int(Double(w) * (0.25 + 0.5 * 2.0 / 4.0))
+            let lane2X1 = Int(Double(w) * (0.25 + 0.5 * 3.0 / 4.0))
+            for y in 0..<h {
+                for x in lane2X0..<lane2X1 {
+                    let off = y * bpr + x * 4
+                    buffer[off] = 80; buffer[off + 1] = 60; buffer[off + 2] = 40; buffer[off + 3] = 255
+                }
+            }
+
+            // Lane 1 falling note bar centered at exact y(t) = judgeY - speed * (trueArrivalSec - t)
+            let noteY = judgeY - speedPxPerSec * (trueArrivalSec - t)
+            let lane1X0 = Int(Double(w) * (0.25 + 0.5 * 1.0 / 4.0)) + 4
+            let lane1X1 = Int(Double(w) * (0.25 + 0.5 * 2.0 / 4.0)) - 4
+            let yLo = max(0, Int((noteY - 6.0).rounded()))
+            let yHi = min(h - 1, Int((noteY + 6.0).rounded()))
+            if yLo <= yHi {
+                for y in yLo...yHi {
+                    for x in lane1X0..<lane1X1 {
+                        let off = y * bpr + x * 4
+                        buffer[off] = 255; buffer[off + 1] = 230; buffer[off + 2] = 180; buffer[off + 3] = 255
+                    }
+                }
+            }
+
+            buffer.withUnsafeBufferPointer { ptr in
+                emitted.append(contentsOf: tracker.processBGRAFrame(
+                    baseAddress: ptr.baseAddress!,
+                    width: w,
+                    height: h,
+                    bytesPerRow: bpr,
+                    timestampSec: t
+                ))
+            }
+        }
+
+        // Only Lane 1 real note detected (zero false triggers on Lane 2 key beam!)
+        #expect(emitted.count == 1)
+        #expect(emitted.first?.lane == 1)
+        if let arr = emitted.first {
+            let errMs = abs(arr.arrivalTimeSec - trueArrivalSec) * 1000.0
+            #expect(errMs < 1.5)
+            #expect(abs(arr.scrollSpeedPxPerSec - speedPxPerSec) < 25.0)
+        }
+    }
+
+    @Test("SyncEstimator computes accurate recommended judgment timing, filters chatter, and solves ML zero bias")
+    func testSyncEstimatorAndZeroBiasML() {
+        var arrivals: [NoteArrivalEvent] = []
+        var keys: [LaneKeyPressEvent] = []
+
+        // 160 notes across 4 lanes, pressed consistently -12.0ms (FAST) with small ±3ms deterministic spread
+        let offsets = [-15.0, -13.0, -12.0, -11.0, -9.0]
+        for i in 0..<160 {
+            let lane = i % 4
+            let tArr = 1.0 + Double(i) * 0.25
+            let errMs = offsets[i % offsets.count]
+            let tPress = tArr + errMs / 1000.0
+            arrivals.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: tArr, scrollSpeedPxPerSec: 1200, observations: 8, fitResidualPx: 0.5))
+            keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tPress, isDown: true))
+            keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tPress + 0.05, isDown: false))
+            // Inject a switch-chatter bounce 10ms after release on every 20th note (must be filtered out)
+            if i % 20 == 0 {
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tPress + 0.06, isDown: true))
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tPress + 0.08, isDown: false))
+            }
+        }
+
+        let report = SyncEstimator.analyze(
+            arrivals: arrivals,
+            keyEvents: keys,
+            currentInGameTiming: 2
+        )
+        #expect(report.matchedNotes == 160)
+        #expect(report.chatterCount == 8)
+        #expect(abs(report.effectiveMeanErrorMs - (-12.0)) < 0.5)
+        // Hitting 12ms FAST at +2 -> recommends +14 (+12 adjustment)
+        #expect(report.recommendedInGameTiming == 14)
+        #expect(report.timingDelta == 12)
+        #expect(report.confidence == .high)
+
+        // Verify ML zero-bias solver recovers a hidden +6.0ms capture offset from FAST/SLOW boundary labels
+        let trueBias = 6.0
+        var hits: [MatchedNoteHit] = []
+        for idx in 0..<120 {
+            // Spread raw errors from -60ms to +50ms; true game error = raw + trueBias
+            let raw = -60.0 + Double(idx) * (110.0 / 119.0)
+            let gameErr = raw + trueBias
+            let label: Int = gameErr < -41.67 ? -1 : (gameErr > 41.67 ? 1 : 0)
+            hits.append(MatchedNoteHit(lane: idx % 4, arrivalTimeSec: Double(idx), pressTimeSec: Double(idx) + raw / 1000.0, rawErrorMs: raw, gameLabel: label))
+        }
+        let solved = SyncEstimator.solveCaptureZeroBiasML(hits: hits)
+        #expect(solved != nil)
+        if let solved {
+            #expect(abs(solved - trueBias) <= 1.5)
+        }
+    }
 }

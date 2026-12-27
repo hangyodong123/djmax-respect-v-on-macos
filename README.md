@@ -30,17 +30,17 @@ Apple Silicon(M1~M4) 맥북에서 [DJMAX RESPECT V](https://store.steampowered.c
 
 ![실제 맥북 인게임 플레이 데모](docs/img/gameplay-demo.gif)
 
-| Cross Destiny (feat. Moreen) (4B SC 5) | BORDERLINE (4B SC 7) |
+| New Fantasy (feat. Crystal Tea) (4B SC 6) | Cross Destiny (feat. Moreen) (4B SC 5) |
 |---|---|
-| ![Cross Destiny 4B SC 5 100.00% PERFECT PLAY](docs/img/result-cross-destiny-pp.jpg) | ![BORDERLINE 4B SC 7 99.99% MAX COMBO](docs/img/result-borderline.jpg) |
+| ![New Fantasy 4B SC 6 100.00% PERFECT PLAY](docs/img/result-new-fantasy-pp.jpg) | ![Cross Destiny 4B SC 5 100.00% PERFECT PLAY](docs/img/result-cross-destiny-pp.jpg) |
 
-| Aria (feat. DIEIN) (4B SC 10) | To. Jealousy (feat. uyu) (4B SC 9) |
+| BORDERLINE (4B SC 7) | Aria (feat. DIEIN) (4B SC 10) |
 |---|---|
-| ![Aria 4B SC 10 99.97% MAX COMBO](docs/img/result-aria.jpg) | ![To. Jealousy 4B SC 9 99.95% MAX COMBO](docs/img/result-to-jealousy.jpg) |
+| ![BORDERLINE 4B SC 7 99.99% MAX COMBO](docs/img/result-borderline.jpg) | ![Aria 4B SC 10 99.97% MAX COMBO](docs/img/result-aria.jpg) |
 
-| Eternalize (4B SC 10) | PARALLAX TRACE (feat. H1AH) (4B SC 12) |
+| To. Jealousy (feat. uyu) (4B SC 9) | PARALLAX TRACE (feat. H1AH) (4B SC 12) |
 |---|---|
-| ![Eternalize 4B SC 10 99.93% MAX COMBO](docs/img/result-eternalize.jpg) | ![PARALLAX TRACE 4B SC 12 99.75% MAX COMBO](docs/img/result-parallax-trace.jpg) |
+| ![To. Jealousy 4B SC 9 99.95% MAX COMBO](docs/img/result-to-jealousy.jpg) | ![PARALLAX TRACE 4B SC 12 99.75% MAX COMBO](docs/img/result-parallax-trace.jpg) |
 
 - **검증 기기**: MacBook Pro (M4 Pro, 48GB / macOS 14+, M1~M3 Apple Silicon 지원)
 - **내장 화면 (120Hz + 내장 스피커)**: 42분 연속 플레이 평균 **239.8 ~ 240.0 FPS** 유지, 끊김 및 발열 저하 없음

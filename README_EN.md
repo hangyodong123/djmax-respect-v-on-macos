@@ -30,17 +30,17 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 
 ![Real macOS In-Game Gameplay Demo](docs/img/gameplay-demo.gif)
 
-| Cross Destiny (feat. Moreen) (4B SC 5) | BORDERLINE (4B SC 7) |
+| New Fantasy (feat. Crystal Tea) (4B SC 6) | Cross Destiny (feat. Moreen) (4B SC 5) |
 |---|---|
-| ![Cross Destiny 4B SC 5 100.00% PERFECT PLAY](docs/img/result-cross-destiny-pp.jpg) | ![BORDERLINE 4B SC 7 99.99% MAX COMBO](docs/img/result-borderline.jpg) |
+| ![New Fantasy 4B SC 6 100.00% PERFECT PLAY](docs/img/result-new-fantasy-pp.jpg) | ![Cross Destiny 4B SC 5 100.00% PERFECT PLAY](docs/img/result-cross-destiny-pp.jpg) |
 
-| Aria (feat. DIEIN) (4B SC 10) | To. Jealousy (feat. uyu) (4B SC 9) |
+| BORDERLINE (4B SC 7) | Aria (feat. DIEIN) (4B SC 10) |
 |---|---|
-| ![Aria 4B SC 10 99.97% MAX COMBO](docs/img/result-aria.jpg) | ![To. Jealousy 4B SC 9 99.95% MAX COMBO](docs/img/result-to-jealousy.jpg) |
+| ![BORDERLINE 4B SC 7 99.99% MAX COMBO](docs/img/result-borderline.jpg) | ![Aria 4B SC 10 99.97% MAX COMBO](docs/img/result-aria.jpg) |
 
-| Eternalize (4B SC 10) | PARALLAX TRACE (feat. H1AH) (4B SC 12) |
+| To. Jealousy (feat. uyu) (4B SC 9) | PARALLAX TRACE (feat. H1AH) (4B SC 12) |
 |---|---|
-| ![Eternalize 4B SC 10 99.93% MAX COMBO](docs/img/result-eternalize.jpg) | ![PARALLAX TRACE 4B SC 12 99.75% MAX COMBO](docs/img/result-parallax-trace.jpg) |
+| ![To. Jealousy 4B SC 9 99.95% MAX COMBO](docs/img/result-to-jealousy.jpg) | ![PARALLAX TRACE 4B SC 12 99.75% MAX COMBO](docs/img/result-parallax-trace.jpg) |
 
 - **Tested Machine**: MacBook Pro (M4 Pro, 48GB / macOS 14+, supports M1 to M4 Apple Silicon)
 - **Built-In Display (120Hz + Built-In Speakers)**: 42-minute continuous play held **239.8 to 240.0 FPS** with no stutters or thermal throttling

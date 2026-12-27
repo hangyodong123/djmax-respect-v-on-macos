@@ -412,13 +412,29 @@ final class LauncherViewModel: ObservableObject {
         let restoreLogs = WatchdogGuard.recoverIfNeeded()
         restoreLogs.forEach { appendLog($0) }
         BottleManager.restoreSteamWebHelperPriority()
-        BottleManager.cleanupOrphanedWineDevices()
         if let token = activeActivityToken {
             InputOptimizer.endLatencyCriticalActivity(token)
             activeActivityToken = nil
         }
         if didHideLauncher {
             NSApp.unhide(nil)
+        }
+        // If DJMAX was launched via headless `-silent` Steam, wait briefly for Steam's post-exit sync
+        // and then cleanly stop the invisible background Steam session so it neither drains battery
+        // nor goes stale across macOS sleep/wake cycles.
+        if !steamOnly, BottleManager.hasSilentBackgroundSteam(),
+           !BottleManager.isProcessRunning(matching: "DJMAX RESPECT V.exe") {
+            let snapshot = config
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if !BottleManager.isProcessRunning(matching: "DJMAX RESPECT V.exe"),
+               BottleManager.hasSilentBackgroundSteam() {
+                await Task.detached {
+                    BottleManager.terminateWineSession(config: snapshot)
+                }.value
+                appendLog("[Steam 정리] 백그라운드 숨김 Steam 세션을 자동 종료했습니다 (배터리 절약 · 재실행 먹통 방지)")
+            }
+        } else {
+            BottleManager.cleanupOrphanedWineDevices()
         }
         isGameRunning = false
         refreshTelemetry()

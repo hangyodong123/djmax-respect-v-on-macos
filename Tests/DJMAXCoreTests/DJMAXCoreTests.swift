@@ -368,4 +368,38 @@ struct DJMAXCoreTests {
         #expect(remaining.previousInputSourceID == bogusInputID)
         #expect(remaining.modifiedPressAndHold == false)
     }
+
+    @Test("Stale headless -silent Steam sessions are always restarted while live visible Steam sessions are reused")
+    func testStaleSilentSteamRestartPolicy() {
+        let baseStamp = BottleManager.SteamEnvStamp(
+            engineTrack: "djmax_patched",
+            audioPeriodFrames: 64,
+            showMetalHUD: false,
+            hardwareBGADecoding: true,
+            targetRefreshRate: 0,
+            forceSDR: true,
+            dllOverrides: "mscoree=d",
+            rawKeyFastpath: "1"
+        )
+        var changedStamp = baseStamp
+        changedStamp = BottleManager.SteamEnvStamp(
+            engineTrack: "djmax_patched",
+            audioPeriodFrames: 128,
+            showMetalHUD: false,
+            hardwareBGADecoding: true,
+            targetRefreshRate: 0,
+            forceSDR: true,
+            dllOverrides: "mscoree=d",
+            rawKeyFastpath: "1"
+        )
+
+        // Visible Steam UI (`Steam 열기`) with identical settings -> reuse live session
+        #expect(!BottleManager.shouldRestartExistingSteam(previousStamp: baseStamp, desiredStamp: baseStamp, isSilentBackgroundSteam: false))
+        // Headless `-silent` Steam leftover -> always restart even when settings match
+        #expect(BottleManager.shouldRestartExistingSteam(previousStamp: baseStamp, desiredStamp: baseStamp, isSilentBackgroundSteam: true))
+        // Settings changed -> always restart
+        #expect(BottleManager.shouldRestartExistingSteam(previousStamp: baseStamp, desiredStamp: changedStamp, isSilentBackgroundSteam: false))
+        // Missing stamp -> always restart
+        #expect(BottleManager.shouldRestartExistingSteam(previousStamp: nil, desiredStamp: baseStamp, isSilentBackgroundSteam: false))
+    }
 }

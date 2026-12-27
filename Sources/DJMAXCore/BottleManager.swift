@@ -343,22 +343,16 @@ public struct BottleManager {
                 guard let data = try? Data(contentsOf: stampURL) else { return nil }
                 return try? JSONDecoder().decode(SteamEnvStamp.self, from: data)
             }()
-            if previousStamp != desiredStamp {
-                // Cleanly terminate the entire Wine session before relaunching Steam with new env vars.
-                // Avoid calling `steam.exe -shutdown` directly: if Steam is already exiting, that command
-                // spawns a new Steam instance without `-no-cef-sandbox` and triggers `steamwebhelper.exe` crashes.
-                let wineserverBin = wineBin.deletingLastPathComponent().appendingPathComponent("wineserver")
-                if FileManager.default.isExecutableFile(atPath: wineserverBin.path) {
-                    try? runWineProcess(executable: wineserverBin, arguments: ["-k"], environment: env)
-                    try? runWineProcess(executable: wineserverBin, arguments: ["-w"], environment: env)
-                }
-                for _ in 0..<10 {
-                    if !isProcessRunning(matching: "steam.exe") && !isProcessRunning(matching: "steamwebhelper.exe") {
-                        break
-                    }
-                    Thread.sleep(forTimeInterval: 0.3)
-                }
-                cleanupOrphanedWineDevices()
+            let isSilentBg = hasSilentBackgroundSteam()
+            if shouldRestartExistingSteam(
+                previousStamp: previousStamp,
+                desiredStamp: desiredStamp,
+                isSilentBackgroundSteam: isSilentBg
+            ) {
+                // Cleanly terminate the entire Wine session before relaunching Steam.
+                // This prevents stale `-silent` background Steam sessions (which frequently lose IPC
+                // responsiveness across macOS sleep/wake cycles) from silently ignoring `-applaunch`.
+                terminateWineSession(config: config, wineBin: wineBin, environment: env)
             }
         }
         // Clean up any leftover orphaned winedevice.exe from earlier terminated sessions (only if no wineserver is alive).
@@ -421,9 +415,52 @@ public struct BottleManager {
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
+    /// Returns true if an existing `steam.exe` process was launched headlessly with `-silent`.
+    /// Headless background Steam instances stay invisible after DJMAX exits and often drop `-applaunch`
+    /// IPC requests after macOS sleep/wake cycles.
+    public static func hasSilentBackgroundSteam() -> Bool {
+        for pid in matchingProcessIDs(matching: "steam.exe") {
+            guard let info = processInfo(for: pid) else { continue }
+            let tokens = info.fullCommandLine.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            if tokens.contains(where: { $0.caseInsensitiveCompare("-silent") == .orderedSame }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Cleanly shuts down the active Wine session (`wineserver -k` + `-w`) for the DJMAX Bottle
+    /// so invisible `-silent` Steam sessions never linger across days of sleep/wake draining battery
+    /// or blocking subsequent `-applaunch` requests.
+    public static func terminateWineSession(
+        config: LauncherConfig,
+        wineBin: URL? = nil,
+        environment: [String: String]? = nil
+    ) {
+        guard let resolvedWineBin = wineBin ?? (try? EngineManager.resolveActiveWineBinary(for: config.engineTrack)) else {
+            return
+        }
+        let env = environment ?? mergeWineLibraryPaths(
+            config.buildLaunchEnvironment(winePrefix: config.bottleRootPath),
+            wineBin: resolvedWineBin
+        )
+        let wineserverBin = resolvedWineBin.deletingLastPathComponent().appendingPathComponent("wineserver")
+        if FileManager.default.isExecutableFile(atPath: wineserverBin.path) {
+            try? runWineProcess(executable: wineserverBin, arguments: ["-k"], environment: env)
+            try? runWineProcess(executable: wineserverBin, arguments: ["-w"], environment: env)
+        }
+        for _ in 0..<10 {
+            if !isProcessRunning(matching: "steam.exe") && !isProcessRunning(matching: "steamwebhelper.exe") {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        cleanupOrphanedWineDevices()
+    }
+
     // MARK: - Internal Helpers
 
-    private struct SteamEnvStamp: Codable, Equatable {
+    struct SteamEnvStamp: Codable, Equatable {
         let engineTrack: String
         let audioPeriodFrames: UInt32
         let showMetalHUD: Bool
@@ -432,6 +469,14 @@ public struct BottleManager {
         let forceSDR: Bool
         let dllOverrides: String
         let rawKeyFastpath: String
+    }
+
+    static func shouldRestartExistingSteam(
+        previousStamp: SteamEnvStamp?,
+        desiredStamp: SteamEnvStamp,
+        isSilentBackgroundSteam: Bool
+    ) -> Bool {
+        previousStamp != desiredStamp || isSilentBackgroundSteam
     }
 
     private static func mergeWineLibraryPaths(_ baseEnv: [String: String], wineBin: URL) -> [String: String] {

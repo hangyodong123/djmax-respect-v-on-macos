@@ -294,8 +294,12 @@ public struct SyncProfileStore {
         return (totalFrames / rate) * 1000.0
     }
 
+    /// Maximum effective weight (in notes) retained from prior sessions so historical data smooths
+    /// chart-to-chart variance without freezing out genuine future shifts (e.g. new eartips or macOS updates).
+    public static let maxPriorEffectiveNotes: Int = 6000
+
     /// Projects the new note-weighted cumulative optimal judgment timing when adding a calibrated session
-    /// onto an existing device profile (eliminates single-session ±1~2ms ping-pong!).
+    /// onto an existing device profile, applying an upper weight cap on older sessions so adaptation stays responsive.
     public static func projectCumulativeOptimal(
         existingProfile: DeviceSyncProfile?,
         newMatchedNotes: Int,
@@ -308,8 +312,17 @@ public struct SyncProfileStore {
         let clampedNewNotes = max(1, newMatchedNotes)
         let totalNotes = prevNotes + clampedNewNotes
         let totalSessions = prevSessions + 1
-        let weightedSum = prevSum + Double(clampedNewNotes) * newExactOptimalTiming
-        let exact = weightedSum / Double(totalNotes)
+
+        let exact: Double
+        if prevNotes > 0 {
+            let prevMean = prevSum / Double(prevNotes)
+            let effectivePrevWeight = Double(min(prevNotes, maxPriorEffectiveNotes))
+            let newWeight = Double(clampedNewNotes)
+            exact = (effectivePrevWeight * prevMean + newWeight * newExactOptimalTiming) / (effectivePrevWeight + newWeight)
+        } else {
+            exact = newExactOptimalTiming
+        }
+        let weightedSum = exact * Double(totalNotes)
         let rounded = max(-50, min(50, Int(exact.rounded())))
         return CumulativeSyncProjection(
             totalNotes: totalNotes,

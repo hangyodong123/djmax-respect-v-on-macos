@@ -668,6 +668,12 @@ public enum SyncEstimator {
         let curPct = (Double(curInWin) / Double(alignedErrors.count)) * 100.0
         let projPct = (Double(projInWin) / Double(alignedErrors.count)) * 100.0
 
+        let usedTwoSidedTailRatio = fastLabels >= 5 && slowLabels >= 5 && hits.count >= 100 && robustJitter >= 4.0
+        let hasStrongZeroBias =
+            usedTwoSidedTailRatio
+            || (biasLocked && labeledHits.count >= 10)
+            || (!biasLocked && fallbackZeroBiasAtTimingZeroMs != nil)
+
         let confidence: SyncConfidenceLevel = {
             if !silentLanes.isEmpty {
                 return .low
@@ -675,7 +681,7 @@ public enum SyncEstimator {
             if !hasCalibratedBias && abs(effectiveMean) >= 22.0 {
                 return .low
             }
-            if hits.count >= 120 && robustJitter <= 18.0 && hasCalibratedBias {
+            if hits.count >= 120 && robustJitter <= 18.5 && hasCalibratedBias && hasStrongZeroBias {
                 return .high
             } else if hits.count >= 40 && robustJitter <= 28.0 {
                 return .medium

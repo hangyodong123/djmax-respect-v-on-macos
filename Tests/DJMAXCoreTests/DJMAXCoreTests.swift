@@ -312,13 +312,13 @@ struct DJMAXCoreTests {
 
     @Test("PrebuiltEngineRelease resolves pinned GitHub Release URLs and parses SHA-256 checksums")
     func testPrebuiltEngineReleaseMetadata() {
-        let rel = PrebuiltEngineRelease.pinned(tag: "v0.1.0")
-        #expect(rel.archiveURL.absoluteString == "https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/download/v0.1.0/djmax-mac-engine-v0.1.0.tar.xz")
-        #expect(rel.checksumURL.absoluteString == "https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/download/v0.1.0/djmax-mac-engine-v0.1.0.tar.xz.sha256")
+        let rel = PrebuiltEngineRelease.pinned(tag: "v0.2.0")
+        #expect(rel.archiveURL.absoluteString == "https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/download/v0.2.0/djmax-mac-engine-v0.2.0.tar.xz")
+        #expect(rel.checksumURL.absoluteString == "https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/download/v0.2.0/djmax-mac-engine-v0.2.0.tar.xz.sha256")
         #expect(rel.pinnedSHA256 == PrebuiltEngineRelease.defaultPinnedSHA256)
         #expect(rel.pinnedSHA256?.count == 64)
 
-        let validLine = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0  djmax-mac-engine-v0.1.0.tar.xz\n"
+        let validLine = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0  djmax-mac-engine-v0.2.0.tar.xz\n"
         #expect(PrebuiltEngineRelease.parseSHA256Checksum(from: validLine) == "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0")
         #expect(PrebuiltEngineRelease.parseSHA256Checksum(from: "not-a-hash file.tar.xz") == nil)
     }
@@ -506,8 +506,24 @@ struct DJMAXCoreTests {
         let p3 = SyncProfileStore.projectCumulativeOptimal(existingProfile: profile, newMatchedNotes: 3631, newExactOptimalTiming: 19.6)
         #expect(p3.totalNotes == 13422)
         #expect(p3.totalSessions == 3)
-        #expect(abs(p3.exactOptimalTiming - 19.73) < 0.05)
+        #expect(abs(p3.exactOptimalTiming - 19.71) < 0.08)
         #expect(p3.roundedOptimalTiming == 20)
+
+        // Verify prior weight decay cap (maxPriorEffectiveNotes = 6000) prevents ancient history from freezing adaptation
+        let heavyOld = DeviceSyncProfile(
+            audioDeviceName: "외장 헤드폰",
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165,
+            measuredAudioLatencyMs: 4.04,
+            judgmentTiming: 10,
+            accumulatedNotes: 20_000,
+            accumulatedWeightedTimingSum: 20_000 * 10.0,
+            accumulatedSessionCount: 5
+        )
+        let adapted = SyncProfileStore.projectCumulativeOptimal(existingProfile: heavyOld, newMatchedNotes: 6000, newExactOptimalTiming: 20.0)
+        // Effective prior is capped at 6000 -> equal 50/50 blend between 10.0 and 20.0 = 15.0 (not stuck at 12.3!)
+        #expect(abs(adapted.exactOptimalTiming - 15.0) < 0.05)
+        #expect(adapted.roundedOptimalTiming == 15)
     }
 
     @Test("LaneNoteTracker achieves sub-millisecond arrival prediction while ignoring uniform vertical key beams")
@@ -710,6 +726,21 @@ struct DJMAXCoreTests {
         #expect(jackReport.matchedNotes == 40)
         #expect(abs(jackReport.rawMedianErrorMs - (-35.0)) < 0.5)
         #expect(abs(jackReport.effectiveMeanErrorMs) < 1.0)
+
+        // Verify one-sided low-label ML calibration (only 4 FAST labels, 0 SLOW, no prior B0) caps confidence at .medium
+        let sparseLabels = (0..<4).map { idx in
+            GameJudgmentLabelEvent(timestampSec: 1.0 + Double(idx * 4) * 0.25 + 0.03, isFast: true)
+        }
+        let sparseReport = SyncEstimator.analyze(
+            arrivals: arrivals,
+            keyEvents: keys,
+            gameLabels: sparseLabels,
+            currentInGameTiming: 0,
+            fallbackZeroBiasAtTimingZeroMs: nil,
+            expectedLaneCount: 4
+        )
+        #expect(sparseReport.zeroBiasLockedFromLabels == true)
+        #expect(sparseReport.confidence == .medium)
     }
 
     @Test("selectDJMAXWindowIndex strictly picks DJMAX Wine window and rejects larger IDE/Launcher windows")

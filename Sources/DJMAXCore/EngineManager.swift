@@ -3,10 +3,10 @@ import CryptoKit
 
 public struct PrebuiltEngineRelease: Sendable, Equatable {
     public static let defaultRepo = "hangyodong123/djmax-respect-v-on-macos"
-    public static let defaultTag = "v0.1.0"
-    /// Verified SHA-256 of the published `djmax-mac-engine-v0.1.0.tar.xz` release artifact, pinned in source
-    /// so even a compromised release asset + sidecar checksum file cannot pass verification.
-    public static let defaultPinnedSHA256 = "3f8867a911d12cf9b5b96179f5b8b75587360b8f17e3d3b9adcd4027be50845a"
+    public static let defaultTag = "v0.2.0"
+    /// Verified SHA-256 of the published `djmax-mac-engine-v0.2.0.tar.xz` release artifact (with bundled LGPL/MIT notices),
+    /// pinned in source so even a compromised release asset + sidecar checksum file cannot pass verification.
+    public static let defaultPinnedSHA256 = "362525ff6a4ecefa94a3165279d8de930dc77e3ef9a84b915997bc671f05d981"
 
     public let tag: String
     public let archiveURL: URL

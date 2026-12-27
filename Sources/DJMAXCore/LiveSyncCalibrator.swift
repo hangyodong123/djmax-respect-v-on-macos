@@ -82,19 +82,85 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
     // MARK: - Window Discovery & Snapshot
 
+    public struct CaptureWindowCandidate: Sendable, Equatable {
+        public let title: String
+        public let ownerAppName: String
+        public let ownerPID: Int32
+        public let width: Double
+        public let height: Double
+        public let windowLayer: Int
+
+        public init(
+            title: String,
+            ownerAppName: String,
+            ownerPID: Int32,
+            width: Double,
+            height: Double,
+            windowLayer: Int = 0
+        ) {
+            self.title = title
+            self.ownerAppName = ownerAppName
+            self.ownerPID = ownerPID
+            self.width = width
+            self.height = height
+            self.windowLayer = windowLayer
+        }
+    }
+
+    /// Deterministically selects the true `DJMAX RESPECT V` game window index, never matching IDEs, browsers, or the launcher.
+    public static func selectDJMAXWindowIndex(
+        candidates: [CaptureWindowCandidate],
+        gamePIDs: Set<Int32>
+    ) -> Int? {
+        let validIndices = candidates.indices.filter { idx in
+            let c = candidates[idx]
+            return c.windowLayer == 0 && c.width >= 640 && c.height >= 360
+        }
+
+        // Tier 1: Exact process ID match from `DJMAX RESPECT V.exe` (immune to any other app's window title)
+        if !gamePIDs.isEmpty {
+            let pidMatches = validIndices.filter { gamePIDs.contains(candidates[$0].ownerPID) }
+            if let best = pidMatches.max(by: { a, b in
+                let ca = candidates[a]
+                let cb = candidates[b]
+                let aTitleBonus = ca.title.uppercased().contains("DJMAX RESPECT V") ? 1 : 0
+                let bTitleBonus = cb.title.uppercased().contains("DJMAX RESPECT V") ? 1 : 0
+                if aTitleBonus != bTitleBonus { return aTitleBonus < bTitleBonus }
+                return (ca.width * ca.height) < (cb.width * cb.height)
+            }) {
+                return best
+            }
+        }
+
+        // Tier 2: Fallback ONLY when game PID lookup returned empty — strictly require Wine owner + exact game title
+        let strictWineMatches = validIndices.filter { idx in
+            let c = candidates[idx]
+            let appLower = c.ownerAppName.lowercased()
+            let cleanTitle = c.title.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let isWineOwner = appLower.contains("wine")
+            let isExactGameTitle = (cleanTitle == "DJMAX RESPECT V")
+            return isWineOwner && isExactGameTitle
+        }
+        return strictWineMatches.max(by: {
+            (candidates[$0].width * candidates[$0].height) < (candidates[$1].width * candidates[$1].height)
+        })
+    }
+
     private static func findDJMAXWindow() async throws -> SCWindow {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        // Prefer the main game window (largest window whose title contains DJMAX RESPECT V)
-        let candidates = content.windows.filter { win in
-            let title = (win.title ?? "").uppercased()
-            let appName = (win.owningApplication?.applicationName ?? "").lowercased()
-            let isDJMAXTitle = title.contains("DJMAX RESPECT V") || (title.contains("DJMAX") && !title.contains("LAUNCHER"))
-            let isBigEnough = win.frame.width >= 640 && win.frame.height >= 360
-            let isNotLauncher = !appName.contains("djmaxlauncher") && !appName.contains("djmax mac launcher")
-            return isDJMAXTitle && isBigEnough && isNotLauncher
+        let gamePIDs = Set(BottleManager.matchingProcessIDs(matching: "DJMAX RESPECT V.exe"))
+        let candidates = content.windows.map { win in
+            CaptureWindowCandidate(
+                title: win.title ?? "",
+                ownerAppName: win.owningApplication?.applicationName ?? "",
+                ownerPID: win.owningApplication?.processID ?? 0,
+                width: Double(win.frame.width),
+                height: Double(win.frame.height),
+                windowLayer: win.windowLayer
+            )
         }
-        if let best = candidates.max(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) }) {
-            return best
+        if let idx = selectDJMAXWindowIndex(candidates: candidates, gamePIDs: gamePIDs) {
+            return content.windows[idx]
         }
         throw LiveSyncError.gameWindowNotFound
     }
@@ -112,9 +178,10 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         cfg.width = max(640, min(1600, Int(window.frame.width)))
         cfg.height = max(360, min(1000, Int(window.frame.height)))
         let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        let rawTitle = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return CapturedGameSnapshot(
             image: img,
-            windowTitle: window.title ?? "DJMAX RESPECT V",
+            windowTitle: rawTitle.isEmpty ? "DJMAX RESPECT V" : rawTitle,
             windowWidth: Int(window.frame.width),
             windowHeight: Int(window.frame.height),
             ownerPID: window.owningApplication?.processID ?? 0
@@ -122,6 +189,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     }
 
     /// Attempts to auto-detect the dark play gear horizontal boundaries (`gearLeft`, `gearRight`) from a gameplay snapshot.
+    /// Rejects outer window margins/sidebars and prefers the pitch-black interior gear bounded by side rails.
     public static func autoDetectGearHorizontalBounds(from image: CGImage) -> (left: Double, right: Double)? {
         let w = image.width
         let h = image.height
@@ -139,53 +207,85 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         guard let data = ctx.data else { return nil }
         let bytes = data.assumingMemoryBound(to: UInt8.self)
 
-        // Average luminance vertically across y = 20%..55% of window height to locate the dark gear column.
-        let y0 = Int(Double(h) * 0.20)
-        let y1 = Int(Double(h) * 0.55)
-        let yStep = max(1, (y1 - y0) / 40)
-        var colLum = [Double](repeating: 0, count: w)
+        // Compute median-like vertical luminance (trimmed lower half to ignore falling bright notes!)
+        // across y = 18%..60% of window height so active notes don't break the dark lane span.
+        let y0 = Int(Double(h) * 0.18)
+        let y1 = Int(Double(h) * 0.60)
+        let sampleCount = 32
+        let yStep = max(1, (y1 - y0) / sampleCount)
+        var colLum = [Double](repeating: 255, count: w)
+        var colMean = [Double](repeating: 255, count: w)
+        var samples: [Int] = []
+        samples.reserveCapacity(sampleCount + 2)
+
         for x in 0..<w {
+            samples.removeAll(keepingCapacity: true)
             var sum = 0
-            var cnt = 0
             var y = y0
             while y < y1 {
                 let off = (y * w + x) * 4
-                sum += (Int(bytes[off + 2]) * 77 + Int(bytes[off + 1]) * 150 + Int(bytes[off]) * 29) >> 8
-                cnt += 1
+                let lum = (Int(bytes[off + 2]) * 77 + Int(bytes[off + 1]) * 150 + Int(bytes[off]) * 29) >> 8
+                samples.append(lum)
+                sum += lum
                 y += yStep
             }
-            colLum[x] = cnt > 0 ? Double(sum) / Double(cnt) : 255
+            if !samples.isEmpty {
+                samples.sort()
+                // 35th percentile rejects falling bright notes while preserving bright gear side rails!
+                let p35 = samples[min(samples.count - 1, Int(Double(samples.count) * 0.35))]
+                colLum[x] = Double(p35)
+                colMean[x] = Double(sum) / Double(samples.count)
+            }
         }
 
-        // Find the longest contiguous very-dark span (lum < 22) occupying 15%..55% of window width.
-        var bestStart = -1
-        var bestLen = 0
-        var curStart = -1
-        for x in 0..<w {
-            if colLum[x] < 22.0 {
-                if curStart < 0 { curStart = x }
-            } else if curStart >= 0 {
-                let len = x - curStart
-                if len > bestLen {
-                    bestLen = len
-                    bestStart = curStart
+        let edgeMargin = max(4, Int(Double(w) * 0.02))
+        let railProbe = max(6, Int(Double(w) * 0.015))
+
+        func findBestSpan(darkThreshold: Double) -> (start: Int, end: Int, score: Double)? {
+            var spans: [(Int, Int)] = []
+            var curStart = -1
+            for x in 0..<w {
+                if colLum[x] < darkThreshold {
+                    if curStart < 0 { curStart = x }
+                } else if curStart >= 0 {
+                    spans.append((curStart, x))
+                    curStart = -1
                 }
-                curStart = -1
             }
-        }
-        if curStart >= 0 {
-            let len = w - curStart
-            if len > bestLen {
-                bestLen = len
-                bestStart = curStart
+            if curStart >= 0 {
+                spans.append((curStart, w))
             }
+
+            var best: (start: Int, end: Int, score: Double)?
+            for (s, e) in spans {
+                // Reject outer window borders/letterboxes touching left or right edge
+                if s <= edgeMargin || e >= (w - edgeMargin) { continue }
+                let len = e - s
+                let frac = Double(len) / Double(w)
+                guard frac >= 0.16, frac <= 0.56 else { continue }
+
+                // Check for brighter gear frame/rails immediately outside [s, e]
+                let leftRailStart = max(0, s - railProbe)
+                let rightRailEnd = min(w, e + railProbe)
+                let leftRailPeak = (leftRailStart..<s).map { colMean[$0] }.max() ?? 0
+                let rightRailPeak = (e..<rightRailEnd).map { colMean[$0] }.max() ?? 0
+                let railBonus = min(leftRailPeak, rightRailPeak)
+
+                // Prefer centered/standard gear spans with strong side rails
+                let centerDist = abs((Double(s + e) * 0.5 / Double(w)) - 0.5)
+                let score = railBonus * 2.0 + frac * 100.0 - centerDist * 25.0
+                if best == nil || score > best!.score {
+                    best = (s, e, score)
+                }
+            }
+            return best
         }
 
-        let frac = Double(bestLen) / Double(w)
-        guard bestStart >= 0, frac >= 0.14, frac <= 0.60 else { return nil }
-        let left = Double(bestStart) / Double(w)
-        let right = Double(bestStart + bestLen) / Double(w)
-        return (left, right)
+        // First try strict pitch-black gear interior (separates gear from dark BGA-OFF background),
+        // then relax slightly for brighter gear themes.
+        let picked = findBestSpan(darkThreshold: 12.0) ?? findBestSpan(darkThreshold: 22.0)
+        guard let picked else { return nil }
+        return (Double(picked.start) / Double(w), Double(picked.end) / Double(w))
     }
 
     // MARK: - Live Measurement State

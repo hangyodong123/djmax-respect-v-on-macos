@@ -71,6 +71,10 @@ final class SyncCalibratorViewModel: ObservableObject {
         return nil
     }
 
+    var hasAllRequiredPermissions: Bool {
+        hasScreenPermission && hasInputPermission
+    }
+
     func refreshPermissions() {
         hasScreenPermission = LiveSyncCalibrator.hasScreenRecordingPermission()
         hasInputPermission = LiveSyncCalibrator.hasInputMonitoringPermission()
@@ -276,16 +280,23 @@ struct SyncCalibratorView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     deviceProfileSection
-                    liveMeasurementSection
-                    if let report = vm.lastReport {
-                        analysisReportSection(report)
+                    if vm.hasAllRequiredPermissions {
+                        liveMeasurementSection
+                        if let report = vm.lastReport {
+                            analysisReportSection(report)
+                        }
+                        gearSetupSection
+                    } else {
+                        permissionGateSection
                     }
-                    gearSetupSection
                 }
                 .padding(20)
             }
         }
         .frame(width: 820, height: 700)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            vm.refreshPermissions()
+        }
         .onDisappear {
             vm.cleanupBeforeDismiss()
         }
@@ -385,6 +396,122 @@ struct SyncCalibratorView: View {
         case .convertedFromReference: return .accentColor
         case .uncalibrated: return .orange
         }
+    }
+
+    // MARK: - 1.5. Permission Setup Gate (Shown until both permissions are granted)
+
+    private var permissionGateSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("정밀 영점 측정을 사용하려면 macOS 권한 2개를 먼저 허용해 주세요")
+                        .font(.headline)
+                    Text("두 권한이 모두 허용되면 '게임 화면 스냅샷 가져오기', '기어 설정', '실전 1곡 정밀 측정' 메뉴가 자동으로 열립니다.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            VStack(spacing: 10) {
+                permissionGateRow(
+                    step: "1",
+                    title: "화면 기록 (Screen Recording)",
+                    detail: "DJMAX RESPECT V 창에서 내려오는 노트 위치와 FAST/SLOW 판정 글자만 읽습니다.",
+                    granted: vm.hasScreenPermission
+                ) {
+                    LiveSyncCalibrator.requestScreenRecordingPermission()
+                    LiveSyncCalibrator.openScreenRecordingSettings()
+                }
+
+                permissionGateRow(
+                    step: "2",
+                    title: "입력 모니터링 (Input Monitoring)",
+                    detail: "게임이 활성화된 동안 레인 키를 누른 시각(ms)만 측정합니다. 기록은 외부로 전송되지 않습니다.",
+                    granted: vm.hasInputPermission
+                ) {
+                    LiveSyncCalibrator.requestInputMonitoringPermission()
+                    LiveSyncCalibrator.openInputMonitoringSettings()
+                }
+            }
+
+            HStack(spacing: 10) {
+                Label("macOS 정책상 스위치를 켠 뒤 DJMAX Launcher를 한 번 껐다가 다시 열어야 권한이 적용됩니다.", systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    vm.refreshPermissions()
+                } label: {
+                    Label("권한 다시 확인", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(16)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func permissionGateRow(
+        step: String,
+        title: String,
+        detail: String,
+        granted: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill((granted ? Color.green : Color.orange).opacity(0.18))
+                    .frame(width: 28, height: 28)
+                if granted {
+                    Image(systemName: "checkmark")
+                        .font(.caption.bold())
+                        .foregroundStyle(.green)
+                } else {
+                    Text(step)
+                        .font(.caption.bold())
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                    Text(granted ? "허용됨" : "허용 필요")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(granted ? .green : .orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((granted ? Color.green : Color.orange).opacity(0.14))
+                        .clipShape(Capsule())
+                }
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if !granted {
+                Button("권한 설정 열기", action: action)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+        .padding(12)
+        .background(Color(nsColor: .textBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     // MARK: - 2. Live Precision Measurement Controls
@@ -664,20 +791,40 @@ struct SyncCalibratorView: View {
 
     private var gearSetupSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("기어 영역 · 판정선 · 키 설정 (최초 1회)", systemImage: "viewfinder")
+            HStack(spacing: 12) {
+                Label("기어 영역 / 판정선 / 키 설정 (최초 1회)", systemImage: "viewfinder")
                     .font(.headline)
+                    .lineLimit(1)
                 Spacer()
-                Picker("버튼 모드", selection: Binding(
-                    get: { vm.layout.buttonMode },
-                    set: { vm.setButtonMode($0) }
-                )) {
-                    ForEach(SyncButtonMode.allCases) { m in
-                        Text(m.displayName).tag(m)
+                HStack(spacing: 8) {
+                    Text("버튼 모드")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                    Picker("", selection: Binding(
+                        get: { vm.layout.buttonMode },
+                        set: { vm.setButtonMode($0) }
+                    )) {
+                        ForEach(SyncButtonMode.allCases) { m in
+                            Text(m.displayName).tag(m)
+                        }
                     }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 295)
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 310)
+            }
+
+            if let cap = vm.snapshot {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .font(.caption)
+                    Text("캡처된 게임 창: \(cap.windowTitle) (\(cap.windowWidth) × \(cap.windowHeight), PID \(cap.ownerPID))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
             }
 
             // Lane Key Bindings

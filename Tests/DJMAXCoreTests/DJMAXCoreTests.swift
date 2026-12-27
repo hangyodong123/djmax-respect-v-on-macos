@@ -609,4 +609,32 @@ struct DJMAXCoreTests {
             #expect(abs(solved - trueBias) <= 1.5)
         }
     }
+
+    @Test("selectDJMAXWindowIndex strictly picks DJMAX Wine window and rejects larger IDE/Launcher windows")
+    func testSelectDJMAXWindowRejectsDecoyIDEWindow() {
+        let candidates: [LiveSyncCalibrator.CaptureWindowCandidate] = [
+            // Larger Antigravity IDE window whose title mentions DJMAX (exact bug reproduced by user)
+            .init(title: "djmax_mac - MacBook DJMAX Custom Laun...", ownerAppName: "Antigravity", ownerPID: 1001, width: 1800, height: 965, windowLayer: 0),
+            // Tiny Wine menubar helper on game PID
+            .init(title: "", ownerAppName: "wine", ownerPID: 57378, width: 1920, height: 30, windowLayer: 0),
+            // Wine 500x500 hidden helper on game PID
+            .init(title: "", ownerAppName: "wine", ownerPID: 57378, width: 500, height: 500, windowLayer: 0),
+            // True DJMAX RESPECT V game window
+            .init(title: "DJMAX RESPECT V", ownerAppName: "wine", ownerPID: 57378, width: 1280, height: 752, windowLayer: 0),
+            // DJMAX Launcher window itself
+            .init(title: "DJMAX Mac Launcher", ownerAppName: "DJMAXLauncher", ownerPID: 57020, width: 820, height: 700, windowLayer: 0)
+        ]
+
+        // Primary path: exact PID match selects only index 3
+        let idxByPID = LiveSyncCalibrator.selectDJMAXWindowIndex(candidates: candidates, gamePIDs: [57378])
+        #expect(idxByPID == 3)
+
+        // Fallback path (empty PID set): still picks only index 3 and ignores Antigravity
+        let idxFallback = LiveSyncCalibrator.selectDJMAXWindowIndex(candidates: candidates, gamePIDs: [])
+        #expect(idxFallback == 3)
+
+        // When no game is running (only Antigravity + Launcher open): returns nil instead of capturing Antigravity!
+        let onlyDecoys = [candidates[0], candidates[4]]
+        #expect(LiveSyncCalibrator.selectDJMAXWindowIndex(candidates: onlyDecoys, gamePIDs: []) == nil)
+    }
 }

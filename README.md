@@ -2,9 +2,11 @@
 
 # DJMAX Mac Launcher
 
-| 런처 메인 화면 | 내장 정밀 영점 조절기 (120fps 타점 분석) |
+![DJMAX Mac Launcher 메인 화면](docs/img/launcher-main.png)
+
+| 내장 정밀 영점 조절기 (기어 / 판정선 / 키 설정) | 120fps 정밀 영점 분석 결과 (타점 분포 및 자동 보정) |
 |---|---|
-| ![DJMAX Mac Launcher 메인 화면](docs/img/launcher-main.png) | ![정밀 영점 조절기 분석 화면](docs/img/sync-calibrator-result.png) |
+| ![기어 및 판정선 자동 감지 화면](docs/img/sync-calibrator-gear.jpg) | ![정밀 영점 분석 결과 화면](docs/img/sync-calibrator-result.png) |
 
 Apple Silicon(M1~M4) 맥북에서 [DJMAX RESPECT V](https://store.steampowered.com/app/960170/DJMAX_RESPECT_V/)를 윈도우처럼 쾌적하게 플레이하기 위해 만든 무료 오픈소스 전용 런처입니다.
 
@@ -61,11 +63,6 @@ Apple Silicon 맥북에서 내장 스피커 환경과 외장 165Hz 모니터 + �
 - **누적 수렴 및 장치별 1ms 자동 환산**: 서로 다른 3곡을 연속 측정해 곡별 채보 편차를 상쇄하고, 여러 번 측정할수록 노트 수 가중 평균으로 단 하나의 영점에 수렴합니다. 저장된 영점은 스피커/이어폰/DAC/모니터를 바꿀 때 CoreAudio 실측 지연 차이를 `1ms` 단위로 자동 환산해 추천합니다.
 
 ### 사용 순서 (최초 1회 설정 30초)
-
-| 1단계: 기어 및 판정선 자동 감지 (최초 1회) | 2단계: 3곡 연속 측정 및 정밀 영점 결과 |
-|---|---|
-| ![기어 및 판정선 자동 감지 화면](docs/img/sync-calibrator-gear.jpg) | ![정밀 영점 분석 결과 화면](docs/img/sync-calibrator-result.png) |
-
 1. 런처 상단의 **영점 조절**을 열고 macOS 권한 2개(`화면 기록`, `입력 모니터링`)를 허용한 뒤 런처를 다시 엽니다.
 2. 기어 설정에서 본인 버튼 모드와 키 배열(예: `DFJK` / `DFKL`)을 고르고, 게임 플레이 화면에서 **게임 화면 스냅샷 가져오기 -> 기어 + 판정선 자동 감지**를 누릅니다.
 3. 상단 `현재 디맥 판정`을 실제 인게임 값에 맞춘 뒤 **정밀 영점 측정 시작**을 누르고, 서로 다른 **3곡을 연속 플레이**한 뒤 **측정 종료 및 영점 계산**을 누릅니다. (인게임 `FAST/SLOW 표시 ON` 권장)

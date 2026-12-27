@@ -2,9 +2,11 @@
 
 # DJMAX Mac Launcher
 
-| Main Launcher Window | Built-in 120fps Precision Sync Calibrator |
+![DJMAX Mac Launcher Main Screen](docs/img/launcher-main.png)
+
+| Built-In Sync Calibrator (Gear, Judgment Line & Keys) | 120fps Precision Sync Report & Auto-Calibration |
 |---|---|
-| ![DJMAX Mac Launcher Main Screen](docs/img/launcher-main.png) | ![Precision Sync Calibrator Report](docs/img/sync-calibrator-result.png) |
+| ![Gear and Judgment Line Auto-Detect](docs/img/sync-calibrator-gear.jpg) | ![Precision Sync Analysis Report](docs/img/sync-calibrator-result.png) |
 
 A free, open-source dedicated launcher built to play [DJMAX RESPECT V](https://store.steampowered.com/app/960170/DJMAX_RESPECT_V/) smoothly on Apple Silicon Macs (M1 to M4) with low-latency audio, stable 240–400fps frame pacing, and consistent rhythm-game judgment.
 
@@ -61,11 +63,6 @@ To eliminate guesswork whenever you swap earphones, DACs, speakers, or monitors,
 - **Cumulative Convergence & Per-Device `1ms` Auto-Conversion**: Averages across 3 consecutive songs to cancel chart-to-chart variance, accumulates note-weighted multi-session history so one device converges to a single rock-solid number, and automatically converts CoreAudio hardware latency deltas (`1ms` per step) when you switch output devices.
 
 ### How to Use (30-Second One-Time Setup)
-
-| Step 1: One-Click Gear & Judgment Line Auto-Detect | Step 2: 3-Song Measurement & Precision Sync Report |
-|---|---|
-| ![Gear and Judgment Line Auto-Detect](docs/img/sync-calibrator-gear.jpg) | ![Precision Sync Analysis Report](docs/img/sync-calibrator-result.png) |
-
 1. Click **Sync Calibrator** in the launcher header, grant macOS `Screen Recording` and `Input Monitoring` permissions once, and reopen the launcher.
 2. Pick your button mode and lane keys (e.g. `DFJK` / `DFKL`), then click **Capture Game Snapshot -> Auto-Detect Gear & Judgment Line** on a gameplay screen.
 3. Match the **Current DJMAX Timing** stepper to your in-game value, click **Start Precision Calibration**, play **3 different songs back-to-back**, and click **Stop & Analyze** (enable in-game `FAST/SLOW` display).

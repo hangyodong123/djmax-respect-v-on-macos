@@ -19,7 +19,20 @@ DXMT_ROOT="$ENGINES_DIR/dxmt-baseline"
 INSTALL_DIR="$ENGINES_DIR/wine-djmax-patched"
 WORK_DIR="${DJMAX_BUILD_WORK_DIR:-/tmp/djmax-crossover-build}"
 CX_TARBALL_URL="https://media.codeweavers.com/pub/crossover/source/crossover-sources-26.3.0.tar.gz"
+CX_TARBALL_SHA256="${DJMAX_CX_TARBALL_SHA256:-}"
 NCPU="$(sysctl -n hw.ncpu)"
+
+assert_safe_dir() {
+  local dir="$1"
+  if [ -z "$dir" ] || [ "$dir" = "/" ] || [ "$dir" = "$HOME" ] || [ "$dir" = "/tmp" ] || [ "$dir" = "/Users" ] || [ "$dir" = "/Applications" ]; then
+    echo "ERROR: Refusing unsafe directory path: '$dir'" >&2
+    exit 1
+  fi
+}
+
+assert_safe_dir "$ENGINES_DIR"
+assert_safe_dir "$INSTALL_DIR"
+assert_safe_dir "$WORK_DIR"
 
 if [ ! -d "$BASELINE_WINE/lib" ] || [ ! -d "$DXMT_ROOT" ]; then
   echo "Baseline runtime libs or DXMT not found. Running ./scripts/install-engine.sh first..."
@@ -43,6 +56,15 @@ echo "==> [2/7] Fetching open-source CrossOver 26.3.0 sources (LGPL-2.1, ~142 MB
 if [ ! -s "$TARBALL" ]; then
   curl -L --fail --progress-bar -o "$TARBALL.part" "$CX_TARBALL_URL"
   mv "$TARBALL.part" "$TARBALL"
+fi
+if [ -n "$CX_TARBALL_SHA256" ]; then
+  ACTUAL_CX_SHA=$(shasum -a 256 "$TARBALL" | awk '{print tolower($1)}')
+  if [ "$ACTUAL_CX_SHA" != "$(echo "$CX_TARBALL_SHA256" | tr '[:upper:]' '[:lower:]')" ]; then
+    echo "ERROR: SHA-256 mismatch for $(basename "$TARBALL") (expected $CX_TARBALL_SHA256, got $ACTUAL_CX_SHA)" >&2
+    rm -f "$TARBALL"
+    exit 1
+  fi
+  echo "    SHA-256 verified: $(basename "$TARBALL")"
 fi
 
 echo "==> [3/7] Extracting Wine & FreeType headers and applying DJMAX-Mac patches..."

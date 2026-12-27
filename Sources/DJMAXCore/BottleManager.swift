@@ -137,17 +137,32 @@ public struct BottleManager {
         let asioBuiltin = wineLib.appendingPathComponent("wine/x86_64-windows/maccoreasio.dll")
         if FileManager.default.fileExists(atPath: asioBuiltin.path) {
             let sys32Asio = bottleURL.appendingPathComponent("drive_c/windows/system32/maccoreasio.dll")
-            try? FileManager.default.removeItem(at: sys32Asio)
-            try? FileManager.default.copyItem(at: asioBuiltin, to: sys32Asio)
-            try? runWineProcess(executable: wineBin, arguments: ["regsvr32", "/s", "maccoreasio.dll"], environment: mergeWineLibraryPaths(env, wineBin: wineBin))
-            logs.append("[MacCoreASIO] Wine builtin ASIO 2.3 COM 드라이버(maccoreasio.dll) 등록 완료")
+            do {
+                if FileManager.default.fileExists(atPath: sys32Asio.path) {
+                    try FileManager.default.removeItem(at: sys32Asio)
+                }
+                try FileManager.default.copyItem(at: asioBuiltin, to: sys32Asio)
+                try runWineProcess(executable: wineBin, arguments: ["regsvr32", "/s", "maccoreasio.dll"], environment: mergeWineLibraryPaths(env, wineBin: wineBin))
+                logs.append("[MacCoreASIO] Wine builtin ASIO 2.3 COM 드라이버(maccoreasio.dll) 등록 완료")
+            } catch {
+                logs.append("[MacCoreASIO 경고] maccoreasio.dll 등록 실패: \(error.localizedDescription)")
+            }
         }
         let gstBuiltin = wineLib.appendingPathComponent("wine/x86_64-windows/winegstreamer.dll")
         if FileManager.default.fileExists(atPath: gstBuiltin.path) {
+            var failedDLLs: [String] = []
             for dll in ["mfplat.dll", "mf.dll", "mfreadwrite.dll", "msvproc.dll", "winegstreamer.dll"] {
-                try? runWineProcess(executable: wineBin, arguments: ["regsvr32", "/s", dll], environment: mergeWineLibraryPaths(env, wineBin: wineBin))
+                do {
+                    try runWineProcess(executable: wineBin, arguments: ["regsvr32", "/s", dll], environment: mergeWineLibraryPaths(env, wineBin: wineBin))
+                } catch {
+                    failedDLLs.append(dll)
+                }
             }
-            logs.append("[BGA Video] winegstreamer + Apple VideoToolbox 하드웨어 디코더 등록 완료")
+            if failedDLLs.isEmpty {
+                logs.append("[BGA Video] winegstreamer + Apple VideoToolbox 하드웨어 디코더 등록 완료")
+            } else {
+                logs.append("[BGA Video 경고] 일부 Media Foundation DLL 등록 실패: \(failedDLLs.joined(separator: ", "))")
+            }
         }
 
         return logs

@@ -91,6 +91,31 @@ PY
 
 xattr -cr "$ENGINE_STAGE" 2>/dev/null || true
 
+# Bundle license notices inside the distributed engine archive for LGPL-2.1 / MIT compliance
+mkdir -p "$ENGINE_STAGE/LICENSES"
+cp -f "$ROOT_DIR/LICENSE" "$ENGINE_STAGE/LICENSES/LICENSE-MIT.txt"
+cp -f "$ROOT_DIR/LICENSE-LGPL-2.1" "$ENGINE_STAGE/LICENSES/LICENSE-LGPL-2.1.txt"
+cat > "$ENGINE_STAGE/LICENSES/THIRD-PARTY-LICENSES.txt" <<'TXT'
+DJMAX Mac Launcher Custom Engine — Open-Source License Notices
+
+1. Wine / CrossOver 26.3.0 Open-Source Base + DJMAX Custom Patches
+   License: LGPL-2.1-or-later (see LICENSE-LGPL-2.1.txt)
+   Upstream source: https://media.codeweavers.com/pub/crossover/source/crossover-sources-26.3.0.tar.gz
+   Patches: https://github.com/hangyodong123/djmax-respect-v-on-macos/tree/main/scripts/patches
+
+2. MacCoreASIO (maccoreasio.dll + maccoreasio.so)
+   License: LGPL-2.1-or-later (see LICENSE-LGPL-2.1.txt)
+   Source: https://github.com/hangyodong123/djmax-respect-v-on-macos/tree/main/driver/maccoreasio
+
+3. DXMT (v0.81 — d3d11.dll, dxgi.dll, winemetal.dll, winemetal.so)
+   License: MIT
+   Upstream: https://github.com/3Shain/dxmt
+
+4. GStreamer.framework (bundled via Gcenx macOS Wine Staging 11.23)
+   License: LGPL-2.1-or-later
+   Upstream: https://github.com/Gcenx/macOS_Wine_builds
+TXT
+
 # Smoke-test the sanitized copy before compressing
 "$ENGINE_STAGE/bin/wine" --version >/dev/null
 

@@ -13,7 +13,21 @@ DXMT_TARGET="$ENGINES_DIR/dxmt-baseline"
 MAX_BUDGET_MB="${DJMAX_MAX_DOWNLOAD_MB:-360}"
 PINNED_WINE_TAG="${DJMAX_WINE_TAG:-11.23}"
 PINNED_DXMT_TAG="${DJMAX_DXMT_TAG:-v0.81}"
+PINNED_WINE_SHA256="${DJMAX_WINE_SHA256:-a0ed1eb91bdb90e255c62c4ad60521ac4b7b88bbb8759775c61d8921ef5eed63}"
+PINNED_DXMT_SHA256="${DJMAX_DXMT_SHA256:-476e59eccd974c3dc74510ea8a9d8d923684414ff1a67c3c76d919cc05eccbe3}"
 USE_LATEST="${DJMAX_USE_LATEST:-0}"
+
+assert_safe_dir() {
+  local dir="$1"
+  if [ -z "$dir" ] || [ "$dir" = "/" ] || [ "$dir" = "$HOME" ] || [ "$dir" = "/tmp" ] || [ "$dir" = "/Users" ] || [ "$dir" = "/Applications" ]; then
+    echo "ERROR: Refusing unsafe directory path: '$dir'" >&2
+    exit 1
+  fi
+}
+
+assert_safe_dir "$ENGINES_DIR"
+assert_safe_dir "$WINE_TARGET"
+assert_safe_dir "$DXMT_TARGET"
 
 mkdir -p "$CACHE_DIR" "$WINE_TARGET" "$DXMT_TARGET"
 
@@ -91,15 +105,23 @@ print(f"    Total Size   : {total_mb:.1f} MB (Budget cap: {max_mb:.0f} MB)")
 if total_mb > max_mb:
     raise SystemExit(f"ABORT: Total download ({total_mb:.1f} MB) exceeds tethering cap ({max_mb:.0f} MB).")
 
+def extract_sha256(asset):
+    digest = asset.get("digest") or ""
+    if digest.startswith("sha256:"):
+        return digest.split(":", 1)[1].strip().lower()
+    return ""
+
 plan = {
     "wine_tag": wine_rel.get("tag_name"),
     "wine_name": wine_asset["name"],
     "wine_url": wine_asset["browser_download_url"],
     "wine_size": wine_asset["size"],
+    "wine_sha256": extract_sha256(wine_asset),
     "dxmt_tag": dxmt_rel.get("tag_name"),
     "dxmt_name": dxmt_asset["name"],
     "dxmt_url": dxmt_asset["browser_download_url"],
     "dxmt_size": dxmt_asset["size"],
+    "dxmt_sha256": extract_sha256(dxmt_asset),
 }
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(plan, f, indent=2)
@@ -108,9 +130,40 @@ PY
 WINE_NAME=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["wine_name"])' "$META_JSON")
 WINE_URL=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["wine_url"])' "$META_JSON")
 WINE_TAG=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["wine_tag"])' "$META_JSON")
+WINE_API_SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("wine_sha256",""))' "$META_JSON")
 DXMT_NAME=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dxmt_name"])' "$META_JSON")
 DXMT_URL=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dxmt_url"])' "$META_JSON")
 DXMT_TAG=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dxmt_tag"])' "$META_JSON")
+DXMT_API_SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("dxmt_sha256",""))' "$META_JSON")
+
+EXPECTED_WINE_SHA=""
+EXPECTED_DXMT_SHA=""
+if [ "$USE_LATEST" != "1" ] && [ "$PINNED_WINE_TAG" = "11.23" ]; then
+  EXPECTED_WINE_SHA="$PINNED_WINE_SHA256"
+elif [ -n "$WINE_API_SHA" ]; then
+  EXPECTED_WINE_SHA="$WINE_API_SHA"
+fi
+if [ "$USE_LATEST" != "1" ] && [ "$PINNED_DXMT_TAG" = "v0.81" ]; then
+  EXPECTED_DXMT_SHA="$PINNED_DXMT_SHA256"
+elif [ -n "$DXMT_API_SHA" ]; then
+  EXPECTED_DXMT_SHA="$DXMT_API_SHA"
+fi
+
+verify_sha256() {
+  local file="$1"
+  local expected="$2"
+  if [ -z "$expected" ]; then
+    return 0
+  fi
+  local actual
+  actual=$(shasum -a 256 "$file" | awk '{print tolower($1)}')
+  if [ "$actual" != "$expected" ]; then
+    echo "ERROR: SHA-256 mismatch for $(basename "$file") (expected $expected, got $actual)" >&2
+    rm -f "$file"
+    exit 1
+  fi
+  echo "    SHA-256 verified: $(basename "$file")"
+}
 
 echo "==> [3/4] Downloading archives (resumable)..."
 if [ ! -s "$CACHE_DIR/$WINE_NAME" ]; then
@@ -119,6 +172,7 @@ if [ ! -s "$CACHE_DIR/$WINE_NAME" ]; then
 else
   echo "    Cached Wine archive found: $WINE_NAME"
 fi
+verify_sha256 "$CACHE_DIR/$WINE_NAME" "$EXPECTED_WINE_SHA"
 
 if [ ! -s "$CACHE_DIR/$DXMT_NAME" ]; then
   curl -L --fail --progress-bar -o "$CACHE_DIR/$DXMT_NAME.part" "$DXMT_URL"
@@ -126,6 +180,7 @@ if [ ! -s "$CACHE_DIR/$DXMT_NAME" ]; then
 else
   echo "    Cached DXMT archive found: $DXMT_NAME"
 fi
+verify_sha256 "$CACHE_DIR/$DXMT_NAME" "$EXPECTED_DXMT_SHA"
 
 echo "==> [4/4] Extracting isolated engine & integrating DXMT Metal layer..."
 rm -rf "$WINE_TARGET" "$DXMT_TARGET"

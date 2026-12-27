@@ -20,6 +20,7 @@ General tools like CrossOver, Sikarugir, or Parallels can boot DJMAX, but rhythm
 | **Audio Latency (ASIO)** | Default audio layers add delay and drift out of sync over longer tracks | Built-in **MacCoreASIO** native CoreAudio ASIO driver selectable directly in `F10 > SOUND`. Lowers key-sound delay (64 samples) and locks audio clock sync until the end of the song without muting Discord or YouTube |
 | **Refresh Rate & Note Scroll** | Notifications, HDR switching, window compositing, and BGA load cause subtle micro-stutters | Disables frame-cap back-pressure and HDR compositing, auto-hides background apps, and toggles Do Not Disturb. Runs steadily at **120fps / 240fps** in Windowed mode with Apple hardware-accelerated BGA playback |
 | **Key Input & Judgment** | IME switching, key-hold popups, macOS App Nap, and Steam background load cause inconsistent judgment | Direct fastpath for normal keys and independent Left/Right Shift (side tracks), auto-locked English (`ABC`) input on focus, App Nap disabled, and Steam web helpers isolated to E-cores |
+| **Precision Sync Calibrator** | Switching between speakers, wired earphones, and external monitors forces manual guesswork | Built-in **Precision Sync Calibrator** measures real per-note `ms` offset and FAST/SLOW balance during play (no in-game overlay) to recommend your exact Judgment Timing and remembers per-device profiles with automatic `1ms` latency conversion |
 
 ---
 
@@ -124,6 +125,18 @@ These settings delivered the cleanest timing and scrolling across 42 minutes of 
 ---
 
 ## Detailed Guides (Click to Expand)
+
+<details>
+<summary><b>🎯 Precision Sync Calibrator & Per-Device Auto-Converting Profiles</b></summary>
+
+<br>
+
+Built-in MacBook speakers and wired earphones differ by ~14ms in hardware audio latency. Click **Sync Calibrator** in the launcher header to dial in your exact zero-point without guesswork:
+
+- **In-Game Precision Measurement (No Overlay)**: Uses native `ScreenCaptureKit`, `CGEventTap`, and Apple `Vision` text recognition without drawing any window over the game (keeping `Direct` scanout intact) to measure per-note `ms` timing error and FAST/SLOW distribution, then recommends your exact in-game `Judgment Timing` value. (Requires one-time macOS `Screen Recording` and `Input Monitoring` permissions.)
+- **Per-Device Sync Profiles**: Saves your confirmed judgment timing per audio and display setup and automatically converts the hardware audio latency delta (`1ms` per step) whenever you switch between speakers, wired earphones, USB DACs, or external monitors.
+
+</details>
 
 <details>
 <summary><b>🍎 macOS Checklist & Focus Mode (Do Not Disturb) Automation</b></summary>

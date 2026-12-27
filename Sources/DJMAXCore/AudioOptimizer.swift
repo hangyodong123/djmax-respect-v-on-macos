@@ -206,7 +206,7 @@ public struct AudioOptimizer {
         }
     }
 
-    private static func nominalSampleRate(for deviceID: AudioDeviceID) throws -> Double {
+    public static func nominalSampleRate(for deviceID: AudioDeviceID) throws -> Double {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyNominalSampleRate,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -221,7 +221,7 @@ public struct AudioOptimizer {
         return rate
     }
 
-    private static func ioBufferFrameSize(for deviceID: AudioDeviceID) throws -> UInt32 {
+    public static func ioBufferFrameSize(for deviceID: AudioDeviceID) throws -> UInt32 {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyBufferFrameSize,
             mScope: kAudioDevicePropertyScopeOutput,

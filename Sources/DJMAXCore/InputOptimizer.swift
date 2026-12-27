@@ -114,11 +114,16 @@ public struct InputOptimizer {
         return true
     }
 
-    /// Reads current global `ApplePressAndHoldEnabled` value and disables it during gameplay.
-    public static func disablePressAndHold() -> Bool? {
+    /// Reads current global `ApplePressAndHoldEnabled` value without modifying it.
+    public static func currentPressAndHoldEnabled() -> Bool? {
         let defaults = UserDefaults.standard
         let globalDomain = defaults.persistentDomain(forName: UserDefaults.globalDomain)
-        let previous = globalDomain?["ApplePressAndHoldEnabled"] as? Bool
+        return globalDomain?["ApplePressAndHoldEnabled"] as? Bool
+    }
+
+    /// Reads current global `ApplePressAndHoldEnabled` value and disables it during gameplay.
+    public static func disablePressAndHold() -> Bool? {
+        let previous = currentPressAndHoldEnabled()
 
         CFPreferencesSetValue(
             "ApplePressAndHoldEnabled" as CFString,

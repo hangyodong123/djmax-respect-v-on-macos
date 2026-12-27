@@ -64,9 +64,45 @@ public struct WatchdogGuard {
         let recovered = recoverIfNeededUnlocked(journalURL: journalURL)
         logs.append(contentsOf: recovered)
 
+        // 1. Snapshot all original macOS settings BEFORE making any mutation (write-ahead journal).
+        let activeAudioDeviceID = try? AudioOptimizer.defaultOutputDeviceID()
+        let preSampleRateHz: Double? = (config.lockSampleRate48k && activeAudioDeviceID != nil)
+            ? (try? AudioOptimizer.nominalSampleRate(for: activeAudioDeviceID!))
+            : nil
+        let preBufferFrames: UInt32? = activeAudioDeviceID.flatMap { try? AudioOptimizer.ioBufferFrameSize(for: $0) }
+        let prePressAndHold: Bool? = config.lockASCIIInputSource ? InputOptimizer.currentPressAndHoldEnabled() : nil
+        let preInputSourceID: String? = config.lockASCIIInputSource ? InputOptimizer.currentInputSourceID() : nil
+        let willAttemptFocus = config.autoFocusModeWithShortcuts && InputOptimizer.focusShortcutAvailability().hasOn
+
+        let preDeviceEntry: AudioDeviceRestoreEntry? = activeAudioDeviceID.flatMap { devID in
+            (preSampleRateHz != nil || preBufferFrames != nil)
+                ? AudioDeviceRestoreEntry(deviceID: devID, previousSampleRateHz: preSampleRateHz, previousBufferFrames: preBufferFrames)
+                : nil
+        }
+
+        let willModifySomething = preDeviceEntry != nil || config.lockASCIIInputSource || willAttemptFocus
+        if willModifySomething {
+            let preJournal = SystemRestoreJournal(
+                previousAudioDeviceID: activeAudioDeviceID,
+                previousSampleRateHz: preSampleRateHz,
+                previousBufferFrames: preBufferFrames,
+                audioDevices: preDeviceEntry.map { [$0] },
+                previousInputSourceID: preInputSourceID,
+                previousPressAndHold: prePressAndHold,
+                hadExplicitPressAndHoldValue: prePressAndHold != nil,
+                modifiedPressAndHold: config.lockASCIIInputSource,
+                enabledFocusShortcut: willAttemptFocus ? true : nil
+            )
+            do {
+                try saveJournal(preJournal, to: journalURL)
+            } catch {
+                logs.append("[Watchdog 오류] 복구 저널 선저장에 실패하여 안전을 위해 시스템 설정 변경을 중단했습니다: \(error.localizedDescription)")
+                return logs
+            }
+        }
+
         var journal = SystemRestoreJournal()
         var modifiedAnything = false
-        let activeAudioDeviceID = try? AudioOptimizer.defaultOutputDeviceID()
         journal.previousAudioDeviceID = activeAudioDeviceID
         var deviceEntry = activeAudioDeviceID.map { AudioDeviceRestoreEntry(deviceID: $0) }
 
@@ -129,7 +165,13 @@ public struct WatchdogGuard {
         }
 
         if modifiedAnything {
-            try? saveJournal(journal, to: journalURL)
+            do {
+                try saveJournal(journal, to: journalURL)
+            } catch {
+                logs.append("[Watchdog 경고] 최종 복구 저널 갱신 실패 (선저장된 원본 저널 유지): \(error.localizedDescription)")
+            }
+        } else if willModifySomething {
+            try? FileManager.default.removeItem(at: journalURL)
         }
         return logs
     }
@@ -165,6 +207,21 @@ public struct WatchdogGuard {
         }
 
         var logs: [String] = []
+        let preHz: Double? = config.lockSampleRate48k ? (try? AudioOptimizer.nominalSampleRate(for: deviceID)) : nil
+        let preFrames: UInt32? = try? AudioOptimizer.ioBufferFrameSize(for: deviceID)
+        guard preHz != nil || preFrames != nil else { return logs }
+
+        // Write-ahead journal update BEFORE touching the hot-plugged audio device
+        var preDevices = devices
+        preDevices.append(AudioDeviceRestoreEntry(deviceID: deviceID, previousSampleRateHz: preHz, previousBufferFrames: preFrames))
+        journal.audioDevices = preDevices
+        do {
+            try saveJournal(journal, to: journalURL)
+        } catch {
+            logs.append("[Watchdog 오류] 핫플러그 장치 복구 저널 저장 실패로 오디오 변경 중단: \(error.localizedDescription)")
+            return logs
+        }
+
         var entry = AudioDeviceRestoreEntry(deviceID: deviceID)
         if config.lockSampleRate48k,
            let prevHz = try? AudioOptimizer.setNominalSampleRate(48_000.0, deviceID: deviceID) {

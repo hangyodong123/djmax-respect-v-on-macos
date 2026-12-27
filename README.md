@@ -41,16 +41,16 @@ Apple Silicon 맥북에서 직접 연속 플레이하며 검증한 결과입니�
 |---|---|
 | ![Eternalize 4B SC 10 99.90% MAX COMBO](docs/img/result-eternalize.jpg) | ![Sync-Holic 4B SC 8 99.90% MAX COMBO](docs/img/result-sync-holic.jpg) |
 
-- **테스트 기기**: MacBook Pro (Apple M4 Pro, 48GB)
+- **실측 검증 기기**: MacBook Pro (Apple M4 Pro, 48GB). M1 / M2 / M3 맥북도 동일한 Apple Silicon 구조(macOS 14+)를 지원하도록 설계되었으며, 기기별 실사용 피드백은 Issues로 받고 있습니다.
 - **런처 설정**: 자동 최적 모드 (오디오 64 Samples, 주사율 제한 없음, 다른 앱 창 숨기기, 방해 금지 모드 자동화)
-- **인게임 설정**: 창모드 1800 × 1013, 240 fps, 계단현상 방지 Off, MacCoreASIO 64, 입력 확인 빈도 1000, BGA OFF, 판정 타이밍 2
-- **42분 연속 플레이 측정**: 240 fps 게임 구간 내내 평균 **239.8 ~ 240.0 FPS**로 흔들림 없이 유지되었고, 게임 중 체감 끊김이나 장시간 발열 저하도 없었습니다.
+- **인게임 설정**: 창모드 1800 × 1013, 240 fps (120Hz 내장 화면 내부 렌더 기준), 계단현상 방지 Off, MacCoreASIO 64, 입력 확인 빈도 1000, BGA OFF (BGA ON 시 Apple VideoToolbox 하드웨어 가속 지원), 판정 타이밍 2
+- **42분 연속 플레이 측정 (BGA OFF 기준)**: 240 fps 게임 구간 내내 평균 **239.8 ~ 240.0 FPS**로 흔들림 없이 유지되었고, 게임 중 체감 끊김이나 장시간 발열 저하도 없었습니다. (외부 165Hz 모니터 + `Unlimited` 설정에서도 약 `400 FPS` 직결 구동을 추가 확인했습니다.)
 
 ---
 
 ## 설치 및 빠른 시작
 
-**지원 환경**: Apple Silicon 맥 (M1 ~ M4), macOS 14.0+, 정품 Steam DJMAX RESPECT V
+**지원 환경**: Apple Silicon 맥 (`M4 Pro` 실측 검증 완료 / `M1 ~ M3` 동일 아키텍처 지원 예정), macOS 14.0+, 정품 Steam DJMAX RESPECT V
 
 ### 방법 1. 원클릭 앱 설치 (추천, 터미널 빌드 불필요)
 

@@ -315,10 +315,51 @@ struct DJMAXCoreTests {
         let rel = PrebuiltEngineRelease.pinned(tag: "v0.1.0")
         #expect(rel.archiveURL.absoluteString == "https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/download/v0.1.0/djmax-mac-engine-v0.1.0.tar.xz")
         #expect(rel.checksumURL.absoluteString == "https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/download/v0.1.0/djmax-mac-engine-v0.1.0.tar.xz.sha256")
+        #expect(rel.pinnedSHA256 == PrebuiltEngineRelease.defaultPinnedSHA256)
+        #expect(rel.pinnedSHA256?.count == 64)
 
         let validLine = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0  djmax-mac-engine-v0.1.0.tar.xz\n"
         #expect(PrebuiltEngineRelease.parseSHA256Checksum(from: validLine) == "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0")
         #expect(PrebuiltEngineRelease.parseSHA256Checksum(from: "not-a-hash file.tar.xz") == nil)
+    }
+
+    @Test("Archive entry validator rejects path traversal and absolute paths")
+    func testTarArchiveEntryValidation() throws {
+        try EngineManager.validateTarArchiveEntries([
+            "wine-djmax-patched/",
+            "wine-djmax-patched/bin/wine",
+            "wine-djmax-patched/lib/wine/x86_64-unix/maccoreasio.so"
+        ])
+
+        for unsafeEntry in ["../escape.txt", "/etc/passwd", "wine-djmax-patched/../../escape", "bad\0name"] {
+            do {
+                try EngineManager.validateTarArchiveEntries(["wine-djmax-patched/bin/wine", unsafeEntry])
+                Issue.record("Expected EngineManagerError.unsafeArchiveEntry for \(unsafeEntry)")
+            } catch let err as EngineManagerError {
+                if case .unsafeArchiveEntry = err {
+                    // Expected rejection
+                } else {
+                    Issue.record("Unexpected EngineManagerError: \(err)")
+                }
+            }
+        }
+    }
+
+    @Test("WatchdogGuard aborts without mutating system settings if write-ahead journal cannot be saved")
+    func testWatchdogWriteAheadJournalAbort() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("djmax-wa-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Create a regular file at `blocker` so `blocker/restore-journal.json` cannot be created as a directory
+        let blockerFile = tmpDir.appendingPathComponent("blocker")
+        try Data("not-a-directory".utf8).write(to: blockerFile)
+        let unwritableJournalURL = blockerFile.appendingPathComponent("restore-journal.json")
+
+        let cfg = LauncherConfig(lockSampleRate48k: true, lockASCIIInputSource: true, autoFocusModeWithShortcuts: false)
+        let logs = WatchdogGuard.applySessionOptimizations(config: cfg, journalURL: unwritableJournalURL)
+        #expect(logs.contains(where: { $0.contains("복구 저널 선저장에 실패") }))
+        #expect(!logs.contains(where: { $0.contains("비활성화 완료") }))
     }
 
     @Test("Engine download fails closed when SHA-256 checksum cannot be fetched")

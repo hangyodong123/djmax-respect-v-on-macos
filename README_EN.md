@@ -41,16 +41,16 @@ Tested during continuous real-world play on Apple Silicon:
 |---|---|
 | ![Eternalize 4B SC 10 99.90% MAX COMBO](docs/img/result-eternalize.jpg) | ![Sync-Holic 4B SC 8 99.90% MAX COMBO](docs/img/result-sync-holic.jpg) |
 
-- **Test Machine**: MacBook Pro (Apple M4 Pro, 48GB)
+- **Verified Machine**: MacBook Pro (Apple M4 Pro, 48GB). Designed for all Apple Silicon Macs (`M1` to `M4`, `macOS 14.0+`); community reports on M1/M2/M3 are welcome via Issues.
 - **Launcher Settings**: Auto Optimal Mode (64 Samples audio, Unlimited refresh rate, Hide background apps, Do Not Disturb automation)
-- **In-Game Settings**: Windowed `1800 × 1013`, `240 fps`, Anti-Aliasing `Off`, `MacCoreASIO 64`, Input Polling `1000`, `BGA OFF`, Judgment Timing `2`
-- **42-Minute Continuous Session**: Held **239.8 to 240.0 FPS** throughout active play with zero thermal throttling or perceptible frame drops.
+- **In-Game Settings**: Windowed `1800 × 1013`, `240 fps` (internal render on 120Hz built-in ProMotion display), Anti-Aliasing `Off`, `MacCoreASIO 64`, Input Polling `1000`, `BGA OFF` (`BGA ON` also supported via Apple VideoToolbox hardware decoding), Judgment Timing `2`
+- **42-Minute Continuous Session (`BGA OFF`)**: Held **239.8 to 240.0 FPS** throughout active play with zero thermal throttling or perceptible frame drops. Also verified at ~`400 FPS` in `Direct` mode on an external 165Hz monitor (`Unlimited`).
 
 ---
 
 ## Quick Start (One-Click Install)
 
-**Requirements**: Apple Silicon Mac (`M1` to `M4`), `macOS 14.0+`, official Steam copy of `DJMAX RESPECT V`
+**Requirements**: Apple Silicon Mac (`M4 Pro` verified / `M1` to `M3` supported via shared Apple Silicon stack), `macOS 14.0+`, official Steam copy of `DJMAX RESPECT V`
 
 ### Option 1. Download Ready-to-Run App (Recommended, No Terminal Build)
 

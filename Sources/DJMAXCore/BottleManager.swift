@@ -527,16 +527,20 @@ public struct BottleManager {
 
         var matches: [Int32] = []
         var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let djmaxEnginesPrefix = LauncherPaths.enginesRootURL.standardizedFileURL.path.lowercased()
         for i in 0..<actualCount {
             let pid = pids[i]
             guard pid > 0, pid != selfPID else { continue }
 
-            // Fast pre-filter via proc_pidpath() for Wine targets so we skip KERN_PROCARGS2 on ~1000 non-Wine processes
+            // Fast pre-filter via proc_pidpath() for Wine targets:
+            // 1. Skips KERN_PROCARGS2 on ~1000 non-Wine processes.
+            // 2. Scopes all Wine priority/cleanup operations strictly to DJMAXMac's own engine tree
+            //    so CrossOver, Whisky, or other Wine bottles on the same Mac are never affected.
             if isExeTarget || isWineserverTarget {
                 let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
                 if pathLen <= 0 { continue }
                 let execHint = String(decoding: pathBuffer[0..<Int(pathLen)].map { UInt8(bitPattern: $0) }, as: UTF8.self).lowercased()
-                if !execHint.contains("wine") { continue }
+                if !execHint.contains("wine") || !execHint.hasPrefix(djmaxEnginesPrefix) { continue }
             }
 
             guard let info = processInfo(for: pid) else { continue }
@@ -759,8 +763,8 @@ public struct BottleManager {
         let tp = Process()
         tp.executableURL = URL(fileURLWithPath: "/usr/sbin/taskpolicy")
         tp.arguments = arguments
-        tp.standardOutput = Pipe()
-        tp.standardError = Pipe()
+        tp.standardOutput = FileHandle.nullDevice
+        tp.standardError = FileHandle.nullDevice
         do {
             try tp.run()
             tp.waitUntilExit()
@@ -770,18 +774,13 @@ public struct BottleManager {
         }
     }
 
-    /// Reaps orphaned `winedevice.exe` processes that occasionally hang in macOS IOKit after `wineserver -k`.
-    /// Safety guard: ONLY executes when no `wineserver` process is running anywhere on the host.
+    /// Reaps orphaned `winedevice.exe` processes owned by DJMAXMac's engine tree after `wineserver -k`.
+    /// Scoped strictly via `matchingProcessIDs` (never uses global `pkill` across unrelated Wine bottles).
     public static func cleanupOrphanedWineDevices() {
         guard !isProcessRunning(matching: "wineserver") else { return }
-        guard isProcessRunning(matching: "winedevice.exe") else { return }
-        let killProc = Process()
-        killProc.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        killProc.arguments = ["-9", "-f", "winedevice\\.exe"]
-        killProc.standardOutput = Pipe()
-        killProc.standardError = Pipe()
-        try? killProc.run()
-        killProc.waitUntilExit()
+        for pid in matchingProcessIDs(matching: "winedevice.exe") {
+            _ = kill(pid, SIGKILL)
+        }
     }
 
     private static func runWineProcess(executable: URL, arguments: [String], environment: [String: String]) throws {
@@ -800,9 +799,11 @@ public struct BottleManager {
         proc.standardError = pipe
 
         try proc.run()
+        // Drain pipe BEFORE waitUntilExit() to prevent 64KB kernel pipe-buffer deadlocks on verbose Wine logs.
+        let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
-            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let out = String(data: outputData, encoding: .utf8) ?? ""
             throw BottleManagerError.wineInitializationFailed(proc.terminationStatus, out)
         }
     }

@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate shell scripts syntax
+        run: |
+          bash -n scripts/package-app.sh
+          bash -n scripts/install-engine.sh
+          bash -n scripts/build-custom-engine.sh
+          bash -n scripts/package-release.sh
+          bash -n driver/maccoreasio/build.sh
+
+      - name: Check CoreAudio UnixLib C driver compilation warnings
+        run: |
+          clang -arch x86_64 -O2 -Wall -Wextra -Werror -fsyntax-only driver/maccoreasio/unix_coreaudio.c
+
+      - name: Build Swift package
+        run: swift build
+
+      - name: Run Swift unit tests
+        run: swift test

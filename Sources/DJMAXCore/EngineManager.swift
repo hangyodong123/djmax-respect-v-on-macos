@@ -4,17 +4,33 @@ import CryptoKit
 public struct PrebuiltEngineRelease: Sendable, Equatable {
     public static let defaultRepo = "hangyodong123/djmax-respect-v-on-macos"
     public static let defaultTag = "v0.1.0"
+    /// Verified SHA-256 of the published `djmax-mac-engine-v0.1.0.tar.xz` release artifact, pinned in source
+    /// so even a compromised release asset + sidecar checksum file cannot pass verification.
+    public static let defaultPinnedSHA256 = "3f8867a911d12cf9b5b96179f5b8b75587360b8f17e3d3b9adcd4027be50845a"
 
     public let tag: String
     public let archiveURL: URL
     public let checksumURL: URL
+    public let pinnedSHA256: String?
 
-    public static func pinned(repo: String = defaultRepo, tag: String = defaultTag) -> PrebuiltEngineRelease {
+    public init(tag: String, archiveURL: URL, checksumURL: URL, pinnedSHA256: String? = nil) {
+        self.tag = tag
+        self.archiveURL = archiveURL
+        self.checksumURL = checksumURL
+        self.pinnedSHA256 = pinnedSHA256?.lowercased()
+    }
+
+    public static func pinned(
+        repo: String = defaultRepo,
+        tag: String = defaultTag,
+        pinnedSHA256: String? = defaultPinnedSHA256
+    ) -> PrebuiltEngineRelease {
         let base = "https://github.com/\(repo)/releases/download/\(tag)"
         return PrebuiltEngineRelease(
             tag: tag,
             archiveURL: URL(string: "\(base)/djmax-mac-engine-\(tag).tar.xz")!,
-            checksumURL: URL(string: "\(base)/djmax-mac-engine-\(tag).tar.xz.sha256")!
+            checksumURL: URL(string: "\(base)/djmax-mac-engine-\(tag).tar.xz.sha256")!,
+            pinnedSHA256: (tag == defaultTag && repo == defaultRepo) ? pinnedSHA256 : nil
         )
     }
 
@@ -58,6 +74,7 @@ public enum EngineManagerError: LocalizedError {
     case downloadFailed(String)
     case checksumUnavailable(String)
     case checksumMismatch(expected: String, actual: String)
+    case unsafeArchiveEntry(String)
     case rosettaRequired
 
     public var errorDescription: String? {
@@ -74,6 +91,8 @@ public enum EngineManagerError: LocalizedError {
             return "릴리즈 SHA-256 무결성 검증 파일을 가져오지 못해 안전을 위해 설치를 중단했습니다 (\(url)). 네트워크 상태를 확인한 뒤 다시 시도해 주세요."
         case .checksumMismatch(let expected, let actual):
             return "다운로드 파일 무결성 검증 실패 (SHA-256 불일치: 예상 \(expected.prefix(12))..., 실제 \(actual.prefix(12))...)"
+        case .unsafeArchiveEntry(let entry):
+            return "압축 파일에 허용되지 않는 경로가 포함되어 설치를 중단했습니다: \(entry)"
         case .rosettaRequired:
             return "Rosetta 2가 필요합니다. 터미널에서 `softwareupdate --install-rosetta --agree-to-license`를 실행한 뒤 다시 시도해 주세요."
         }
@@ -243,8 +262,8 @@ public struct EngineManager {
             let rosettaProc = Process()
             rosettaProc.executableURL = URL(fileURLWithPath: "/usr/sbin/softwareupdate")
             rosettaProc.arguments = ["--install-rosetta", "--agree-to-license"]
-            rosettaProc.standardOutput = Pipe()
-            rosettaProc.standardError = Pipe()
+            rosettaProc.standardOutput = FileHandle.nullDevice
+            rosettaProc.standardError = FileHandle.nullDevice
             try? rosettaProc.run()
             rosettaProc.waitUntilExit()
             guard isRosettaAvailable() else {
@@ -262,14 +281,26 @@ public struct EngineManager {
             var req = URLRequest(url: release.checksumURL)
             req.timeoutInterval = 20
             req.setValue("DJMAX-Mac-Launcher/0.1", forHTTPHeaderField: "User-Agent")
-            guard let (data, resp) = try? await URLSession.shared.data(for: req),
-                  let http = resp as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
-                  let text = String(data: data, encoding: .utf8),
-                  let parsed = PrebuiltEngineRelease.parseSHA256Checksum(from: text) else {
+            let remoteSHA: String? = await {
+                guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                      let http = resp as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode),
+                      let text = String(data: data, encoding: .utf8) else {
+                    return nil
+                }
+                return PrebuiltEngineRelease.parseSHA256Checksum(from: text)
+            }()
+
+            if let pinned = release.pinnedSHA256 {
+                if let remoteSHA, remoteSHA != pinned {
+                    throw EngineManagerError.checksumMismatch(expected: pinned, actual: remoteSHA)
+                }
+                return pinned
+            }
+            guard let remoteSHA else {
                 throw EngineManagerError.checksumUnavailable(release.checksumURL.absoluteString)
             }
-            return parsed
+            return remoteSHA
         }()
 
         let archiveName = release.archiveURL.lastPathComponent
@@ -357,7 +388,25 @@ public struct EngineManager {
             logs.append(String(format: "[엔진] 다운로드 및 SHA-256 무결성 검증 완료 (%.1f MB)", totalMB))
         }
 
-        progress(EngineInstallProgress(phase: "엔진 압축 해제 및 배치 중... (약 20~40초)", fraction: 0.85))
+        progress(EngineInstallProgress(phase: "아카이브 경로 안전성 검증 및 압축 해제 중... (약 20~40초)", fraction: 0.85))
+        // Inspect archive entries BEFORE extraction to reject path traversal (`../`) or absolute paths.
+        let listProc = Process()
+        listProc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        listProc.arguments = ["-tf", archiveFile.path]
+        let listOut = Pipe()
+        listProc.standardOutput = listOut
+        listProc.standardError = FileHandle.nullDevice
+        try listProc.run()
+        let listData = listOut.fileHandleForReading.readDataToEndOfFile()
+        listProc.waitUntilExit()
+        if listProc.terminationStatus != 0 {
+            throw EngineManagerError.commandFailed(listProc.terminationStatus, "아카이브 목록 검사 실패")
+        }
+        let archiveEntries = (String(data: listData, encoding: .utf8) ?? "")
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+        try validateTarArchiveEntries(archiveEntries)
+
         let stagingDir = enginesDir.appendingPathComponent(".staging-patched-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: stagingDir) }
@@ -366,12 +415,13 @@ public struct EngineManager {
         tarProc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
         tarProc.arguments = ["-xf", archiveFile.path, "-C", stagingDir.path]
         let tarErr = Pipe()
-        tarProc.standardOutput = Pipe()
+        tarProc.standardOutput = FileHandle.nullDevice
         tarProc.standardError = tarErr
         try tarProc.run()
+        let tarErrData = tarErr.fileHandleForReading.readDataToEndOfFile()
         tarProc.waitUntilExit()
         if tarProc.terminationStatus != 0 {
-            let errText = String(data: tarErr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let errText = String(data: tarErrData, encoding: .utf8) ?? ""
             throw EngineManagerError.commandFailed(tarProc.terminationStatus, errText.trimmingCharacters(in: .whitespacesAndNewlines))
         }
 
@@ -410,8 +460,8 @@ public struct EngineManager {
         let xattrProc = Process()
         xattrProc.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
         xattrProc.arguments = ["-dr", "com.apple.quarantine", targetDir.path]
-        xattrProc.standardOutput = Pipe()
-        xattrProc.standardError = Pipe()
+        xattrProc.standardOutput = FileHandle.nullDevice
+        xattrProc.standardError = FileHandle.nullDevice
         try? xattrProc.run()
         xattrProc.waitUntilExit()
 
@@ -431,6 +481,21 @@ public struct EngineManager {
         progress(EngineInstallProgress(phase: "엔진 설치 완료 (\(ver))", fraction: 1.0))
         logs.append("[엔진] 커스텀 저지연 엔진 설치 완료: \(ver) + DXMT v0.81 + MacCoreASIO")
         return logs
+    }
+
+    /// Rejects archive entries that could escape the extraction root via absolute paths or `..` traversal.
+    public static func validateTarArchiveEntries(_ entries: [String]) throws {
+        for raw in entries {
+            let entry = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if entry.isEmpty { continue }
+            if entry.contains("\0") || entry.hasPrefix("/") || entry.hasPrefix("\\") {
+                throw EngineManagerError.unsafeArchiveEntry(entry)
+            }
+            let components = entry.split(separator: "/")
+            if components.contains("..") {
+                throw EngineManagerError.unsafeArchiveEntry(entry)
+            }
+        }
     }
 
     private static func sha256Hex(of fileURL: URL) throws -> String {
@@ -455,8 +520,8 @@ public struct EngineManager {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/arch")
         proc.arguments = ["-x86_64", "/usr/bin/true"]
-        proc.standardOutput = Pipe()
-        proc.standardError = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
             proc.waitUntilExit()
@@ -496,12 +561,12 @@ public struct EngineManager {
         proc.arguments = ["--version"]
         let outPipe = Pipe()
         proc.standardOutput = outPipe
-        proc.standardError = Pipe()
+        proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
             guard proc.terminationStatus == 0 else { return nil }
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
             return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         } catch {
             return nil

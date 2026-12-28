@@ -592,14 +592,12 @@ struct ContentView: View {
         }
         .sheet(isPresented: $vm.showSyncCalibratorSheet) {
             SyncCalibratorView(
-                vm: SyncCalibratorViewModel(
-                    hardware: vm.hardware,
-                    audioTelemetry: vm.audioTelemetry,
-                    activeBufferFrames: vm.config.latencyPreset.audioPeriodFrames,
-                    onProfilesChanged: { updated in
-                        vm.syncProfiles = updated
-                    }
-                ),
+                hardware: vm.hardware,
+                audioTelemetry: vm.audioTelemetry,
+                activeBufferFrames: vm.config.latencyPreset.audioPeriodFrames,
+                onProfilesChanged: { updated in
+                    vm.syncProfiles = updated
+                },
                 onClose: {
                     vm.showSyncCalibratorSheet = false
                 }
@@ -686,7 +684,8 @@ struct ContentView: View {
         let accentColor: Color = {
             switch rec {
             case .exactSaved: return .green
-            case .convertedFromReference: return .accentColor
+            case .convertedFromReference(_, _, _, _, let displayMatched):
+                return displayMatched ? .accentColor : .orange
             case .uncalibrated: return .secondary
             }
         }()

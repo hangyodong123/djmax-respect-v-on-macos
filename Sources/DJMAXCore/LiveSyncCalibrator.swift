@@ -10,6 +10,7 @@ public enum LiveSyncError: LocalizedError {
     case screenRecordingPermissionDenied
     case inputMonitoringPermissionDenied
     case gameWindowNotFound
+    case invalidGearLayout(String)
     case captureFailed(String)
 
     public var errorDescription: String? {
@@ -20,6 +21,8 @@ public enum LiveSyncError: LocalizedError {
             return "macOS '입력 모니터링' 권한이 필요합니다. 시스템 설정 > 개인정보 보호 및 보안 > 입력 모니터링에서 DJMAX Mac Launcher를 허용한 뒤 앱을 다시 열어 주세요."
         case .gameWindowNotFound:
             return "실행 중인 'DJMAX RESPECT V' 창을 찾을 수 없습니다. 먼저 게임을 실행하고 창이 화면에 보이도록 띄운 뒤 다시 시도해 주세요."
+        case .invalidGearLayout(let detail):
+            return "기어/키 설정이 올바르지 않습니다: \(detail)"
         case .captureFailed(let detail):
             return "화면 캡처 오류: \(detail)"
         }
@@ -165,6 +168,42 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         throw LiveSyncError.gameWindowNotFound
     }
 
+    /// Computes aspect-preserving even capture dimensions shared by both one-shot snapshots and live 120fps streams
+    /// so normalized gear/judgment-line coordinates (`0.0...1.0`) align identically with zero letterboxing across any aspect ratio.
+    public static func captureDimensions(windowWidth: Double, windowHeight: Double, maxHeight: Int) -> (width: Int, height: Int) {
+        let safeW = max(1.0, windowWidth)
+        let safeH = max(1.0, windowHeight)
+        let aspect = max(0.5, safeW / safeH)
+        let capH = max(360, min(maxHeight, Int(safeH.rounded()))) & ~1
+        let rawW = Int((Double(capH) * aspect).rounded()) & ~1
+        if rawW < 640 {
+            let scaledH = max(360, Int((640.0 / aspect).rounded()) & ~1)
+            return (640, scaledH)
+        }
+        return (rawW, capH)
+    }
+
+    /// Distinguishes Left Shift (`keyCode == 56`, `NX_DEVICELSHIFTKEYMASK = 0x2`) from Right Shift
+    /// (`keyCode == 60`, `NX_DEVICERSHIFTKEYMASK = 0x4`) so releasing one Shift while holding the other
+    /// reports an accurate `isDown == false` release edge.
+    public static func shiftKeyIsDown(keyCode: UInt16, rawFlags: UInt64) -> Bool {
+        let leftMask: UInt64 = 0x0000_0002
+        let rightMask: UInt64 = 0x0000_0004
+        let hasDeviceSideBits = (rawFlags & (leftMask | rightMask)) != 0
+        switch keyCode {
+        case 56:
+            return hasDeviceSideBits
+                ? ((rawFlags & leftMask) != 0)
+                : ((rawFlags & CGEventFlags.maskShift.rawValue) != 0)
+        case 60:
+            return hasDeviceSideBits
+                ? ((rawFlags & rightMask) != 0)
+                : ((rawFlags & CGEventFlags.maskShift.rawValue) != 0)
+        default:
+            return false
+        }
+    }
+
     /// Captures a single clean screenshot of the running `DJMAX RESPECT V` window for visual gear setup.
     public static func captureGameSnapshot() async throws -> CapturedGameSnapshot {
         guard hasScreenRecordingPermission() else {
@@ -175,8 +214,13 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let cfg = SCStreamConfiguration()
         cfg.showsCursor = false
-        cfg.width = max(640, min(1600, Int(window.frame.width)))
-        cfg.height = max(360, min(1000, Int(window.frame.height)))
+        let dims = captureDimensions(
+            windowWidth: Double(window.frame.width),
+            windowHeight: Double(window.frame.height),
+            maxHeight: 900
+        )
+        cfg.width = dims.width
+        cfg.height = dims.height
         let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
         let rawTitle = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return CapturedGameSnapshot(
@@ -393,7 +437,12 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
     // MARK: - Live Measurement State
 
+    /// Guards video/vision/session state on `videoQueue`, `visionQueue`, and telemetry timer.
+    /// Never acquired while holding `keyLock` (zero lock nesting = zero deadlock or priority inversion).
     private let stateLock = NSLock()
+    /// Dedicated fast lock exclusively for the `.userInteractive` `CGEventTap` thread and focus state,
+    /// isolating key-press timestamp recording from `videoQueue` pixel scanning.
+    private let keyLock = NSLock()
     private let videoQueue = DispatchQueue(label: "org.djmaxmac.sync.video", qos: .userInitiated)
     private let visionQueue = DispatchQueue(label: "org.djmaxmac.sync.vision", qos: .utility)
 
@@ -402,14 +451,20 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var eventTapRunLoopSource: CFRunLoopSource?
     private var eventTapThread: Thread?
     private var eventTapRunLoop: CFRunLoop?
+    private var eventTapStoppedSem: DispatchSemaphore?
+    private var eventTapGeneration: UInt64 = 0
 
     private var tracker: LaneNoteTracker?
     private var layout: GearLayoutConfig = GearLayoutConfig()
     private var targetPID: pid_t = 0
     private var isGameFocused = true
+    private var isKeySessionActive = false
     private var focusObserver: NSObjectProtocol?
     private var keyCodeToLane: [UInt16: Int] = [:]
+    private var recordedKeyDownCount = 0
+    private var lastKeyActivitySec: Double = -10
 
+    private var sessionGeneration: UInt64 = 0
     private var isRunningSession = false
     private var enableVisionOCR = true
     private var sessionStartHostSec: Double = 0
@@ -418,16 +473,28 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var lastScrollSpeed: Double?
     private var lastVisionScanSec: Double = 0
     private var lastVisionLabelSec: Double = -10
-    private var lastGameplayActivitySec: Double = -10
+    private var lastArrivalActivitySec: Double = -10
     private var lastVisionSawFast = false
     private var lastVisionSawSlow = false
     private var isVisionBusy = false
+    private var observedFastCount = 0
+    private var observedSlowCount = 0
 
     private var arrivals: [NoteArrivalEvent] = []
     private var keyEvents: [LaneKeyPressEvent] = []
     private var gameLabels: [GameJudgmentLabelEvent] = []
     private var telemetryTimer: DispatchSourceTimer?
     private var onTelemetry: (@Sendable (LiveSyncTelemetry) -> Void)?
+    private var onStreamError: (@Sendable (String) -> Void)?
+
+    deinit {
+        stopTelemetryTimer()
+        stopKeyEventTap()
+    }
+
+    private func isGenerationCurrent(_ gen: UInt64) -> Bool {
+        stateLock.withLock { self.sessionGeneration == gen }
+    }
 
     /// Current monotonic host time in seconds (exact same `mach_absolute_time` domain as `ScreenCaptureKit` & `CGEvent`).
     private static let timebaseNumer: Double = {
@@ -444,8 +511,12 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     public func start(
         layout: GearLayoutConfig,
         enableVisionOCR: Bool = true,
+        onStreamError: (@Sendable (String) -> Void)? = nil,
         onTelemetry: @escaping @Sendable (LiveSyncTelemetry) -> Void
     ) async throws {
+        guard layout.isValid else {
+            throw LiveSyncError.invalidGearLayout("중복된 레인 키가 있거나 기어 영역 범위를 벗어났습니다.")
+        }
         guard Self.hasScreenRecordingPermission() else {
             _ = Self.requestScreenRecordingPermission()
             throw LiveSyncError.screenRecordingPermissionDenied
@@ -455,24 +526,41 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             throw LiveSyncError.inputMonitoringPermissionDenied
         }
 
+        // Clean up any prior session and claim a fresh generation token before awaiting anything
+        await cancel()
+        let myGen: UInt64 = stateLock.withLock {
+            self.sessionGeneration &+= 1
+            return self.sessionGeneration
+        }
+
         let window = try await Self.findDJMAXWindow()
+        guard isGenerationCurrent(myGen) else { return }
         let ownerPID = window.owningApplication?.processID ?? 0
-        let frontPID = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0 }
+
+        let keyMap = Dictionary(uniqueKeysWithValues: layout.laneKeyCodes.enumerated().map { ($1, $0) })
+
+        keyLock.withLock {
+            self.targetPID = ownerPID
+            self.keyCodeToLane = keyMap
+            self.keyEvents.removeAll()
+            self.recordedKeyDownCount = 0
+            self.lastKeyActivitySec = -10
+            self.isGameFocused = true
+            self.isKeySessionActive = true
+        }
 
         stateLock.withLock {
             self.layout = layout
             self.tracker = LaneNoteTracker(layout: layout)
-            self.targetPID = ownerPID
-            self.isGameFocused = (ownerPID == 0 || frontPID == ownerPID)
-            self.keyCodeToLane = Dictionary(uniqueKeysWithValues: layout.laneKeyCodes.enumerated().map { ($1, $0) })
             self.arrivals.removeAll()
-            self.keyEvents.removeAll()
             self.gameLabels.removeAll()
+            self.observedFastCount = 0
+            self.observedSlowCount = 0
             self.framesProcessed = 0
             self.lastScrollSpeed = nil
             self.lastVisionScanSec = 0
             self.lastVisionLabelSec = -10
-            self.lastGameplayActivitySec = -10
+            self.lastArrivalActivitySec = -10
             self.lastVisionSawFast = false
             self.lastVisionSawSlow = false
             self.isVisionBusy = false
@@ -480,49 +568,108 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             self.enableVisionOCR = enableVisionOCR
             self.isRunningSession = true
             self.onTelemetry = onTelemetry
+            self.onStreamError = onStreamError
         }
 
-        await startFocusObserver(targetPID: ownerPID)
+        // Register focus observer BEFORE sampling frontmost app to eliminate TOCTOU focus race
+        await startFocusObserver(targetPID: ownerPID, generation: myGen)
+        guard isGenerationCurrent(myGen) else {
+            return
+        }
 
         // 1. Start CGEventTap on dedicated background thread so key timestamps stay sub-millisecond accurate
         do {
-            try startKeyEventTap()
+            try startKeyEventTap(generation: myGen)
         } catch {
-            await stopFocusObserver()
-            stateLock.withLock { self.isRunningSession = false }
+            if isGenerationCurrent(myGen) {
+                await stopFocusObserver()
+                keyLock.withLock { self.isKeySessionActive = false }
+                stateLock.withLock {
+                    if self.sessionGeneration == myGen {
+                        self.isRunningSession = false
+                        self.onTelemetry = nil
+                        self.onStreamError = nil
+                    }
+                }
+            }
             throw error
         }
 
-        // 2. Start ScreenCaptureKit stream at 120fps, capped at 720p height for <0.15ms/frame low-latency tracking
+        // 2. Start ScreenCaptureKit stream at 120fps, capped at 720p height with exact aspect preservation
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let cfg = SCStreamConfiguration()
         cfg.showsCursor = false
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 120)
         cfg.queueDepth = 2
-        let aspect = max(0.5, window.frame.width / max(1.0, window.frame.height))
-        let capH = min(720, max(480, Int(window.frame.height)))
-        let capW = (Int((Double(capH) * aspect).rounded()) & ~1)
-        cfg.width = max(640, capW)
-        cfg.height = capH
-        stateLock.withLock { self.lastCapturedHeight = capH }
+        let dims = Self.captureDimensions(
+            windowWidth: Double(window.frame.width),
+            windowHeight: Double(window.frame.height),
+            maxHeight: 720
+        )
+        cfg.width = dims.width
+        cfg.height = dims.height
+        stateLock.withLock {
+            if self.sessionGeneration == myGen {
+                self.lastCapturedHeight = dims.height
+            }
+        }
 
         let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
-        try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
         do {
+            try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
             try await scStream.startCapture()
         } catch {
-            stopKeyEventTap()
-            await stopFocusObserver()
-            stateLock.withLock { self.isRunningSession = false }
+            if isGenerationCurrent(myGen) {
+                stopKeyEventTap(expectedGeneration: myGen)
+                await stopFocusObserver()
+                keyLock.withLock { self.isKeySessionActive = false }
+                stateLock.withLock {
+                    if self.sessionGeneration == myGen {
+                        self.isRunningSession = false
+                        self.onTelemetry = nil
+                        self.onStreamError = nil
+                    }
+                }
+            }
             throw LiveSyncError.captureFailed(error.localizedDescription)
         }
 
-        stateLock.withLock {
+        let committed: Bool = stateLock.withLock {
+            guard self.sessionGeneration == myGen else { return false }
             self.stream = scStream
+            return true
+        }
+        guard committed else {
+            // Only tear down our own stale stream & tap (never touch a newer session's tap/focus!)
+            stopKeyEventTap(expectedGeneration: myGen)
+            try? await scStream.stopCapture()
+            return
         }
 
-        startTelemetryTimer()
+        startTelemetryTimer(forGeneration: myGen)
+    }
+
+    /// Immediately cancels any in-flight or active capture session without running analysis.
+    public func cancel() async {
+        stopTelemetryTimer()
+        let activeStream: SCStream? = stateLock.withLock {
+            self.sessionGeneration &+= 1
+            self.isRunningSession = false
+            self.onTelemetry = nil
+            self.onStreamError = nil
+            let s = self.stream
+            self.stream = nil
+            return s
+        }
+        keyLock.withLock {
+            self.isKeySessionActive = false
+        }
+        stopKeyEventTap()
+        await stopFocusObserver()
+        if let activeStream {
+            try? await activeStream.stopCapture()
+        }
     }
 
     /// Stops live capture cleanly and returns the full precision `SyncAnalysisReport`.
@@ -532,29 +679,35 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         fallbackZeroBiasAtTimingZeroMs: Double? = nil
     ) async -> SyncAnalysisReport {
         stopTelemetryTimer()
-        stopKeyEventTap()
-        await stopFocusObserver()
-
         let activeStream: SCStream? = stateLock.withLock {
+            self.sessionGeneration &+= 1
             self.isRunningSession = false
+            self.onTelemetry = nil
+            self.onStreamError = nil
             let s = self.stream
             self.stream = nil
             return s
         }
+        keyLock.withLock {
+            self.isKeySessionActive = false
+        }
+        stopKeyEventTap()
+        await stopFocusObserver()
 
         if let activeStream {
             try? await activeStream.stopCapture()
         }
 
-        // Flush any remaining in-flight tracks and snapshot collected events
-        let (finalArrivals, finalKeys, finalLabels, laneCount, judgmentWindow): ([NoteArrivalEvent], [LaneKeyPressEvent], [GameJudgmentLabelEvent], Int, SyncJudgmentWindow) = stateLock.withLock {
+        // Snapshot collected events using separate non-nested locks
+        let finalKeys: [LaneKeyPressEvent] = keyLock.withLock { self.keyEvents }
+        let (finalArrivals, finalLabels, laneCount, judgmentWindow): ([NoteArrivalEvent], [GameJudgmentLabelEvent], Int, SyncJudgmentWindow) = stateLock.withLock {
             if let tr = self.tracker {
                 let h = Double(self.lastCapturedHeight)
                 let judgeY = self.layout.judgmentLineY * h
                 let gearSpan = max(40.0, (self.layout.judgmentLineY - self.layout.gearTop) * h)
                 self.arrivals.append(contentsOf: tr.flushRemaining(judgeYPx: judgeY, gearSpan: gearSpan))
             }
-            return (self.arrivals, self.keyEvents, self.gameLabels, self.layout.buttonMode.laneCount, self.layout.activeJudgmentWindow)
+            return (self.arrivals, self.gameLabels, self.layout.buttonMode.laneCount, self.layout.activeJudgmentWindow)
         }
 
         return SyncEstimator.analyze(
@@ -570,22 +723,31 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     }
 
     @MainActor
-    private func startFocusObserver(targetPID: pid_t) {
+    private func startFocusObserver(targetPID: pid_t, generation: UInt64) {
+        guard isGenerationCurrent(generation) else { return }
         stopFocusObserver()
-        guard targetPID > 0 else { return }
-        focusObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            guard let self,
-                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
-                return
+        if targetPID > 0 {
+            focusObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                guard let self,
+                      self.isGenerationCurrent(generation),
+                      let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                    return
+                }
+                let focused = (app.processIdentifier == targetPID)
+                self.keyLock.withLock {
+                    self.isGameFocused = focused
+                }
             }
-            let focused = (app.processIdentifier == targetPID)
-            self.stateLock.withLock {
-                self.isGameFocused = focused
-            }
+        }
+        // Sample frontmost application AFTER registering observer so no activation notification can be missed
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let initialFocused = (targetPID == 0 || frontPID == targetPID)
+        keyLock.withLock {
+            self.isGameFocused = initialFocused
         }
     }
 
@@ -599,43 +761,58 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
     // MARK: - Telemetry Timer
 
-    private func startTelemetryTimer() {
+    private func startTelemetryTimer(forGeneration gen: UInt64) {
         stopTelemetryTimer()
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            let (snapshot, cb): (LiveSyncTelemetry, (@Sendable (LiveSyncTelemetry) -> Void)?) = {
-                self.stateLock.lock()
-                defer { self.stateLock.unlock() }
+            let keyCount = self.keyLock.withLock { self.recordedKeyDownCount }
+            let result: (LiveSyncTelemetry, (@Sendable (LiveSyncTelemetry) -> Void)?)? = self.stateLock.withLock {
+                guard self.sessionGeneration == gen, self.isRunningSession else { return nil }
                 let now = Self.currentHostTimeSec()
                 let t = LiveSyncTelemetry(
                     isRunning: self.isRunningSession,
-                    elapsedSec: self.isRunningSession ? max(0, now - self.sessionStartHostSec) : 0,
+                    elapsedSec: max(0, now - self.sessionStartHostSec),
                     framesProcessed: self.framesProcessed,
                     detectedArrivals: self.arrivals.count,
-                    recordedKeyPresses: self.keyEvents.filter { $0.isDown }.count,
-                    observedFastLabels: self.gameLabels.filter { $0.isFast }.count,
-                    observedSlowLabels: self.gameLabels.filter { !$0.isFast }.count,
+                    recordedKeyPresses: keyCount,
+                    observedFastLabels: self.observedFastCount,
+                    observedSlowLabels: self.observedSlowCount,
                     currentScrollSpeedPxPerSec: self.lastScrollSpeed
                 )
                 return (t, self.onTelemetry)
-            }()
-            cb?(snapshot)
+            }
+            if let (snapshot, cb) = result {
+                cb?(snapshot)
+            }
         }
-        telemetryTimer = timer
-        timer.resume()
+        let installed: Bool = stateLock.withLock {
+            guard self.sessionGeneration == gen, self.isRunningSession else { return false }
+            self.telemetryTimer = timer
+            return true
+        }
+        if installed {
+            timer.resume()
+        } else {
+            timer.cancel()
+        }
     }
 
     private func stopTelemetryTimer() {
-        telemetryTimer?.cancel()
-        telemetryTimer = nil
+        let timer: DispatchSourceTimer? = stateLock.withLock {
+            let t = self.telemetryTimer
+            self.telemetryTimer = nil
+            return t
+        }
+        timer?.cancel()
     }
 
     // MARK: - CGEventTap Key Timestamp Capture
 
-    private func startKeyEventTap() throws {
+    private func startKeyEventTap(generation: UInt64) throws {
         stopKeyEventTap()
+        guard isGenerationCurrent(generation) else { return }
 
         let mask: CGEventMask =
             (1 << CGEventType.keyDown.rawValue)
@@ -660,48 +837,69 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         }
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        self.eventTap = tap
-        self.eventTapRunLoopSource = source
+        let startedSem = DispatchSemaphore(value: 0)
+        let stoppedSem = DispatchSemaphore(value: 0)
 
-        let sem = DispatchSemaphore(value: 0)
+        keyLock.withLock {
+            self.eventTap = tap
+            self.eventTapRunLoopSource = source
+            self.eventTapStoppedSem = stoppedSem
+            self.eventTapGeneration = generation
+        }
+
         let thread = Thread { [weak self] in
+            defer { stoppedSem.signal() }
             guard let self else {
-                sem.signal()
+                startedSem.signal()
                 return
             }
-            let (src, machTap): (CFRunLoopSource?, CFMachPort?) = self.stateLock.withLock {
+            let (src, machTap): (CFRunLoopSource?, CFMachPort?) = self.keyLock.withLock {
                 (self.eventTapRunLoopSource, self.eventTap)
             }
             guard let src, let machTap else {
-                sem.signal()
+                startedSem.signal()
                 return
             }
             let rl = CFRunLoopGetCurrent()
-            self.stateLock.withLock {
+            let stillActive: Bool = self.keyLock.withLock {
+                guard self.eventTap === machTap else { return false }
                 self.eventTapRunLoop = rl
+                return true
+            }
+            guard stillActive else {
+                startedSem.signal()
+                return
             }
             CFRunLoopAddSource(rl, src, .commonModes)
             CGEvent.tapEnable(tap: machTap, enable: true)
-            sem.signal()
+            startedSem.signal()
             CFRunLoopRun()
             CFRunLoopRemoveSource(rl, src, .commonModes)
         }
         thread.qualityOfService = .userInteractive
         thread.name = "DJMAXSyncKeyTap"
-        self.eventTapThread = thread
+        keyLock.withLock {
+            if self.eventTap === tap {
+                self.eventTapThread = thread
+            }
+        }
         thread.start()
-        _ = sem.wait(timeout: .now() + 2.0)
+        _ = startedSem.wait(timeout: .now() + 2.0)
     }
 
-    private func stopKeyEventTap() {
-        stateLock.lock()
-        let rl = eventTapRunLoop
-        let tap = eventTap
-        eventTapRunLoop = nil
-        eventTap = nil
-        eventTapRunLoopSource = nil
-        eventTapThread = nil
-        stateLock.unlock()
+    private func stopKeyEventTap(expectedGeneration: UInt64? = nil) {
+        let (rl, tap, thread, stoppedSem): (CFRunLoop?, CFMachPort?, Thread?, DispatchSemaphore?) = keyLock.withLock {
+            if let expected = expectedGeneration, self.eventTapGeneration != expected {
+                return (nil, nil, nil, nil)
+            }
+            let state = (self.eventTapRunLoop, self.eventTap, self.eventTapThread, self.eventTapStoppedSem)
+            self.eventTapRunLoop = nil
+            self.eventTap = nil
+            self.eventTapRunLoopSource = nil
+            self.eventTapThread = nil
+            self.eventTapStoppedSem = nil
+            return state
+        }
 
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -710,11 +908,16 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         if let rl {
             CFRunLoopStop(rl)
         }
+        // Wait for the event-tap thread to exit CFRunLoopRun() so refcon cannot be dereferenced after return / deinit
+        if let stoppedSem, thread !== Thread.current {
+            _ = stoppedSem.wait(timeout: .now() + 0.5)
+        }
     }
 
     private func handleCGEvent(type: CGEventType, event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
+            let tap = keyLock.withLock { self.eventTap }
+            if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return
@@ -725,17 +928,17 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             return
         }
 
-        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        let rawKeyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        guard rawKeyCode >= 0 && rawKeyCode <= Int64(UInt16.max) else { return }
+        let keyCode = UInt16(rawKeyCode)
         let isDown: Bool
         if type == .keyDown {
             isDown = true
         } else if type == .keyUp {
             isDown = false
         } else if type == .flagsChanged {
-            // Support Shift / modifier keys if mapped
-            let flags = event.flags
             if keyCode == 56 || keyCode == 60 {
-                isDown = flags.contains(.maskShift)
+                isDown = Self.shiftKeyIsDown(keyCode: keyCode, rawFlags: event.flags.rawValue)
             } else {
                 return
             }
@@ -746,12 +949,13 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         // CGEvent timestamp is in nanoseconds on the exact same mach_absolute_time clock as ScreenCaptureKit
         let tsSec = Double(event.timestamp) / 1_000_000_000.0
 
-        stateLock.withLock {
-            guard isRunningSession, isGameFocused, let lane = keyCodeToLane[keyCode] else {
+        keyLock.withLock {
+            guard isKeySessionActive, isGameFocused, let lane = keyCodeToLane[keyCode] else {
                 return
             }
             if isDown {
-                lastGameplayActivitySec = max(lastGameplayActivitySec, tsSec)
+                recordedKeyDownCount += 1
+                lastKeyActivitySec = max(lastKeyActivitySec, tsSec)
             }
             keyEvents.append(LaneKeyPressEvent(lane: lane, timestampSec: tsSec, isDown: isDown))
         }
@@ -759,15 +963,18 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
     // MARK: - Throttled Vision FAST/SLOW Label Cross-Check (Neural Engine)
 
-    private func maybeScheduleVisionLabelScan(pixelBuffer: CVPixelBuffer, timestampSec: Double, layout: GearLayoutConfig) {
+    private func maybeScheduleVisionLabelScan(pixelBuffer: CVPixelBuffer, timestampSec: Double, layout: GearLayoutConfig, generation: UInt64) {
+        let lastKeyAct = keyLock.withLock { self.lastKeyActivitySec }
+
         stateLock.lock()
-        guard enableVisionOCR else {
+        guard self.sessionGeneration == generation, enableVisionOCR else {
             stateLock.unlock()
             return
         }
         // Only run Vision OCR while actively playing (recent note arrival or lane key press within 1.2s)
         // so song-select menus, pause overlays, and result screens between songs never emit fake FAST/SLOW labels!
-        let isActivelyPlaying = (timestampSec - lastGameplayActivitySec) <= 1.2
+        let lastGameplayAct = max(lastArrivalActivitySec, lastKeyAct)
+        let isActivelyPlaying = (timestampSec - lastGameplayAct) <= 1.2
         let shouldRun = isActivelyPlaying && !isVisionBusy && (timestampSec - lastVisionScanSec >= 0.065)
         if shouldRun {
             isVisionBusy = true
@@ -791,7 +998,9 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
         guard let croppedCG = copyCroppedCGImage(from: pixelBuffer, rect: CGRect(x: cropX, y: cropY, width: cropW, height: cropH)) else {
             stateLock.lock()
-            isVisionBusy = false
+            if self.sessionGeneration == generation {
+                isVisionBusy = false
+            }
             stateLock.unlock()
             return
         }
@@ -799,7 +1008,9 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         visionQueue.async { [weak self] in
             defer {
                 self?.stateLock.lock()
-                self?.isVisionBusy = false
+                if self?.sessionGeneration == generation {
+                    self?.isVisionBusy = false
+                }
                 self?.stateLock.unlock()
             }
             let req = VNRecognizeTextRequest()
@@ -822,18 +1033,27 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             }
             guard let self else { return }
             self.stateLock.lock()
+            guard self.sessionGeneration == generation, self.isRunningSession else {
+                self.stateLock.unlock()
+                return
+            }
             let prevFast = self.lastVisionSawFast
             let prevSlow = self.lastVisionSawSlow
             self.lastVisionSawFast = sawFast
             self.lastVisionSawSlow = sawSlow
-            if sawFast != sawSlow && self.isRunningSession {
-                // Rising-edge trigger prevents a single lingering flash from double-counting,
-                // while capturing consecutive intentional FAST/SLOW boundary hits cleanly every >= 240ms.
+            if sawFast != sawSlow {
+                // Pure rising-edge trigger (`dt >= 0.12s`) prevents a single ~300ms DJMAX flash from double-counting
+                // onto an adjacent MAX 100% note, while allowing sustained intentional FAST/SLOW streams (`dt >= 0.55s`).
                 let isRisingEdge = sawFast ? !prevFast : !prevSlow
                 let dt = timestampSec - self.lastVisionLabelSec
-                if (isRisingEdge && dt >= 0.12) || dt >= 0.24 {
+                if (isRisingEdge && dt >= 0.12) || dt >= 0.55 {
                     self.lastVisionLabelSec = timestampSec
                     self.gameLabels.append(GameJudgmentLabelEvent(timestampSec: timestampSec, isFast: sawFast))
+                    if sawFast {
+                        self.observedFastCount += 1
+                    } else {
+                        self.observedSlowCount += 1
+                    }
                 }
             }
             self.stateLock.unlock()
@@ -890,10 +1110,11 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
         guard let base = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else { return }
 
         stateLock.lock()
-        guard isRunningSession, let activeTracker = self.tracker else {
+        guard self.stream === stream, isRunningSession, let activeTracker = self.tracker else {
             stateLock.unlock()
             return
         }
+        let currentGen = self.sessionGeneration
         let currentLayout = self.layout
         self.lastCapturedHeight = h
         let newArrivals = activeTracker.processBGRAFrame(
@@ -907,10 +1128,40 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
         if !newArrivals.isEmpty {
             self.arrivals.append(contentsOf: newArrivals)
             self.lastScrollSpeed = newArrivals.last?.scrollSpeedPxPerSec
-            self.lastGameplayActivitySec = max(self.lastGameplayActivitySec, ptsSec)
+            self.lastArrivalActivitySec = max(self.lastArrivalActivitySec, ptsSec)
         }
         stateLock.unlock()
 
-        maybeScheduleVisionLabelScan(pixelBuffer: pixelBuffer, timestampSec: ptsSec, layout: currentLayout)
+        maybeScheduleVisionLabelScan(pixelBuffer: pixelBuffer, timestampSec: ptsSec, layout: currentLayout, generation: currentGen)
+    }
+
+    public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        let (errCallback, stoppedGen): ((@Sendable (String) -> Void)?, UInt64) = stateLock.withLock {
+            guard self.stream === stream, self.isRunningSession else { return (nil, 0) }
+            let gen = self.sessionGeneration
+            self.sessionGeneration &+= 1
+            self.isRunningSession = false
+            self.stream = nil
+            let cb = self.onStreamError
+            self.onStreamError = nil
+            self.onTelemetry = nil
+            return (cb, gen)
+        }
+        guard let errCallback else { return }
+        stopTelemetryTimer()
+        keyLock.withLock {
+            if self.eventTapGeneration == stoppedGen {
+                self.isKeySessionActive = false
+            }
+        }
+        stopKeyEventTap(expectedGeneration: stoppedGen)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let isIdle: Bool = self.stateLock.withLock { !self.isRunningSession }
+            if isIdle {
+                self.stopFocusObserver()
+            }
+        }
+        errCallback("화면 캡처가 중단되었습니다 (게임 창이 닫혔거나 최소화되었을 수 있습니다): \(error.localizedDescription)")
     }
 }

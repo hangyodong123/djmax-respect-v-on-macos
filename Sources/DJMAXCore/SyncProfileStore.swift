@@ -117,6 +117,8 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
     /// Locked capture-to-game zero-point bias (ms) learned from FAST/SLOW ML calibration or manual reference lock.
     /// Shared across audio devices on this Mac/gear skin so ScreenCaptureKit pipeline lag is permanently canceled.
     public var calibratedCaptureZeroBiasMs: Double?
+    /// Exact `judgmentLineY` when `calibratedCaptureZeroBiasMs` was locked, so even slow slider drags detect total drift.
+    public var calibratedJudgmentLineY: Double?
     /// Whether the user has already verified/configured their gear & key layout at least once.
     public var isConfigured: Bool?
     /// Selected DJMAX judgment window (`Normal ±41.7ms`, `Hard ±29.2ms`, `Max ±20.8ms`). Defaults to `.normal`.
@@ -130,6 +132,7 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         judgmentLineY: Double = 0.725,
         laneKeyCodes: [UInt16]? = nil,
         calibratedCaptureZeroBiasMs: Double? = nil,
+        calibratedJudgmentLineY: Double? = nil,
         isConfigured: Bool? = nil,
         judgmentWindow: SyncJudgmentWindow? = nil
     ) {
@@ -140,6 +143,7 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         self.judgmentLineY = judgmentLineY
         self.laneKeyCodes = laneKeyCodes ?? buttonMode.defaultKeyCodes
         self.calibratedCaptureZeroBiasMs = calibratedCaptureZeroBiasMs
+        self.calibratedJudgmentLineY = calibratedJudgmentLineY
         self.isConfigured = isConfigured
         self.judgmentWindow = judgmentWindow
     }
@@ -154,10 +158,15 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
     }
 
     public var isValid: Bool {
-        gearRight > gearLeft + 0.08
+        gearLeft >= 0.0
+            && gearRight <= 1.0
+            && gearRight > gearLeft + 0.08
+            && gearTop >= 0.0
+            && gearTop < 0.70
             && judgmentLineY > gearTop + 0.25
             && judgmentLineY <= 0.96
             && laneKeyCodes.count == buttonMode.laneCount
+            && Set(laneKeyCodes).count == laneKeyCodes.count
     }
 }
 
@@ -219,14 +228,15 @@ public enum DeviceSyncRecommendation: Sendable, Equatable {
         recommendedJudgmentTiming: Int,
         referenceProfile: DeviceSyncProfile,
         audioLatencyDeltaMs: Double,
-        currentAudioLatencyMs: Double
+        currentAudioLatencyMs: Double,
+        displayMatched: Bool
     )
     case uncalibrated(currentAudioLatencyMs: Double)
 
     public var suggestedJudgmentTiming: Int? {
         switch self {
         case .exactSaved(let p): return p.judgmentTiming
-        case .convertedFromReference(let timing, _, _, _): return timing
+        case .convertedFromReference(let timing, _, _, _, _): return timing
         case .uncalibrated: return nil
         }
     }
@@ -236,10 +246,14 @@ public enum DeviceSyncRecommendation: Sendable, Equatable {
         case .exactSaved(let p):
             let sign = p.judgmentTiming > 0 ? "+\(p.judgmentTiming)" : "\(p.judgmentTiming)"
             return "저장된 영점: 판정 타이밍 \(sign)"
-        case .convertedFromReference(let timing, let ref, let deltaMs, _):
+        case .convertedFromReference(let timing, let ref, let deltaMs, _, let displayMatched):
             let sign = timing > 0 ? "+\(timing)" : "\(timing)"
             let deltaStr = String(format: "%+.1fms", deltaMs)
-            return "자동 환산 추천: 판정 타이밍 \(sign) (\(ref.audioDeviceName) 대비 오디오 \(deltaStr))"
+            if displayMatched {
+                return "자동 환산 추천: 판정 타이밍 \(sign) (\(ref.audioDeviceName) 대비 오디오 \(deltaStr))"
+            } else {
+                return "임시 환산: 판정 타이밍 \(sign) (오디오 \(deltaStr), 디스플레이·주사율 변경으로 재측정 권장)"
+            }
         case .uncalibrated:
             return "이 장치의 영점 미측정 (정밀 측정 1회로 자동 기억)"
         }
@@ -323,11 +337,24 @@ public struct SyncProfileStore {
             displayRefreshHz: displayRefreshHz
         )
         if let exact = profiles.first(where: { $0.id == targetKey }) {
+            let bufferDeltaMs = currentAudioLatencyMs - exact.measuredAudioLatencyMs
+            // If ASIO buffer size or driver latency changed on the same device (>= 0.5ms), convert automatically!
+            if abs(bufferDeltaMs) >= 0.5 {
+                let converted = exact.judgmentTiming - Int(bufferDeltaMs.rounded())
+                let clamped = max(-100, min(100, converted))
+                return .convertedFromReference(
+                    recommendedJudgmentTiming: clamped,
+                    referenceProfile: exact,
+                    audioLatencyDeltaMs: bufferDeltaMs,
+                    currentAudioLatencyMs: currentAudioLatencyMs,
+                    displayMatched: true
+                )
+            }
             return .exactSaved(exact)
         }
 
         // Prefer a saved profile on the exact same display & refresh rate so display latency cancels out cleanly;
-        // otherwise fall back to the most recently calibrated profile.
+        // otherwise fall back to the most recently calibrated profile with a clear display-change warning.
         let reference: DeviceSyncProfile? =
             profiles
                 .filter { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz }
@@ -350,11 +377,13 @@ public struct SyncProfileStore {
         let deltaMs = currentAudioLatencyMs - ref.measuredAudioLatencyMs
         let converted = ref.judgmentTiming - Int(deltaMs.rounded())
         let clamped = max(-100, min(100, converted))
+        let displayMatched = (ref.displayName == displayName && ref.displayRefreshHz == displayRefreshHz)
         return .convertedFromReference(
             recommendedJudgmentTiming: clamped,
             referenceProfile: ref,
             audioLatencyDeltaMs: deltaMs,
-            currentAudioLatencyMs: currentAudioLatencyMs
+            currentAudioLatencyMs: currentAudioLatencyMs,
+            displayMatched: displayMatched
         )
     }
 }

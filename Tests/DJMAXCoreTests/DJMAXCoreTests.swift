@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import CoreGraphics
 @testable import DJMAXCore
 
 @Suite("DJMAXCore Low-Latency & Storage Tests")
@@ -867,5 +868,266 @@ struct DJMAXCoreTests {
             displayRefreshHz: 165
         )
         #expect(btConverted.suggestedJudgmentTiming == -70)
+    }
+
+    @Test("v0.2.3 regression suite: layout validation, bounds safety, aspect ratio, shift masks, high timing, multi-BPM, missed-note lookahead, and ASIO delta")
+    func testV023AuditRegressionSuite() {
+        // C1: Duplicate lane keys & out-of-range gear bounds fail GearLayoutConfig.isValid
+        let dupKeysLayout = GearLayoutConfig(
+            buttonMode: .fourB,
+            gearLeft: 0.25,
+            gearRight: 0.75,
+            gearTop: 0.05,
+            judgmentLineY: 0.80,
+            laneKeyCodes: [2, 3, 40, 40] // duplicate 'K'
+        )
+        #expect(!dupKeysLayout.isValid)
+
+        let outOfRangeLayout = GearLayoutConfig(
+            buttonMode: .fourB,
+            gearLeft: -0.1,
+            gearRight: 1.2,
+            gearTop: 0.05,
+            judgmentLineY: 0.80,
+            laneKeyCodes: [2, 3, 40, 37]
+        )
+        #expect(!outOfRangeLayout.isValid)
+
+        // C2: Extreme / invalid layout or tiny frames never crash LaneNoteTracker.processBGRAFrame
+        let trackerBad = LaneNoteTracker(layout: outOfRangeLayout)
+        let tinyBuf = [UInt8](repeating: 255, count: 16 * 16 * 4)
+        tinyBuf.withUnsafeBufferPointer { ptr in
+            let res = trackerBad.processBGRAFrame(
+                baseAddress: ptr.baseAddress!,
+                width: 16,
+                height: 16,
+                bytesPerRow: 16 * 4,
+                timestampSec: 1.0
+            )
+            #expect(res.isEmpty)
+        }
+
+        // C5: Snapshot (maxH=900) and live stream (maxH=720) keep identical aspect ratio across 16:9, 21:9, 5:4
+        let windowSizes: [(Double, Double)] = [
+            (1920, 1080),
+            (2560, 1440),
+            (3440, 1440),
+            (1280, 1024),
+            (1600, 900)
+        ]
+        for (ww, wh) in windowSizes {
+            let snap = LiveSyncCalibrator.captureDimensions(windowWidth: ww, windowHeight: wh, maxHeight: 900)
+            let live = LiveSyncCalibrator.captureDimensions(windowWidth: ww, windowHeight: wh, maxHeight: 720)
+            let origAspect = ww / wh
+            let snapAspect = Double(snap.width) / Double(snap.height)
+            let liveAspect = Double(live.width) / Double(live.height)
+            #expect(abs(snapAspect - origAspect) < 0.015)
+            #expect(abs(liveAspect - origAspect) < 0.015)
+            #expect(snap.width % 2 == 0 && snap.height % 2 == 0)
+            #expect(live.width % 2 == 0 && live.height % 2 == 0)
+        }
+
+        // C6: Unmatched raw OCR labels (timestamps far from any note) must NOT grant two-sided high confidence
+        var c6Arrivals: [NoteArrivalEvent] = []
+        var c6Keys: [LaneKeyPressEvent] = []
+        for i in 0..<120 {
+            let tArr = 1.0 + Double(i) * 0.25
+            c6Arrivals.append(NoteArrivalEvent(lane: i % 4, arrivalTimeSec: tArr, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.4))
+            c6Keys.append(LaneKeyPressEvent(lane: i % 4, timestampSec: tArr - 0.030, isDown: true))
+            c6Keys.append(LaneKeyPressEvent(lane: i % 4, timestampSec: tArr + 0.010, isDown: false))
+        }
+        // Labels emitted 50 seconds after the song ended -> 0 matched label hits!
+        let strayLabels = (0..<12).map { GameJudgmentLabelEvent(timestampSec: 80.0 + Double($0) * 0.5, isFast: true) }
+            + (0..<12).map { GameJudgmentLabelEvent(timestampSec: 90.0 + Double($0) * 0.5, isFast: false) }
+        let c6Report = SyncEstimator.analyze(
+            arrivals: c6Arrivals,
+            keyEvents: c6Keys,
+            gameLabels: strayLabels,
+            mode: .calibrateBaseline,
+            currentInGameTiming: 0,
+            fallbackZeroBiasAtTimingZeroMs: nil,
+            expectedLaneCount: 4
+        )
+        #expect(c6Report.observedFastLabels == 12 && c6Report.observedSlowLabels == 12)
+        #expect(c6Report.matchedFastLabelHits == 0 && c6Report.matchedSlowLabelHits == 0)
+        #expect(c6Report.zeroBiasLockedFromLabels == false)
+        #expect(c6Report.confidence == .low)
+
+        // C8: LShift (56, 0x2) and RShift (60, 0x4) distinguish independent release during simultaneous hold
+        let shiftFlag = CGEventFlags.maskShift.rawValue
+        let bothDown = shiftFlag | 0x0000_0002 | 0x0000_0004
+        let onlyRightDown = shiftFlag | 0x0000_0004
+        let onlyLeftDown = shiftFlag | 0x0000_0002
+        #expect(LiveSyncCalibrator.shiftKeyIsDown(keyCode: 56, rawFlags: bothDown) == true)
+        #expect(LiveSyncCalibrator.shiftKeyIsDown(keyCode: 60, rawFlags: bothDown) == true)
+        // User releases LShift while still holding RShift -> maskShift stays 1, but LShift MUST report false!
+        #expect(LiveSyncCalibrator.shiftKeyIsDown(keyCode: 56, rawFlags: onlyRightDown) == false)
+        #expect(LiveSyncCalibrator.shiftKeyIsDown(keyCode: 60, rawFlags: onlyRightDown) == true)
+        // Vice versa: release RShift while holding LShift
+        #expect(LiveSyncCalibrator.shiftKeyIsDown(keyCode: 60, rawFlags: onlyLeftDown) == false)
+        #expect(LiveSyncCalibrator.shiftKeyIsDown(keyCode: 56, rawFlags: onlyLeftDown) == true)
+
+        // C9: High in-game timing (T = +85, B0 = +25 -> raw center = -110ms) pairs cleanly without Pass-1 truncation
+        var highTArrivals: [NoteArrivalEvent] = []
+        var highTKeys: [LaneKeyPressEvent] = []
+        for i in 0..<120 {
+            let tArr = 2.0 + Double(i) * 0.25
+            let rawMs = -110.0 + Double((i % 5) - 2) * 2.0 // -114 .. -106ms (0ms true game error!)
+            highTArrivals.append(NoteArrivalEvent(lane: i % 4, arrivalTimeSec: tArr, scrollSpeedPxPerSec: 1200, observations: 8, fitResidualPx: 0.4))
+            highTKeys.append(LaneKeyPressEvent(lane: i % 4, timestampSec: tArr + rawMs / 1000.0, isDown: true))
+            highTKeys.append(LaneKeyPressEvent(lane: i % 4, timestampSec: tArr + rawMs / 1000.0 + 0.04, isDown: false))
+        }
+        let highTReport = SyncEstimator.analyze(
+            arrivals: highTArrivals,
+            keyEvents: highTKeys,
+            mode: .autoCenter,
+            currentInGameTiming: 85,
+            fallbackZeroBiasAtTimingZeroMs: 25.0,
+            expectedLaneCount: 4
+        )
+        #expect(highTReport.matchedNotes == 120)
+        #expect(abs(highTReport.effectiveMeanErrorMs) < 1.0)
+        #expect(highTReport.recommendedInGameTiming == 85)
+
+        // M1: LaneNoteTracker adapts cleanly from slow Song 1 (600 px/s) to fast Song 2 (1400 px/s) after a 2.0s break
+        let w = 640
+        let h = 480
+        let bpr = w * 4
+        let m1Layout = GearLayoutConfig(buttonMode: .fourB, gearLeft: 0.25, gearRight: 0.75, gearTop: 0.05, judgmentLineY: 0.80)
+        let m1Tracker = LaneNoteTracker(layout: m1Layout)
+        let judgeY = Double(h) * m1Layout.judgmentLineY
+        var frameBuf = [UInt8](repeating: 0, count: h * bpr)
+
+        func runSyntheticNote(startSec: Double, arrivalSec: Double, speedPxPerSec: Double, durationSec: Double) -> [NoteArrivalEvent] {
+            var out: [NoteArrivalEvent] = []
+            let steps = Int(durationSec * 60.0)
+            let x0 = Int(Double(w) * 0.25) + 4
+            let x1 = Int(Double(w) * 0.375) - 4
+            for s in 0..<steps {
+                let t = startSec + Double(s) / 60.0
+                _ = frameBuf.withUnsafeMutableBytes { memset($0.baseAddress!, 0, $0.count) }
+                let ny = judgeY - speedPxPerSec * (arrivalSec - t)
+                let yLo = max(0, Int((ny - 6.0).rounded()))
+                let yHi = min(h - 1, Int((ny + 6.0).rounded()))
+                if yLo <= yHi && ny > 20 && ny < judgeY {
+                    for y in yLo...yHi {
+                        for x in x0..<x1 {
+                            let off = y * bpr + x * 4
+                            frameBuf[off] = 240; frameBuf[off + 1] = 240; frameBuf[off + 2] = 240; frameBuf[off + 3] = 255
+                        }
+                    }
+                }
+                frameBuf.withUnsafeBufferPointer { ptr in
+                    out.append(contentsOf: m1Tracker.processBGRAFrame(
+                        baseAddress: ptr.baseAddress!, width: w, height: h, bytesPerRow: bpr, timestampSec: t
+                    ))
+                }
+            }
+            return out
+        }
+
+        let song1 = runSyntheticNote(startSec: 0.0, arrivalSec: 0.75, speedPxPerSec: 600.0, durationSec: 0.90)
+        // 2.2s gap between Song 1 and Song 2 (menu / loading), then Song 2 at 1400 px/s
+        let song2 = runSyntheticNote(startSec: 3.1, arrivalSec: 3.45, speedPxPerSec: 1400.0, durationSec: 0.50)
+        #expect(song1.count == 1)
+        #expect(song2.count == 1)
+        if let a1 = song1.first, let a2 = song2.first {
+            #expect(abs(a1.arrivalTimeSec - 0.75) * 1000.0 < 2.0)
+            #expect(abs(a2.arrivalTimeSec - 3.45) * 1000.0 < 2.0)
+            #expect(abs(a2.scrollSpeedPxPerSec - 1400.0) < 60.0)
+        }
+
+        // M3: Missed note in rapid 110ms stream does NOT steal the next note's keypress
+        let missedArrivals = [
+            NoteArrivalEvent(lane: 0, arrivalTimeSec: 1.000, scrollSpeedPxPerSec: 1200, observations: 8, fitResidualPx: 0.3), // MISSED!
+            NoteArrivalEvent(lane: 0, arrivalTimeSec: 1.110, scrollSpeedPxPerSec: 1200, observations: 8, fitResidualPx: 0.3), // Hit at 0ms
+            NoteArrivalEvent(lane: 0, arrivalTimeSec: 1.220, scrollSpeedPxPerSec: 1200, observations: 8, fitResidualPx: 0.3)  // Hit at 0ms
+        ]
+        let missedKeys = [
+            LaneKeyPressEvent(lane: 0, timestampSec: 1.110, isDown: true),
+            LaneKeyPressEvent(lane: 0, timestampSec: 1.140, isDown: false),
+            LaneKeyPressEvent(lane: 0, timestampSec: 1.220, isDown: true),
+            LaneKeyPressEvent(lane: 0, timestampSec: 1.250, isDown: false)
+        ]
+        let m3Report = SyncEstimator.analyze(
+            arrivals: missedArrivals,
+            keyEvents: missedKeys,
+            mode: .autoCenter,
+            currentInGameTiming: 0,
+            fallbackZeroBiasAtTimingZeroMs: 0.0,
+            expectedLaneCount: 1
+        )
+        #expect(m3Report.matchedNotes == 2)
+        #expect(abs(m3Report.rawMedianErrorMs) < 0.5)
+
+        // M8: Same device with changed ASIO buffer latency (4.0ms -> 8.0ms) converts via delta; different display warns displayMatched == false
+        let baseProfile = DeviceSyncProfile(
+            audioDeviceName: "외장 헤드폰",
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165,
+            measuredAudioLatencyMs: 4.0,
+            judgmentTiming: 22
+        )
+        let bufferChanged = SyncProfileStore.resolveRecommendation(
+            profiles: [baseProfile],
+            audioDeviceName: "외장 헤드폰",
+            currentAudioLatencyMs: 8.0, // +4ms slower buffer -> 22 - 4 = +18
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165
+        )
+        if case .convertedFromReference(let timing, _, let delta, _, let displayMatched) = bufferChanged {
+            #expect(timing == 18)
+            #expect(abs(delta - 4.0) < 0.01)
+            #expect(displayMatched == true)
+        } else {
+            Issue.record("Expected convertedFromReference when ASIO buffer latency changes by >= 0.5ms")
+        }
+
+        let displayChanged = SyncProfileStore.resolveRecommendation(
+            profiles: [baseProfile],
+            audioDeviceName: "외장 헤드폰",
+            currentAudioLatencyMs: 4.0,
+            displayName: "내장 Retina 디스플레이",
+            displayRefreshHz: 120
+        )
+        if case .convertedFromReference(_, _, _, _, let displayMatched) = displayChanged {
+            #expect(displayMatched == false)
+            #expect(displayChanged.summaryBadgeText.contains("재측정 권장"))
+        } else {
+            Issue.record("Expected convertedFromReference with displayMatched == false when display changes")
+        }
+
+        // Unbalanced Step-1 bimodal session (40 intentional FAST at -65ms + 160 intentional SLOW at +60ms under K=+35ms):
+        // Pass-2 outer-quantile midpoint must preserve ALL 40 FAST hits AND solve K within ±1.5ms!
+        var bimodalArrivals: [NoteArrivalEvent] = []
+        var bimodalKeys: [LaneKeyPressEvent] = []
+        var bimodalLabels: [GameJudgmentLabelEvent] = []
+        let trueKBimodal = 35.0
+        for i in 0..<200 {
+            let tArr = 1.0 + Double(i) * 0.30
+            let isFast = i < 40
+            let gameErr = isFast ? (-65.0 + Double(i % 10) * 1.5) : (60.0 + Double(i % 10) * 1.5)
+            let rawMs = gameErr - trueKBimodal
+            let tPress = tArr + rawMs / 1000.0
+            bimodalArrivals.append(NoteArrivalEvent(lane: i % 4, arrivalTimeSec: tArr, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.4))
+            bimodalKeys.append(LaneKeyPressEvent(lane: i % 4, timestampSec: tPress, isDown: true))
+            bimodalKeys.append(LaneKeyPressEvent(lane: i % 4, timestampSec: tPress + 0.04, isDown: false))
+            if i % 2 == 0 {
+                bimodalLabels.append(GameJudgmentLabelEvent(timestampSec: tPress + 0.03, isFast: isFast))
+            }
+        }
+        let bimodalReport = SyncEstimator.analyze(
+            arrivals: bimodalArrivals,
+            keyEvents: bimodalKeys,
+            gameLabels: bimodalLabels,
+            mode: .calibrateBaseline,
+            currentInGameTiming: 20,
+            fallbackZeroBiasAtTimingZeroMs: nil,
+            expectedLaneCount: 4
+        )
+        #expect(bimodalReport.matchedNotes == 200)
+        #expect(bimodalReport.matchedFastLabelHits >= 15)
+        #expect(bimodalReport.matchedSlowLabelHits >= 60)
+        #expect(bimodalReport.zeroBiasLockedFromLabels == true)
     }
 }

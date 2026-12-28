@@ -1153,11 +1153,12 @@ struct SyncCalibratorView: View {
         let acTarget = liveRec.recommendedTiming
         let acDelta = liveRec.delta
         let isWithin1Ms = abs(adjustedError) <= 1.0 && abs(acDelta) <= 1
+        let isRateOptimalAtCurrent = (acDelta == 0)
         let bracketTarget = (r.sessionMode == .autoCenter)
             ? vm.adjacentBracketTarget(playedTiming: vm.reportPlayedTiming, errorMs: adjustedError)
             : nil
-        let isAutoCenterConverged = isWithin1Ms || (bracketTarget != nil)
-        let finalConvergedTiming = isWithin1Ms ? vm.reportPlayedTiming : (bracketTarget ?? vm.reportPlayedTiming)
+        let isAutoCenterConverged = isWithin1Ms || isRateOptimalAtCurrent || (bracketTarget != nil)
+        let finalConvergedTiming = (isWithin1Ms || isRateOptimalAtCurrent) ? vm.reportPlayedTiming : (bracketTarget ?? vm.reportPlayedTiming)
         let isAutoCenterQualityOK = r.matchedNotes >= 80 && r.robustJitterMs <= 30.0
 
         let unifiedBottomDiagnosis: String = {
@@ -1184,28 +1185,24 @@ struct SyncCalibratorView: View {
                     adjustedError, formatSigned(vm.reportPlayedTiming), r.robustJitterMs
                 )
             }
+            if isRateOptimalAtCurrent {
+                return String(
+                    format: "현재 값(%@)이 예상 정확도 최고점입니다 (평균 %+.1fms, 흔들림 ±%.1fms). 지금 값을 확정 저장하세요.",
+                    formatSigned(vm.reportPlayedTiming), adjustedError, r.robustJitterMs
+                )
+            }
             if let bt = bracketTarget {
                 return String(
                     format: "인접한 두 값 사이에서 0ms 정중앙을 통과했습니다! 더 가까운 값(%@)으로 확정 저장하세요. (이번 오차 %+.1fms, 흔들림 ±%.1fms)",
                     formatSigned(bt), adjustedError, r.robustJitterMs
                 )
             }
-            if acDelta > 0 {
-                return String(
-                    format: "평균 %.1fms 빠르게(FAST) 치고 있습니다. 게임 판정 타이밍을 %@ → %@ (%+d)으로 올린 뒤 [게임에서 바꿨어요]를 누르세요. (흔들림 ±%.1fms)",
-                    abs(adjustedError), formatSigned(vm.reportPlayedTiming), formatSigned(acTarget), acDelta, r.robustJitterMs
-                )
-            } else if acDelta < 0 {
-                return String(
-                    format: "평균 %.1fms 느리게(SLOW) 치고 있습니다. 게임 판정 타이밍을 %@ → %@ (%+d)으로 내린 뒤 [게임에서 바꿨어요]를 누르세요. (흔들림 ±%.1fms)",
-                    abs(adjustedError), formatSigned(vm.reportPlayedTiming), formatSigned(acTarget), acDelta, r.robustJitterMs
-                )
-            } else {
-                return String(
-                    format: "현재 값(%@)이 예상 정확도 최고점입니다 (평균 %+.1fms, 흔들림 ±%.1fms).",
-                    formatSigned(vm.reportPlayedTiming), adjustedError, r.robustJitterMs
-                )
-            }
+            let dirWord = adjustedError < 0 ? "빠르게(FAST)" : "느리게(SLOW)"
+            let moveWord = acDelta > 0 ? "올린" : "내린"
+            return String(
+                format: "평균 %.1fms %@ 치고 있습니다. 게임 판정 타이밍을 %@ → %@ (%+d)으로 %@ 뒤 [게임에서 바꿨어요]를 누르세요. (흔들림 ±%.1fms)",
+                abs(adjustedError), dirWord, formatSigned(vm.reportPlayedTiming), formatSigned(acTarget), acDelta, moveWord, r.robustJitterMs
+            )
         }()
 
         return VStack(alignment: .leading, spacing: 14) {
@@ -1366,7 +1363,9 @@ struct SyncCalibratorView: View {
                                 Label(
                                     isWithin1Ms
                                         ? "1ms 안으로 들어왔어요! 영점 \(formatSigned(finalConvergedTiming)) 확정"
-                                        : "인접 두 값 사이 정중앙 수렴! 영점 \(formatSigned(finalConvergedTiming)) 확정",
+                                        : (isRateOptimalAtCurrent
+                                            ? "예상 정확도 최고점 도달! 영점 \(formatSigned(finalConvergedTiming)) 확정"
+                                            : "인접 두 값 사이 정중앙 수렴! 영점 \(formatSigned(finalConvergedTiming)) 확정"),
                                     systemImage: "checkmark.seal.fill"
                                 )
                                 .font(.subheadline.bold())

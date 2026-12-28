@@ -98,8 +98,37 @@ public struct ZeroBiasMLResult: Sendable, Equatable {
     public let fittedRecall: Double
 }
 
+/// Real DJMAX RATE (%) recommendation & head/tail margins computed across `-100 ... +100` (inspired by DmJudge `recommend()`).
+public struct TimingRateRecommendation: Sendable, Equatable {
+    public let recommendedTiming: Int
+    public let delta: Int
+    public let currentRatePct: Double
+    public let bestRatePct: Double
+    /// Remaining ms inside the MAX 100% boundary for the earliest hit at `recommendedTiming` (negative if outside wall).
+    public let marginEarlyMs: Double
+    /// Remaining ms inside the MAX 100% boundary for the latest hit at `recommendedTiming` (negative if outside wall).
+    public let marginLateMs: Double
+
+    public init(
+        recommendedTiming: Int,
+        delta: Int,
+        currentRatePct: Double,
+        bestRatePct: Double,
+        marginEarlyMs: Double,
+        marginLateMs: Double
+    ) {
+        self.recommendedTiming = recommendedTiming
+        self.delta = delta
+        self.currentRatePct = currentRatePct
+        self.bestRatePct = bestRatePct
+        self.marginEarlyMs = marginEarlyMs
+        self.marginLateMs = marginLateMs
+    }
+}
+
 public struct SyncAnalysisReport: Sendable, Equatable {
     public let sessionMode: SyncSessionMode
+    public let judgmentWindow: SyncJudgmentWindow
     public let matchedNotes: Int
     public let detectedArrivals: Int
     public let totalKeyPresses: Int
@@ -124,6 +153,8 @@ public struct SyncAnalysisReport: Sendable, Equatable {
     public let hasCalibratedZeroBias: Bool
     /// Final game-aligned 10%-trimmed mean error in ms (`rawTrimmedMeanErrorMs + captureZeroBiasMs`). Negative = FAST, Positive = SLOW.
     public let effectiveMeanErrorMs: Double
+    /// Individual game-aligned per-note timing errors (ms) at `currentInGameTiming`, used for exact live RATE recomputation.
+    public let alignedErrorsMs: [Double]
     /// Standard deviation of timing error (ms).
     public let jitterSDMs: Double
     /// Robust jitter (`IQR / 1.349`, ms) resistant to occasional misreads/misses.
@@ -139,13 +170,16 @@ public struct SyncAnalysisReport: Sendable, Equatable {
 
     /// Input current in-game `판정 타이밍 조절`.
     public let currentInGameTiming: Int
-    /// Exact recommended in-game `판정 타이밍 조절` integer (1 step = 1 ms).
+    /// Exact recommended in-game `판정 타이밍 조절` integer (1 step = 1 ms, range `-100...+100`).
     public let recommendedInGameTiming: Int
     /// Delta to apply (`recommendedInGameTiming - currentInGameTiming`).
     public let timingDelta: Int
-    /// Estimated `MAX 100%` hit ratio (%) at current timing vs after applying recommended timing (Normal `±41.67ms`).
+    /// Estimated DJMAX RATE (%) at current timing vs after applying recommended timing (using real 100%/90%/.../1%/BREAK scoring).
     public let currentMax100RatioPct: Double
     public let projectedMax100RatioPct: Double
+    /// Margin (ms) to the `MAX 100%` wall at `recommendedInGameTiming` for earliest/latest hits.
+    public let marginEarlyMs: Double
+    public let marginLateMs: Double
 
     public let confidence: SyncConfidenceLevel
     public let diagnosisText: String
@@ -455,7 +489,12 @@ public final class LaneNoteTracker {
 /// Pairs hardware key presses to predicted note arrivals and solves the exact recommended DJMAX judgment timing.
 public enum SyncEstimator {
     /// DJMAX RESPECT V Normal (Freestyle) MAX 100% half-window = `125 / 3 = 41.6667 ms`.
-    public static let normalMax100HalfWindowMs: Double = 125.0 / 3.0
+    public static let normalMax100HalfWindowMs: Double = SyncJudgmentWindow.normal.halfWindowMs
+    /// Supported DJMAX in-game judgment timing bounds (`-100 ... +100`).
+    public static let minInGameTiming: Int = -100
+    public static let maxInGameTiming: Int = 100
+    /// Real DJMAX grade scoring weights (`100%, 90%, ..., 10%, 1%, BREAK`). `1%` & `BREAK` award 0 points toward RATE.
+    private static let gradePoints: [Double] = [1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.0, 0.0]
 
     /// Matches key-down events against note arrival events per lane and computes full sync statistics.
     /// `fallbackZeroBiasAtTimingZeroMs` is the previously locked hardware capture bias at `판정 타이밍 조절 = 0`.
@@ -464,6 +503,7 @@ public enum SyncEstimator {
         keyEvents: [LaneKeyPressEvent],
         gameLabels: [GameJudgmentLabelEvent] = [],
         mode: SyncSessionMode = .autoCenter,
+        judgmentWindow: SyncJudgmentWindow = .normal,
         currentInGameTiming: Int,
         fallbackZeroBiasAtTimingZeroMs: Double? = nil,
         expectedLaneCount: Int? = nil,
@@ -582,6 +622,7 @@ public enum SyncEstimator {
         guard !hits.isEmpty else {
             return SyncAnalysisReport(
                 sessionMode: mode,
+                judgmentWindow: judgmentWindow,
                 matchedNotes: 0,
                 detectedArrivals: arrivals.count,
                 totalKeyPresses: totalKeyPresses,
@@ -596,6 +637,7 @@ public enum SyncEstimator {
                 zeroBiasLockedFromLabels: false,
                 hasCalibratedZeroBias: fallbackZeroBiasAtTimingZeroMs != nil,
                 effectiveMeanErrorMs: 0,
+                alignedErrorsMs: [],
                 jitterSDMs: 0,
                 robustJitterMs: 0,
                 perLaneMeanMs: [:],
@@ -607,6 +649,8 @@ public enum SyncEstimator {
                 timingDelta: 0,
                 currentMax100RatioPct: 0,
                 projectedMax100RatioPct: 0,
+                marginEarlyMs: 0,
+                marginLateMs: 0,
                 confidence: .low,
                 diagnosisText: "매칭된 노트가 없습니다. 기어 영역/판정선 위치와 레인 키 설정(예: D F J K / D F K L)이 실제 게임과 같은지 확인해 주세요."
             )
@@ -620,11 +664,12 @@ public enum SyncEstimator {
         let rawQ25 = percentile(sortedRaw, 0.25)
         let rawQ75 = percentile(sortedRaw, 0.75)
         let robustJitter = (rawQ75 - rawQ25) / 1.3489795
+        let win = judgmentWindow.halfWindowMs
 
         // 3. Strict 2-Step Zero-Bias Policy:
         //    - `.autoCenter`: NEVER overwrites or re-solves B_0! Strictly applies locked B_0 + currentInGameTiming.
         //    - `.calibrateBaseline`: Solves exact B_0 from real FAST/SLOW boundary hits via distribution-free
-        //      profile-likelihood ML (works accurately on intentional bimodal FAST+SLOW sessions AND normal play!).
+        //      profile-likelihood ML at the selected judgment window (`Normal`/`Hard`/`Max`).
         let labeledHits = hits.filter { $0.gameLabel != 0 }
         let mlResult: ZeroBiasMLResult? = {
             switch mode {
@@ -635,10 +680,10 @@ public enum SyncEstimator {
                 }
                 // Fallback only if caller ran autoCenter without any B_0 at all
                 guard labeledHits.count >= 3 && hits.count >= 20 else { return nil }
-                return solveCaptureZeroBiasMLResult(hits: hits, halfWindowMs: normalMax100HalfWindowMs)
+                return solveCaptureZeroBiasMLResult(hits: hits, halfWindowMs: win)
             case .calibrateBaseline:
                 guard labeledHits.count >= 3 && hits.count >= 20 else { return nil }
-                return solveCaptureZeroBiasMLResult(hits: hits, halfWindowMs: normalMax100HalfWindowMs)
+                return solveCaptureZeroBiasMLResult(hits: hits, halfWindowMs: win)
             }
         }()
 
@@ -677,15 +722,17 @@ public enum SyncEstimator {
             ? (0..<inferredLanes).filter { (perLaneCounts[$0] ?? 0) == 0 && (arrivalsByLane[$0]?.count ?? 0) >= 5 }
             : []
 
-        // Single source of truth: 1 DJMAX step = 1 ms. Negative error (FAST) -> increase (+) timing.
-        let delta = Int((-effectiveMean).rounded())
-        let recommended = max(-50, min(50, currentInGameTiming + delta))
-
-        let win = normalMax100HalfWindowMs
-        let curInWin = alignedErrors.filter { abs($0) <= win }.count
-        let projInWin = alignedErrors.filter { abs($0 + Double(delta)) <= win }.count
-        let curPct = (Double(curInWin) / Double(alignedErrors.count)) * 100.0
-        let projPct = (Double(projInWin) / Double(alignedErrors.count)) * 100.0
+        // Real DJMAX RATE (%) plateau recommendation & margins across -100 ... +100 (inspired by DmJudge `recommend()`).
+        let rateRec = recommendTiming(
+            alignedErrorsMs: alignedErrors,
+            timingShiftMs: 0.0,
+            playedTiming: currentInGameTiming,
+            halfWindowMs: win
+        )
+        let delta = rateRec.delta
+        let recommended = rateRec.recommendedTiming
+        let curPct = rateRec.currentRatePct
+        let projPct = rateRec.bestRatePct
 
         let hasTwoSidedCalibration = (fastLabels >= 8 && slowLabels >= 8)
         let hasStrongZeroBias =
@@ -723,8 +770,8 @@ public enum SyncEstimator {
             if mode == .calibrateBaseline {
                 if hasTwoSidedCalibration, let ml = mlResult {
                     return String(
-                        format: "양쪽 경계(FAST %d회 / SLOW %d회)로 기준 눈금 B₀(%+.1fms, 정밀도 ±%.1fms)을 고정했습니다. 이제 2단계 자동 중점으로 넘어가세요!",
-                        fastLabels, slowLabels, biasAtTimingZero, ml.ciHalfWidthMs
+                        format: "양쪽 경계(FAST %d회 / SLOW %d회, %@)로 기준 눈금 B₀(%+.1fms, 정밀도 ±%.1fms)을 고정했습니다. 이제 2단계 자동 중점으로 넘어가세요!",
+                        fastLabels, slowLabels, judgmentWindow.displayName, biasAtTimingZero, ml.ciHalfWidthMs
                     )
                 }
                 if !hasCalibratedBias {
@@ -739,12 +786,14 @@ public enum SyncEstimator {
                 return "표본이 적거나(\(hits.count)개) 흔들림이 큽니다(±\(String(format: "%.1f", robustJitter))ms). 1곡을 끝까지 쳐 주세요."
             }
             let dirText: String
-            if abs(effectiveMean) <= 1.0 {
+            if abs(effectiveMean) <= 1.0 && abs(delta) <= 1 {
                 dirText = String(format: "1ms 안으로 들어왔습니다! (%+.1fms) 지금 값(%@)을 확정 저장하세요.", effectiveMean, formatSigned(currentInGameTiming))
             } else if delta > 0 {
                 dirText = String(format: "평균 %.1fms 빠르게(FAST) 치고 있습니다. 게임 판정 타이밍을 %@ → %@ (%+d)으로 올리세요.", abs(effectiveMean), formatSigned(currentInGameTiming), formatSigned(recommended), delta)
-            } else {
+            } else if delta < 0 {
                 dirText = String(format: "평균 %.1fms 느리게(SLOW) 치고 있습니다. 게임 판정 타이밍을 %@ → %@ (%+d)으로 내리세요.", abs(effectiveMean), formatSigned(currentInGameTiming), formatSigned(recommended), delta)
+            } else {
+                dirText = String(format: "현재 값(%@)이 예상 정확도 최고점입니다 (평균 %+.1fms).", formatSigned(currentInGameTiming), effectiveMean)
             }
             let jitterNote = String(format: " 타점 흔들림은 ±%.1fms입니다.", robustJitter)
             return dirText + jitterNote
@@ -752,6 +801,7 @@ public enum SyncEstimator {
 
         return SyncAnalysisReport(
             sessionMode: mode,
+            judgmentWindow: judgmentWindow,
             matchedNotes: hits.count,
             detectedArrivals: arrivals.count,
             totalKeyPresses: totalKeyPresses,
@@ -766,6 +816,7 @@ public enum SyncEstimator {
             zeroBiasLockedFromLabels: biasLocked,
             hasCalibratedZeroBias: hasCalibratedBias,
             effectiveMeanErrorMs: effectiveMean,
+            alignedErrorsMs: alignedErrors,
             jitterSDMs: sd,
             robustJitterMs: robustJitter,
             perLaneMeanMs: perLaneMean,
@@ -777,8 +828,158 @@ public enum SyncEstimator {
             timingDelta: delta,
             currentMax100RatioPct: curPct,
             projectedMax100RatioPct: projPct,
+            marginEarlyMs: rateRec.marginEarlyMs,
+            marginLateMs: rateRec.marginLateMs,
             confidence: confidence,
             diagnosisText: diagnosis
+        )
+    }
+
+    /// Computes exact DJMAX RATE (%) using the official grade steps (`100%, 90%, ..., 10%, 1%, BREAK`, step = `0.4 * win`).
+    public static func djmaxRatePct(errorsMs: [Double], halfWindowMs: Double = normalMax100HalfWindowMs) -> Double {
+        guard !errorsMs.isEmpty else { return 0.0 }
+        let step = halfWindowMs * 0.4
+        var sum = 0.0
+        for e in errorsMs {
+            let a = abs(e)
+            if a <= halfWindowMs {
+                sum += 1.0
+            } else {
+                let lv = min(11, Int(ceil((a - halfWindowMs) / step)))
+                sum += gradePoints[lv]
+            }
+        }
+        return (sum / Double(errorsMs.count)) * 100.0
+    }
+
+    /// Simulates all integer in-game timings in `minTiming...maxTiming` with the real DJMAX RATE (%) formula,
+    /// finds the statistically equivalent top-RATE plateau (`mean(diff) <= 2 * SE`), and returns the integer
+    /// inside that plateau closest to the player's trimmed timing center along with head/tail margins.
+    /// Algorithm adapted from DmJudge (`analysis.py` `recommend()`).
+    public static func recommendTiming(
+        alignedErrorsMs: [Double],
+        timingShiftMs: Double = 0.0,
+        playedTiming: Int,
+        halfWindowMs: Double = normalMax100HalfWindowMs,
+        minTiming: Int = minInGameTiming,
+        maxTiming: Int = maxInGameTiming
+    ) -> TimingRateRecommendation {
+        let clampedPlayed = max(minTiming, min(maxTiming, playedTiming))
+        guard !alignedErrorsMs.isEmpty else {
+            return TimingRateRecommendation(
+                recommendedTiming: clampedPlayed,
+                delta: 0,
+                currentRatePct: 0,
+                bestRatePct: 0,
+                marginEarlyMs: 0,
+                marginLateMs: 0
+            )
+        }
+
+        let n = alignedErrorsMs.count
+        let errors = (abs(timingShiftMs) < 1e-9) ? alignedErrorsMs : alignedErrorsMs.map { $0 + timingShiftMs }
+        let step = halfWindowMs * 0.4
+        let countS = maxTiming - minTiming + 1
+
+        // Evaluate per-note score vector for each candidate integer timing `s`
+        var rates = [Double](repeating: 0.0, count: countS)
+        var bestIdx = 0
+        var bestRate = -1.0
+
+        func scoreNote(_ err: Double) -> Double {
+            let a = abs(err)
+            if a <= halfWindowMs { return 1.0 }
+            let lv = min(11, Int(ceil((a - halfWindowMs) / step)))
+            return gradePoints[lv]
+        }
+
+        for idx in 0..<countS {
+            let s = minTiming + idx
+            let shift = Double(s - clampedPlayed)
+            var sum = 0.0
+            for e in errors {
+                sum += scoreNote(e + shift)
+            }
+            let r = sum / Double(n)
+            rates[idx] = r
+            if r > bestRate {
+                bestRate = r
+                bestIdx = idx
+            }
+        }
+
+        // Compute per-note points at bestIdx once, then find the paired-difference 2-SE plateau
+        let bestS = minTiming + bestIdx
+        let bestShift = Double(bestS - clampedPlayed)
+        var bestPts = [Double]()
+        bestPts.reserveCapacity(n)
+        for e in errors {
+            bestPts.append(scoreNote(e + bestShift))
+        }
+
+        let invN = 1.0 / Double(n)
+        let sqrtN = sqrt(Double(n))
+        var plateau: [Int] = []
+        plateau.reserveCapacity(countS)
+        for idx in 0..<countS {
+            let s = minTiming + idx
+            let shift = Double(s - clampedPlayed)
+            var sumDiff = 0.0
+            var sumDiffSq = 0.0
+            for i in 0..<n {
+                let d = bestPts[i] - scoreNote(errors[i] + shift)
+                sumDiff += d
+                sumDiffSq += d * d
+            }
+            let meanDiff = sumDiff * invN
+            let variance = max(0.0, sumDiffSq * invN - meanDiff * meanDiff)
+            let se = sqrt(variance) / sqrtN
+            if meanDiff <= 2.0 * se + 1e-12 {
+                plateau.append(s)
+            }
+        }
+
+        // Inside the top-RATE plateau, pick the integer closest to the player's trimmed timing center
+        let trimmedCenterErr = trimmedMean(errors.sorted(), trimFraction: 0.10)
+        let centerTiming = Double(clampedPlayed) - trimmedCenterErr
+        let chosenTiming: Int
+        if plateau.isEmpty {
+            chosenTiming = max(minTiming, min(maxTiming, Int(centerTiming.rounded())))
+        } else {
+            // Find the plateau value closest to `centerTiming` (preserving exact integer ties cleanly)
+            var bestCandidate = plateau[0]
+            var bestDist = abs(Double(bestCandidate) - centerTiming)
+            for s in plateau {
+                let d = abs(Double(s) - centerTiming)
+                if d < bestDist - 1e-9 {
+                    bestDist = d
+                    bestCandidate = s
+                }
+            }
+            chosenTiming = bestCandidate
+        }
+
+        let chosenShift = Double(chosenTiming - clampedPlayed)
+        let currentRatePct = rates[clampedPlayed - minTiming] * 100.0
+        let chosenRatePct = rates[chosenTiming - minTiming] * 100.0
+
+        var minErr = Double.greatestFiniteMagnitude
+        var maxErr = -Double.greatestFiniteMagnitude
+        for e in errors {
+            let adj = e + chosenShift
+            if adj < minErr { minErr = adj }
+            if adj > maxErr { maxErr = adj }
+        }
+        let marginEarly = halfWindowMs - (-minErr)
+        let marginLate = halfWindowMs - maxErr
+
+        return TimingRateRecommendation(
+            recommendedTiming: chosenTiming,
+            delta: chosenTiming - clampedPlayed,
+            currentRatePct: currentRatePct,
+            bestRatePct: chosenRatePct,
+            marginEarlyMs: marginEarly,
+            marginLateMs: marginLate
         )
     }
 
@@ -835,14 +1036,14 @@ public enum SyncEstimator {
             return (bestLL, bestQ)
         }
 
-        // Coarse pass (1.0ms) over wide [-50, +100] ms range
+        // Coarse pass (1.0ms) over wide [-100, +150] ms range (supports ±100 in-game timing & Bluetooth/TV lag)
         var coarseGrid: [(k: Double, ll: Double, q: Double)] = []
-        coarseGrid.reserveCapacity(151)
+        coarseGrid.reserveCapacity(251)
         var bestBias = 0.0
         var bestLL = -Double.greatestFiniteMagnitude
         var bestQ = 0.55
-        var k = -50.0
-        while k <= 100.0001 {
+        var k = -100.0
+        while k <= 150.0001 {
             let res = profileLogLikelihood(k)
             coarseGrid.append((k, res.ll, res.bestQ))
             if res.ll > bestLL {
@@ -854,8 +1055,8 @@ public enum SyncEstimator {
         }
 
         // Fine pass (0.25ms) around coarse optimum
-        let lo = max(-50.0, bestBias - 3.0)
-        let hi = min(100.0, bestBias + 3.0)
+        let lo = max(-100.0, bestBias - 3.0)
+        let hi = min(150.0, bestBias + 3.0)
         var fineGrid: [(k: Double, ll: Double)] = []
         var kf = lo
         while kf <= hi + 0.0001 {

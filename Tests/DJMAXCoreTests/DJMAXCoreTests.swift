@@ -793,4 +793,79 @@ struct DJMAXCoreTests {
         #expect(acReport2.recommendedInGameTiming == 22)
         #expect(acReport2.timingDelta == 0)
     }
+
+    @Test("Real DJMAX RATE scoring, Hard/Max judgment windows, early/late margins, and ±100 timing bounds")
+    func testRealRateSimulationJudgmentWindowsAndExtendedBounds() {
+        // 1. Exact DJMAX RATE (%) check: 970 notes inside MAX 100% + 30 notes in MAX 90% (50ms) = 99.70% (not 97.0%!)
+        let mixedErrors = Array(repeating: 0.0, count: 970) + Array(repeating: 50.0, count: 30)
+        let exactRate = SyncEstimator.djmaxRatePct(errorsMs: mixedErrors, halfWindowMs: SyncJudgmentWindow.normal.halfWindowMs)
+        #expect(abs(exactRate - 99.70) < 0.001)
+
+        // 2. Asymmetric skew rescue + positive margins on clean PERFECT PLAY distribution
+        let cleanHits = (0..<210).map { Double(($0 % 21) - 10) * 2.0 } // exact 10x symmetric -20ms .. +20ms around 0ms
+        let cleanRec = SyncEstimator.recommendTiming(
+            alignedErrorsMs: cleanHits,
+            playedTiming: 22,
+            halfWindowMs: SyncJudgmentWindow.normal.halfWindowMs
+        )
+        #expect(cleanRec.recommendedTiming == 22)
+        #expect(abs(cleanRec.bestRatePct - 100.0) < 0.001)
+        // Margins at ±41.67ms for [-20, +20] should be ~+21.67ms on both sides!
+        #expect(abs(cleanRec.marginEarlyMs - (SyncJudgmentWindow.normal.halfWindowMs - 20.0)) < 0.05)
+        #expect(abs(cleanRec.marginLateMs - (SyncJudgmentWindow.normal.halfWindowMs - 20.0)) < 0.05)
+
+        // Strongly skewed late tail: 180 hits at 0ms + 20 hits at +45ms (just outside +41.67ms)
+        // Shifting timing -4ms puts ALL 200 hits inside ±41.67ms -> raises RATE from 99.00% to 100.00%!
+        let skewed = Array(repeating: 0.0, count: 180) + Array(repeating: 45.0, count: 20)
+        let skewedRec = SyncEstimator.recommendTiming(
+            alignedErrorsMs: skewed,
+            playedTiming: 20,
+            halfWindowMs: SyncJudgmentWindow.normal.halfWindowMs
+        )
+        #expect(skewedRec.currentRatePct < 99.5)
+        #expect(abs(skewedRec.bestRatePct - 100.0) < 0.001)
+        #expect(skewedRec.recommendedTiming < 20)
+
+        // 3. Hard judgment window (±29.17ms) Step 1 ML calibration recovers exact B_0 at ±29.17ms walls!
+        let hardWin = SyncJudgmentWindow.hard.halfWindowMs
+        let trueKHard = 34.0
+        var hardHits: [MatchedNoteHit] = []
+        for idx in 0..<300 {
+            let isFast = idx < 150
+            let spread = Double((idx % 21) - 10) * 1.5
+            let gameErr = (isFast ? -hardWin : hardWin) + spread
+            let raw = gameErr - trueKHard
+            let lbl: Int = (gameErr < -hardWin && idx % 2 == 0) ? -1 : ((gameErr > hardWin && idx % 2 == 0) ? 1 : 0)
+            hardHits.append(MatchedNoteHit(lane: idx % 4, arrivalTimeSec: Double(idx) * 0.2, pressTimeSec: Double(idx) * 0.2 + raw / 1000.0, rawErrorMs: raw, gameLabel: lbl))
+        }
+        let hardML = SyncEstimator.solveCaptureZeroBiasMLResult(hits: hardHits, halfWindowMs: hardWin)
+        #expect(hardML != nil)
+        if let hardML {
+            #expect(abs(hardML.biasMs - trueKHard) <= 1.0)
+        }
+
+        // 4. Extended ±100 timing bounds (e.g. high-latency Bluetooth/TV setup at +75 / -75)
+        let btRec = SyncEstimator.recommendTiming(
+            alignedErrorsMs: Array(repeating: -30.0, count: 150),
+            playedTiming: 45,
+            halfWindowMs: SyncJudgmentWindow.normal.halfWindowMs
+        )
+        #expect(btRec.recommendedTiming == 75) // previously clamped at +50!
+
+        let refProfile = DeviceSyncProfile(
+            audioDeviceName: "Wired",
+            displayName: "Monitor",
+            displayRefreshHz: 165,
+            measuredAudioLatencyMs: 4.0,
+            judgmentTiming: 20
+        )
+        let btConverted = SyncProfileStore.resolveRecommendation(
+            profiles: [refProfile],
+            audioDeviceName: "Bluetooth Earbuds",
+            currentAudioLatencyMs: 94.0, // +90ms audio lag -> 20 - 90 = -70 (previously clamped at -50!)
+            displayName: "Monitor",
+            displayRefreshHz: 165
+        )
+        #expect(btConverted.suggestedJudgmentTiming == -70)
+    }
 }

@@ -18,7 +18,13 @@ final class SyncCalibratorViewModel: ObservableObject {
     @Published var profiles: [DeviceSyncProfile]
     @Published var layout: GearLayoutConfig
     @Published var currentInGameTiming: Int = 0
-    @Published var reportPlayedTiming: Int = 0
+    @Published var reportPlayedTiming: Int = 0 {
+        didSet {
+            if reportPlayedTiming != oldValue {
+                refreshLiveRateRecommendation()
+            }
+        }
+    }
     @Published var isGearSetupExpanded: Bool = true
     @Published var activeStep: SyncSessionMode = .calibrateBaseline
     @Published var autoCenterRounds: [AutoCenterRoundRecord] = []
@@ -27,7 +33,12 @@ final class SyncCalibratorViewModel: ObservableObject {
     @Published var hasInputPermission: Bool = false
     @Published var isMeasuring: Bool = false
     @Published var telemetry: LiveSyncTelemetry?
-    @Published var lastReport: SyncAnalysisReport?
+    @Published var lastReport: SyncAnalysisReport? {
+        didSet {
+            refreshLiveRateRecommendation()
+        }
+    }
+    @Published var liveRateRec: TimingRateRecommendation?
     @Published var statusMessage: String?
     @Published var errorMessage: String?
     @Published var listeningLaneIndex: Int?
@@ -66,6 +77,25 @@ final class SyncCalibratorViewModel: ObservableObject {
 
     var hasLockedZeroBaseline: Bool {
         layout.calibratedCaptureZeroBiasMs != nil
+    }
+
+    func setJudgmentWindow(_ window: SyncJudgmentWindow) {
+        layout.judgmentWindow = window
+        saveLayout()
+    }
+
+    func refreshLiveRateRecommendation() {
+        guard let r = lastReport, !r.alignedErrorsMs.isEmpty else {
+            liveRateRec = nil
+            return
+        }
+        let shift = r.zeroBiasLockedFromLabels ? 0.0 : Double(reportPlayedTiming - r.currentInGameTiming)
+        liveRateRec = SyncEstimator.recommendTiming(
+            alignedErrorsMs: r.alignedErrorsMs,
+            timingShiftMs: shift,
+            playedTiming: reportPlayedTiming,
+            halfWindowMs: r.judgmentWindow.halfWindowMs
+        )
     }
 
     func selectStep(_ step: SyncSessionMode) {
@@ -565,10 +595,10 @@ struct SyncCalibratorView: View {
                     Text("현재 인게임 판정:")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Stepper(value: $vm.currentInGameTiming, in: -50...50) {
+                    Stepper(value: $vm.currentInGameTiming, in: -100...100) {
                         Text(formatSigned(vm.currentInGameTiming))
                             .font(.callout.monospacedDigit().bold())
-                            .frame(width: 36, alignment: .trailing)
+                            .frame(width: 44, alignment: .trailing)
                     }
                     Button("현재 값 저장") {
                         vm.saveCurrentDeviceProfile(timing: vm.currentInGameTiming)
@@ -761,17 +791,36 @@ struct SyncCalibratorView: View {
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("정밀 영점 조절 (2단계 자동 중점)", systemImage: "waveform.path.ecg")
+                Label("정밀 영점 조절", systemImage: "waveform.path.ecg")
                     .font(.headline)
                 Spacer()
+                HStack(spacing: 6) {
+                    Text("판정 모드:")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Picker("", selection: Binding(
+                        get: { vm.layout.activeJudgmentWindow },
+                        set: { vm.setJudgmentWindow($0) }
+                    )) {
+                        ForEach(SyncJudgmentWindow.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .frame(width: 118)
+                    .disabled(vm.isMeasuring)
+                }
+
                 HStack(spacing: 6) {
                     Text("현재 디맥 판정:")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    Stepper(value: $vm.currentInGameTiming, in: -50...50) {
+                    Stepper(value: $vm.currentInGameTiming, in: -100...100) {
                         Text(formatSigned(vm.currentInGameTiming))
                             .font(.callout.monospacedDigit().bold())
-                            .frame(width: 34, alignment: .trailing)
+                            .frame(width: 44, alignment: .trailing)
                     }
                     .disabled(vm.isMeasuring)
                 }
@@ -1088,14 +1137,22 @@ struct SyncCalibratorView: View {
     // MARK: - 3. Precision Analysis Report
 
     private func analysisReportSection(_ r: SyncAnalysisReport) -> some View {
-        // Single source of truth for live error & target across the ENTIRE report card (top banner, metrics, AND bottom line!)
+        // Single source of truth for live error, real DJMAX RATE recommendation, and margins across the ENTIRE card!
         let timingCorrectionShift = r.zeroBiasLockedFromLabels
             ? 0.0
             : Double(vm.reportPlayedTiming - r.currentInGameTiming)
         let adjustedError = r.effectiveMeanErrorMs + timingCorrectionShift
-        let acDelta = Int((-adjustedError).rounded())
-        let acTarget = max(-50, min(50, vm.reportPlayedTiming + acDelta))
-        let isWithin1Ms = abs(adjustedError) <= 1.0
+        let liveRec = vm.liveRateRec ?? TimingRateRecommendation(
+            recommendedTiming: max(-100, min(100, vm.reportPlayedTiming + Int((-adjustedError).rounded()))),
+            delta: Int((-adjustedError).rounded()),
+            currentRatePct: r.currentMax100RatioPct,
+            bestRatePct: r.projectedMax100RatioPct,
+            marginEarlyMs: r.marginEarlyMs,
+            marginLateMs: r.marginLateMs
+        )
+        let acTarget = liveRec.recommendedTiming
+        let acDelta = liveRec.delta
+        let isWithin1Ms = abs(adjustedError) <= 1.0 && abs(acDelta) <= 1
         let bracketTarget = (r.sessionMode == .autoCenter)
             ? vm.adjacentBracketTarget(playedTiming: vm.reportPlayedTiming, errorMs: adjustedError)
             : nil
@@ -1112,8 +1169,8 @@ struct SyncCalibratorView: View {
                 if r.zeroBiasLockedFromLabels && r.observedFastLabels >= 8 && r.observedSlowLabels >= 8 {
                     let ciStr = r.zeroBiasCIHalfWidthMs.map { String(format: "±%.1fms", $0) } ?? "-"
                     return String(
-                        format: "양쪽 경계(FAST %d회 / SLOW %d회)로 기준 눈금 B₀(%+.1fms, 정밀도 %@)을 고정했습니다. 이제 2단계 자동 중점으로 넘어가세요!",
-                        r.observedFastLabels, r.observedSlowLabels, liveB0, ciStr
+                        format: "양쪽 경계(FAST %d회 / SLOW %d회, %@)로 기준 눈금 B₀(%+.1fms, 정밀도 %@)을 고정했습니다. 이제 2단계 자동 중점으로 넘어가세요!",
+                        r.observedFastLabels, r.observedSlowLabels, r.judgmentWindow.displayName, liveB0, ciStr
                     )
                 }
                 return r.diagnosisText
@@ -1138,10 +1195,15 @@ struct SyncCalibratorView: View {
                     format: "평균 %.1fms 빠르게(FAST) 치고 있습니다. 게임 판정 타이밍을 %@ → %@ (%+d)으로 올린 뒤 [게임에서 바꿨어요]를 누르세요. (흔들림 ±%.1fms)",
                     abs(adjustedError), formatSigned(vm.reportPlayedTiming), formatSigned(acTarget), acDelta, r.robustJitterMs
                 )
-            } else {
+            } else if acDelta < 0 {
                 return String(
                     format: "평균 %.1fms 느리게(SLOW) 치고 있습니다. 게임 판정 타이밍을 %@ → %@ (%+d)으로 내린 뒤 [게임에서 바꿨어요]를 누르세요. (흔들림 ±%.1fms)",
                     abs(adjustedError), formatSigned(vm.reportPlayedTiming), formatSigned(acTarget), acDelta, r.robustJitterMs
+                )
+            } else {
+                return String(
+                    format: "현재 값(%@)이 예상 정확도 최고점입니다 (평균 %+.1fms, 흔들림 ±%.1fms).",
+                    formatSigned(vm.reportPlayedTiming), adjustedError, r.robustJitterMs
                 )
             }
         }()
@@ -1248,10 +1310,10 @@ struct SyncCalibratorView: View {
                         Text("교정 시 사용한 인게임 디맥 판정값:")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Stepper(value: $vm.reportPlayedTiming, in: -50...50) {
+                        Stepper(value: $vm.reportPlayedTiming, in: -100...100) {
                             Text(formatSigned(vm.reportPlayedTiming))
                                 .font(.caption.monospacedDigit().bold())
-                                .frame(width: 34, alignment: .trailing)
+                                .frame(width: 44, alignment: .trailing)
                         }
                         Spacer()
                     }
@@ -1371,10 +1433,10 @@ struct SyncCalibratorView: View {
                         Text("방금 플레이한 실제 디맥 판정값:")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Stepper(value: $vm.reportPlayedTiming, in: -50...50) {
+                        Stepper(value: $vm.reportPlayedTiming, in: -100...100) {
                             Text(formatSigned(vm.reportPlayedTiming))
                                 .font(.caption.monospacedDigit().bold())
-                                .frame(width: 34, alignment: .trailing)
+                                .frame(width: 44, alignment: .trailing)
                         }
                         Text("(실수로 다르게 적었으면 여기서 바로 수정)")
                             .font(.caption2)
@@ -1411,10 +1473,28 @@ struct SyncCalibratorView: View {
                         : "채터링 \(r.chatterCount)회 · B₀ 고정"
                 )
                 metricBox(
-                    title: "예상 MAX 100% 비율",
-                    value: String(format: "%.1f%%", r.projectedMax100RatioPct),
-                    subtitle: String(format: "현재 %.1f%% → 보정 후", r.currentMax100RatioPct)
+                    title: "예상 정확도 (\(r.judgmentWindow.shortName))",
+                    value: String(format: "%.2f%%", liveRec.bestRatePct),
+                    subtitle: String(format: "현재 %.2f%% → 보정 후", liveRec.currentRatePct)
                 )
+            }
+
+            if r.sessionMode == .autoCenter && r.hasCalibratedZeroBias && isAutoCenterQualityOK {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.left.and.right.square")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(String(
+                        format: "추천값(%@) 기준 MAX 100%% 여유 (±%.1fms): 빠른 쪽 %+.0fms / 느린 쪽 %+.0fms",
+                        formatSigned(acTarget),
+                        r.judgmentWindow.halfWindowMs,
+                        liveRec.marginEarlyMs,
+                        liveRec.marginLateMs
+                    ))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    Spacer()
+                }
             }
 
             // Timing Histogram (-50ms .. +50ms)

@@ -547,14 +547,14 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         }
 
         // Flush any remaining in-flight tracks and snapshot collected events
-        let (finalArrivals, finalKeys, finalLabels, laneCount): ([NoteArrivalEvent], [LaneKeyPressEvent], [GameJudgmentLabelEvent], Int) = stateLock.withLock {
+        let (finalArrivals, finalKeys, finalLabels, laneCount, judgmentWindow): ([NoteArrivalEvent], [LaneKeyPressEvent], [GameJudgmentLabelEvent], Int, SyncJudgmentWindow) = stateLock.withLock {
             if let tr = self.tracker {
                 let h = Double(self.lastCapturedHeight)
                 let judgeY = self.layout.judgmentLineY * h
                 let gearSpan = max(40.0, (self.layout.judgmentLineY - self.layout.gearTop) * h)
                 self.arrivals.append(contentsOf: tr.flushRemaining(judgeYPx: judgeY, gearSpan: gearSpan))
             }
-            return (self.arrivals, self.keyEvents, self.gameLabels, self.layout.buttonMode.laneCount)
+            return (self.arrivals, self.keyEvents, self.gameLabels, self.layout.buttonMode.laneCount, self.layout.activeJudgmentWindow)
         }
 
         return SyncEstimator.analyze(
@@ -562,6 +562,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             keyEvents: finalKeys,
             gameLabels: finalLabels,
             mode: mode,
+            judgmentWindow: judgmentWindow,
             currentInGameTiming: currentInGameTiming,
             fallbackZeroBiasAtTimingZeroMs: fallbackZeroBiasAtTimingZeroMs,
             expectedLaneCount: laneCount

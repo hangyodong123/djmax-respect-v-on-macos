@@ -1,5 +1,39 @@
 import Foundation
 
+/// Supported DJMAX RESPECT V judgment window presets (100% half-window in ms).
+public enum SyncJudgmentWindow: String, Codable, CaseIterable, Sendable, Identifiable {
+    case normal = "normal"
+    case hard = "hard"
+    case max = "max"
+
+    public var id: String { rawValue }
+
+    /// Exact MAX 100% half-window in ms (`Normal: 125/3`, `Hard: 87.5/3`, `Max: 62.5/3`).
+    public var halfWindowMs: Double {
+        switch self {
+        case .normal: return 125.0 / 3.0
+        case .hard: return 87.5 / 3.0
+        case .max: return 62.5 / 3.0
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .normal: return "노멀 (±41.7ms)"
+        case .hard: return "하드 (±29.2ms)"
+        case .max: return "맥스 (±20.8ms)"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .normal: return "노멀"
+        case .hard: return "하드"
+        case .max: return "맥스"
+        }
+    }
+}
+
 /// Supported DJMAX RESPECT V button modes for precision sync tracking.
 public enum SyncButtonMode: String, Codable, CaseIterable, Sendable, Identifiable {
     case fourB = "4B"
@@ -85,6 +119,8 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
     public var calibratedCaptureZeroBiasMs: Double?
     /// Whether the user has already verified/configured their gear & key layout at least once.
     public var isConfigured: Bool?
+    /// Selected DJMAX judgment window (`Normal ±41.7ms`, `Hard ±29.2ms`, `Max ±20.8ms`). Defaults to `.normal`.
+    public var judgmentWindow: SyncJudgmentWindow?
 
     public init(
         buttonMode: SyncButtonMode = .fourB,
@@ -94,7 +130,8 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         judgmentLineY: Double = 0.725,
         laneKeyCodes: [UInt16]? = nil,
         calibratedCaptureZeroBiasMs: Double? = nil,
-        isConfigured: Bool? = nil
+        isConfigured: Bool? = nil,
+        judgmentWindow: SyncJudgmentWindow? = nil
     ) {
         self.buttonMode = buttonMode
         self.gearLeft = gearLeft
@@ -104,6 +141,11 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         self.laneKeyCodes = laneKeyCodes ?? buttonMode.defaultKeyCodes
         self.calibratedCaptureZeroBiasMs = calibratedCaptureZeroBiasMs
         self.isConfigured = isConfigured
+        self.judgmentWindow = judgmentWindow
+    }
+
+    public var activeJudgmentWindow: SyncJudgmentWindow {
+        judgmentWindow ?? .normal
     }
 
     public var hasBeenConfigured: Bool {
@@ -307,7 +349,7 @@ public struct SyncProfileStore {
         // sound reaches the player 14ms EARLIER -> player hits 14ms FASTER -> DJMAX judgment timing must INCREASE (+14).
         let deltaMs = currentAudioLatencyMs - ref.measuredAudioLatencyMs
         let converted = ref.judgmentTiming - Int(deltaMs.rounded())
-        let clamped = max(-50, min(50, converted))
+        let clamped = max(-100, min(100, converted))
         return .convertedFromReference(
             recommendedJudgmentTiming: clamped,
             referenceProfile: ref,

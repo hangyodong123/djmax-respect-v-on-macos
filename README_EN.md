@@ -44,7 +44,7 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 
 - **Tested Machine**: MacBook Pro (M4 Pro, 48GB / macOS 14+, supports M1 to M4 Apple Silicon)
 - **Built-In Display (120Hz + Built-In Speakers)**: 42-minute continuous play held **239.8 to 240.0 FPS** with no stutters or thermal throttling
-- **External Monitor (165Hz + Wired Earphones)**: `Unlimited` Windowed held ~**400 FPS** Direct (`p99 3.79ms`); 13,422-note calibration converged to `+20` (`Crazy` `98.82% -> 99.87%`, `Rush` `99.34% -> 99.86%`)
+- **External Monitor (165Hz + Wired Earphones)**: `Unlimited` Windowed held ~**400 FPS** Direct (`p99 3.79ms`); 24,000+ note calibration converged to `+22` (`New Fantasy SC 6` `100.00% PERFECT PLAY`, `Crazy` `98.82% -> 99.87%`, `Rush` `99.34% -> 99.86%`)
 
 ---
 
@@ -92,7 +92,7 @@ Frame cap and Judgment Timing vary depending on your display refresh rate and au
 | **DISPLAY (`F10`)** | `Windowed`, `1800 × 1013`, Anti-Aliasing `Off`, **`240 fps`** | `Windowed`, Anti-Aliasing `Off`, **`Unlimited`** (~400 FPS) |
 | **SOUND (`F10`)** | `[ASIO] DJMAX Mac CoreASIO`, Buffer `Min (64)`, Background Sound `OFF` | Same |
 | **CONTROL (`F10`)** | `Input Rate 1000 (1ms)`, Vibration `OFF` | Same |
-| **GAME (`F10`)** | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing `+2`**, Note Output `0ms` | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing `+20`**, Note Output `0ms` |
+| **GAME (`F10`)** | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing `+2`**, Note Output `0ms` | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing `+22`**, Note Output `0ms` |
 
 <details>
 <summary><b>📸 View In-Game Settings Screenshots (DISPLAY / GAME / SOUND / CONTROL)</b></summary>

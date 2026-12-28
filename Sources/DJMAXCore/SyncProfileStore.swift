@@ -129,6 +129,10 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
     public var calibratedCaptureZeroBiasMs: Double?
     /// Exact `judgmentLineY` when `calibratedCaptureZeroBiasMs` was locked, so even slow slider drags detect total drift.
     public var calibratedJudgmentLineY: Double?
+    /// Display key (`"<displayName>|<refreshHz>Hz"`) where `calibratedCaptureZeroBiasMs` was calibrated.
+    public var calibratedDisplayKey: String?
+    /// Game window aspect ratio (`width / height`) when `calibratedCaptureZeroBiasMs` was calibrated.
+    public var calibratedWindowAspect: Double?
     /// Whether the user has already verified/configured their gear & key layout at least once.
     public var isConfigured: Bool?
     /// Selected DJMAX judgment window (`Normal ±41.7ms`, `Hard ±29.2ms`, `Max ±20.8ms`). Defaults to `.normal`.
@@ -144,6 +148,8 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         secondaryCenterKeyCode: UInt16? = nil,
         calibratedCaptureZeroBiasMs: Double? = nil,
         calibratedJudgmentLineY: Double? = nil,
+        calibratedDisplayKey: String? = nil,
+        calibratedWindowAspect: Double? = nil,
         isConfigured: Bool? = nil,
         judgmentWindow: SyncJudgmentWindow? = nil
     ) {
@@ -163,6 +169,8 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         }
         self.calibratedCaptureZeroBiasMs = calibratedCaptureZeroBiasMs
         self.calibratedJudgmentLineY = calibratedJudgmentLineY
+        self.calibratedDisplayKey = calibratedDisplayKey
+        self.calibratedWindowAspect = calibratedWindowAspect
         self.isConfigured = isConfigured
         self.judgmentWindow = judgmentWindow
     }

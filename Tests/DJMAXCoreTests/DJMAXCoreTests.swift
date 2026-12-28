@@ -1159,4 +1159,77 @@ struct DJMAXCoreTests {
         #expect(LiveSyncCalibrator.hasSignificantFrameResize(initialWidth: 1280, initialHeight: 720, currentWidth: 1024, currentHeight: 720))
         #expect(LiveSyncCalibrator.hasSignificantFrameResize(initialWidth: 1280, initialHeight: 720, currentWidth: 1280, currentHeight: 600))
     }
+
+    @Test("v0.2.5 fixes: 5B alternating chatter isolation, dual-monitor CG-to-AppKit mapping, Watchdog disconnected-device cleanup, and MAX 1% weight")
+    func testV025FullRepoAuditFixes() throws {
+        // 1. 5B alternating F(3) -> J(38) on Lane 3 within 10ms MUST NOT be dropped as chatter,
+        //    whereas same-key F(3) -> F(3) bounce within 10ms MUST be counted as chatter!
+        let fiveBArrivals = [
+            NoteArrivalEvent(lane: 2, arrivalTimeSec: 1.000, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.3),
+            NoteArrivalEvent(lane: 2, arrivalTimeSec: 1.070, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.3),
+            NoteArrivalEvent(lane: 2, arrivalTimeSec: 1.300, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.3)
+        ]
+        let fiveBKeys = [
+            LaneKeyPressEvent(lane: 2, timestampSec: 1.000, isDown: true, keyCode: 3),   // F down
+            LaneKeyPressEvent(lane: 2, timestampSec: 1.055, isDown: false, keyCode: 3),  // F up
+            LaneKeyPressEvent(lane: 2, timestampSec: 1.068, isDown: true, keyCode: 38),  // J down 13ms after F up -> NOT chatter!
+            LaneKeyPressEvent(lane: 2, timestampSec: 1.110, isDown: false, keyCode: 38), // J up
+            LaneKeyPressEvent(lane: 2, timestampSec: 1.300, isDown: true, keyCode: 3),   // F down
+            LaneKeyPressEvent(lane: 2, timestampSec: 1.330, isDown: false, keyCode: 3),  // F up
+            LaneKeyPressEvent(lane: 2, timestampSec: 1.340, isDown: true, keyCode: 3),   // F bounce 10ms after F up -> CHATTER!
+            LaneKeyPressEvent(lane: 2, timestampSec: 1.355, isDown: false, keyCode: 3)
+        ]
+        let fiveBReport = SyncEstimator.analyze(
+            arrivals: fiveBArrivals,
+            keyEvents: fiveBKeys,
+            mode: .autoCenter,
+            currentInGameTiming: 0,
+            fallbackZeroBiasAtTimingZeroMs: 0.0,
+            expectedLaneCount: 5
+        )
+        #expect(fiveBReport.matchedNotes == 3)
+        #expect(fiveBReport.chatterCount == 1)
+
+        // 2. Dual-monitor CG (top-left origin) -> AppKit (bottom-left origin) screen matching
+        // Primary MacBook (0, 0, 1512, 982), External BenQ positioned above-right at AppKit (1512, 200, 1920, 1080)
+        // -> In CG coords: primaryH = 982, BenQ CG rect is x=1512, y = 982 - 200 - 1080 = -298, w=1920, h=1080
+        let screens = [
+            CGRect(x: 0, y: 0, width: 1512, height: 982),
+            CGRect(x: 1512, y: 200, width: 1920, height: 1080)
+        ]
+        let winOnPrimary = CGRect(x: 100, y: 100, width: 1280, height: 720)
+        let winOnExternal = CGRect(x: 1650, y: -150, width: 1600, height: 900)
+        #expect(HardwareDetector.matchDisplayIndex(windowFrameCG: winOnPrimary, screenFramesAppKit: screens, primaryHeight: 982) == 0)
+        #expect(HardwareDetector.matchDisplayIndex(windowFrameCG: winOnExternal, screenFramesAppKit: screens, primaryHeight: 982) == 1)
+
+        // 3. Watchdog recovery cleanly retires unplugged/disconnected audio device entries instead of keeping journal forever
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("djmax-wd-unplug-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let journalURL = tmpDir.appendingPathComponent("unplugged-audio.json")
+        let disconnectedEntry = AudioDeviceRestoreEntry(
+            deviceID: 999_999,
+            deviceUID: "com.djmaxmac.test.disconnected-earphones",
+            previousSampleRateHz: 44_100.0,
+            previousBufferFrames: 512
+        )
+        let wdJournal = SystemRestoreJournal(
+            audioDevices: [disconnectedEntry],
+            hadExplicitPressAndHoldValue: false,
+            modifiedPressAndHold: false
+        )
+        try WatchdogGuard.saveJournal(wdJournal, to: journalURL)
+        let wdLogs = WatchdogGuard.recoverIfNeeded(journalURL: journalURL)
+        #expect(wdLogs.contains(where: { $0.contains("분리된 CoreAudio 장치") }))
+        #expect(!FileManager.default.fileExists(atPath: journalURL.path))
+
+        // 4. Exact DJMAX MAX 1% (`0.01`) vs BREAK (`0.00`) scoring weight
+        let win = SyncJudgmentWindow.normal.halfWindowMs // 41.6667ms, step = 16.6667ms
+        // Level 10 (MAX 1%): 41.67 + 9.5 * 16.67 = 200ms -> 1.00%
+        let rateMax1 = SyncEstimator.djmaxRatePct(errorsMs: [win + 9.5 * (win * 0.4)], halfWindowMs: win)
+        #expect(abs(rateMax1 - 1.0) < 0.001)
+        // Level 11 (BREAK): 41.67 + 11.0 * 16.67 = 225ms -> 0.00%
+        let rateBreak = SyncEstimator.djmaxRatePct(errorsMs: [win + 11.0 * (win * 0.4)], halfWindowMs: win)
+        #expect(abs(rateBreak - 0.0) < 0.001)
+    }
 }

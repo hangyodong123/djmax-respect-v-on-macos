@@ -30,6 +30,10 @@ final class SyncCalibratorViewModel: ObservableObject {
                    r.matchedSlowLabelHits >= 8 {
                     layout.calibratedCaptureZeroBiasMs = r.captureZeroBiasMs - Double(reportPlayedTiming)
                     layout.calibratedJudgmentLineY = layout.judgmentLineY
+                    layout.calibratedDisplayKey = currentDisplayKey
+                    if let aspect = lastCapturedWindowAspect {
+                        layout.calibratedWindowAspect = aspect
+                    }
                     currentInGameTiming = reportPlayedTiming
                     saveLayout()
                 }
@@ -69,6 +73,11 @@ final class SyncCalibratorViewModel: ObservableObject {
     @Published var hardware: HardwareProfile
     @Published var audioTelemetry: AudioDeviceTelemetry?
     @Published var activeBufferFrames: UInt32
+    /// Exact display hosting the running `DJMAX RESPECT V` window (resolves dual-monitor mismatches where
+    /// the launcher sits on the MacBook screen while DJMAX runs on an external 165Hz monitor).
+    @Published var detectedGameDisplayName: String?
+    @Published var detectedGameDisplayHz: Int?
+    @Published var lastCapturedWindowAspect: Double?
 
     private let calibrator = LiveSyncCalibrator()
     private var measurementToken: UInt64 = 0
@@ -114,6 +123,12 @@ final class SyncCalibratorViewModel: ObservableObject {
         audioTelemetry: AudioDeviceTelemetry?,
         activeBufferFrames: UInt32
     ) {
+        if hardware.displayName != self.hardware.displayName
+            || hardware.displayMaxRefreshHz != self.hardware.displayMaxRefreshHz {
+            // Reset stale cached game display when connected display topology changes
+            self.detectedGameDisplayName = nil
+            self.detectedGameDisplayHz = nil
+        }
         self.hardware = hardware
         self.audioTelemetry = audioTelemetry
         self.activeBufferFrames = activeBufferFrames
@@ -179,6 +194,8 @@ final class SyncCalibratorViewModel: ObservableObject {
     func invalidateZeroBaselineForGeometryChange() {
         layout.calibratedCaptureZeroBiasMs = nil
         layout.calibratedJudgmentLineY = nil
+        layout.calibratedDisplayKey = nil
+        layout.calibratedWindowAspect = nil
         autoCenterRounds.removeAll()
         activeStep = .calibrateBaseline
         lastReport = nil
@@ -207,6 +224,31 @@ final class SyncCalibratorViewModel: ObservableObject {
         return abs(errorMs) <= abs(prev.errorMs) ? playedTiming : prev.playedTiming
     }
 
+    var activeDisplayName: String {
+        detectedGameDisplayName ?? hardware.displayName
+    }
+
+    var activeDisplayRefreshHz: Int {
+        detectedGameDisplayHz ?? hardware.displayMaxRefreshHz
+    }
+
+    var currentDisplayKey: String {
+        "\(activeDisplayName)|\(activeDisplayRefreshHz)Hz"
+    }
+
+    var baselineEnvironmentMismatchReason: String? {
+        guard hasLockedZeroBaseline else { return nil }
+        if let savedDisp = layout.calibratedDisplayKey, savedDisp != currentDisplayKey {
+            return "현재 모니터(\(activeDisplayName) \(activeDisplayRefreshHz)Hz)가 기준 눈금(B₀) 교정 당시와 다릅니다. 정확도를 위해 1단계 재교정을 권장합니다."
+        }
+        if let savedAspect = layout.calibratedWindowAspect,
+           let curAspect = lastCapturedWindowAspect,
+           abs(curAspect - savedAspect) / max(0.1, savedAspect) >= 0.03 {
+            return "게임 창 비율이 기준 눈금(B₀) 교정 당시와 달라졌습니다. 기어 영역과 판정선을 다시 확인하고 1단계 재교정을 권장합니다."
+        }
+        return nil
+    }
+
     var currentAudioDeviceName: String {
         audioTelemetry?.deviceName ?? "기본 오디오 장치"
     }
@@ -221,16 +263,16 @@ final class SyncCalibratorViewModel: ObservableObject {
             profiles: profiles,
             audioDeviceName: currentAudioDeviceName,
             currentAudioLatencyMs: currentEffectiveAudioLatencyMs,
-            displayName: hardware.displayName,
-            displayRefreshHz: hardware.displayMaxRefreshHz
+            displayName: activeDisplayName,
+            displayRefreshHz: activeDisplayRefreshHz
         )
     }
 
     var existingProfileForCurrentDevice: DeviceSyncProfile? {
         let key = DeviceSyncProfile.makeProfileKey(
             audioDeviceName: currentAudioDeviceName,
-            displayName: hardware.displayName,
-            displayRefreshHz: hardware.displayMaxRefreshHz
+            displayName: activeDisplayName,
+            displayRefreshHz: activeDisplayRefreshHz
         )
         return profiles.first(where: { $0.id == key })
     }
@@ -348,6 +390,13 @@ final class SyncCalibratorViewModel: ObservableObject {
             do {
                 let cap = try await LiveSyncCalibrator.captureGameSnapshot()
                 self.snapshot = cap
+                if let dispName = cap.displayName, let dispHz = cap.displayRefreshHz {
+                    self.detectedGameDisplayName = dispName
+                    self.detectedGameDisplayHz = dispHz
+                }
+                if cap.windowHeight > 0 {
+                    self.lastCapturedWindowAspect = Double(cap.windowWidth) / Double(cap.windowHeight)
+                }
                 self.refreshPermissions()
                 self.statusMessage = "스냅샷 캡처 완료 (\(cap.windowWidth) × \(cap.windowHeight)). 노란 판정선과 파란 기어 영역을 맞춰 주세요."
             } catch {
@@ -406,6 +455,10 @@ final class SyncCalibratorViewModel: ObservableObject {
         let biasAtZero = -report.rawTrimmedMeanErrorMs - Double(reportPlayedTiming)
         layout.calibratedCaptureZeroBiasMs = biasAtZero
         layout.calibratedJudgmentLineY = layout.judgmentLineY
+        layout.calibratedDisplayKey = currentDisplayKey
+        if let aspect = lastCapturedWindowAspect {
+            layout.calibratedWindowAspect = aspect
+        }
         layout.isConfigured = true
         currentInGameTiming = reportPlayedTiming
         autoCenterRounds.removeAll()
@@ -420,6 +473,10 @@ final class SyncCalibratorViewModel: ObservableObject {
         let biasAtZero = report.captureZeroBiasMs - Double(reportPlayedTiming)
         layout.calibratedCaptureZeroBiasMs = biasAtZero
         layout.calibratedJudgmentLineY = layout.judgmentLineY
+        layout.calibratedDisplayKey = currentDisplayKey
+        if let aspect = lastCapturedWindowAspect {
+            layout.calibratedWindowAspect = aspect
+        }
         layout.isConfigured = true
         currentInGameTiming = reportPlayedTiming
         autoCenterRounds.removeAll()
@@ -434,6 +491,8 @@ final class SyncCalibratorViewModel: ObservableObject {
         guard !isBusyMeasuring else { return }
         layout.calibratedCaptureZeroBiasMs = nil
         layout.calibratedJudgmentLineY = nil
+        layout.calibratedDisplayKey = nil
+        layout.calibratedWindowAspect = nil
         activeStep = .calibrateBaseline
         autoCenterRounds.removeAll()
         lastReport = nil
@@ -539,12 +598,24 @@ final class SyncCalibratorViewModel: ObservableObject {
             }
         }
 
+        let onCtx: @Sendable (String?, Int?, Double) -> Void = { [weak self] dispName, dispHz, aspect in
+            Task { @MainActor [weak self] in
+                guard let self, self.measurementToken == token else { return }
+                if let dispName, let dispHz {
+                    self.detectedGameDisplayName = dispName
+                    self.detectedGameDisplayHz = dispHz
+                }
+                self.lastCapturedWindowAspect = aspect
+            }
+        }
+
         Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.calibrator.start(
                     layout: activeLayout,
                     enableVisionOCR: isBaseline,
+                    onGameWindowContext: onCtx,
                     onStreamError: onErr,
                     onTelemetry: onTel
                 )
@@ -592,6 +663,10 @@ final class SyncCalibratorViewModel: ObservableObject {
                 && report.matchedSlowLabelHits >= 8 {
                 self.layout.calibratedCaptureZeroBiasMs = report.captureZeroBiasAtTimingZeroMs
                 self.layout.calibratedJudgmentLineY = self.layout.judgmentLineY
+                self.layout.calibratedDisplayKey = self.currentDisplayKey
+                if let aspect = self.lastCapturedWindowAspect {
+                    self.layout.calibratedWindowAspect = aspect
+                }
                 self.layout.isConfigured = true
                 self.autoCenterRounds.removeAll()
                 self.saveLayout()
@@ -623,6 +698,10 @@ final class SyncCalibratorViewModel: ObservableObject {
             if report.zeroBiasLockedFromLabels && report.silentLaneIndices.isEmpty {
                 layout.calibratedCaptureZeroBiasMs = resolvedBiasAtZero
                 layout.calibratedJudgmentLineY = layout.judgmentLineY
+                layout.calibratedDisplayKey = currentDisplayKey
+                if let aspect = lastCapturedWindowAspect {
+                    layout.calibratedWindowAspect = aspect
+                }
                 saveLayout()
             }
             let timingCorrectionShift = report.zeroBiasLockedFromLabels
@@ -636,8 +715,8 @@ final class SyncCalibratorViewModel: ObservableObject {
 
         let profile = DeviceSyncProfile(
             audioDeviceName: currentAudioDeviceName,
-            displayName: hardware.displayName,
-            displayRefreshHz: hardware.displayMaxRefreshHz,
+            displayName: activeDisplayName,
+            displayRefreshHz: activeDisplayRefreshHz,
             measuredAudioLatencyMs: currentEffectiveAudioLatencyMs,
             judgmentTiming: timing,
             noteOutputTimingMs: 0,
@@ -656,7 +735,7 @@ final class SyncCalibratorViewModel: ObservableObject {
             }
             let sign = timing > 0 ? "+\(timing)" : "\(timing)"
             errorMessage = nil
-            statusMessage = "'\(currentAudioDeviceName) + \(hardware.displayName) (\(hardware.displayMaxRefreshHz)Hz)' 영점(\(sign))을 저장했습니다."
+            statusMessage = "'\(currentAudioDeviceName) + \(activeDisplayName) (\(activeDisplayRefreshHz)Hz)' 영점(\(sign))을 저장했습니다."
         } catch {
             errorMessage = "프로필 저장 실패: \(error.localizedDescription)"
         }
@@ -800,8 +879,19 @@ struct SyncCalibratorView: View {
 
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(vm.currentAudioDeviceName) + \(vm.hardware.displayName) (\(vm.hardware.displayMaxRefreshHz)Hz)")
-                        .font(.subheadline.weight(.semibold))
+                    HStack(spacing: 6) {
+                        Text("\(vm.currentAudioDeviceName) + \(vm.activeDisplayName) (\(vm.activeDisplayRefreshHz)Hz)")
+                            .font(.subheadline.weight(.semibold))
+                        if let gameDisp = vm.detectedGameDisplayName, gameDisp != vm.hardware.displayName {
+                            Text("게임 창 기준")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.14))
+                                .clipShape(Capsule())
+                        }
+                    }
                     Text(vm.currentRecommendation.summaryBadgeText)
                         .font(.caption)
                         .foregroundStyle(recommendationColor)
@@ -1157,6 +1247,13 @@ struct SyncCalibratorView: View {
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(Color.accentColor)
 
+                        if tel.detectedArrivals >= 20 && tel.recordedKeyPresses == 0 {
+                            Label("노트는 감지되는데 키 입력이 0회입니다! 게임 창을 클릭했는지, 아래 '레인 키' 설정이 실제 키와 같은지 확인해 주세요.", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
                         if isBaselineStep {
                             let fOk = tel.observedFastLabels >= targetBoundarySamples
                             let sOk = tel.observedSlowLabels >= targetBoundarySamples
@@ -1266,6 +1363,12 @@ struct SyncCalibratorView: View {
                 }
             }
 
+            if let mismatchWarning = vm.baselineEnvironmentMismatchReason, !isBaselineStep, !vm.isMeasuring {
+                Label(mismatchWarning, systemImage: "display.trianglebadge.exclamationmark")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let msg = vm.statusMessage {
                 Label(msg, systemImage: "info.circle.fill")
                     .font(.caption)

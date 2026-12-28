@@ -2,11 +2,20 @@ import Foundation
 
 public struct AudioDeviceRestoreEntry: Codable, Sendable, Equatable {
     public var deviceID: UInt32
+    /// Persistent CoreAudio hardware UID (`kAudioDevicePropertyDeviceUID`) so recovery never touches
+    /// a recycled numeric `AudioDeviceID` belonging to a different audio device after unplug/reboot.
+    public var deviceUID: String?
     public var previousSampleRateHz: Double?
     public var previousBufferFrames: UInt32?
 
-    public init(deviceID: UInt32, previousSampleRateHz: Double? = nil, previousBufferFrames: UInt32? = nil) {
+    public init(
+        deviceID: UInt32,
+        deviceUID: String? = nil,
+        previousSampleRateHz: Double? = nil,
+        previousBufferFrames: UInt32? = nil
+    ) {
         self.deviceID = deviceID
+        self.deviceUID = deviceUID
         self.previousSampleRateHz = previousSampleRateHz
         self.previousBufferFrames = previousBufferFrames
     }
@@ -66,6 +75,7 @@ public struct WatchdogGuard {
 
         // 1. Snapshot all original macOS settings BEFORE making any mutation (write-ahead journal).
         let activeAudioDeviceID = try? AudioOptimizer.defaultOutputDeviceID()
+        let activeAudioDeviceUID = activeAudioDeviceID.flatMap { AudioOptimizer.deviceUID(for: $0) }
         let preSampleRateHz: Double? = (config.lockSampleRate48k && activeAudioDeviceID != nil)
             ? (try? AudioOptimizer.nominalSampleRate(for: activeAudioDeviceID!))
             : nil
@@ -76,7 +86,7 @@ public struct WatchdogGuard {
 
         let preDeviceEntry: AudioDeviceRestoreEntry? = activeAudioDeviceID.flatMap { devID in
             (preSampleRateHz != nil || preBufferFrames != nil)
-                ? AudioDeviceRestoreEntry(deviceID: devID, previousSampleRateHz: preSampleRateHz, previousBufferFrames: preBufferFrames)
+                ? AudioDeviceRestoreEntry(deviceID: devID, deviceUID: activeAudioDeviceUID, previousSampleRateHz: preSampleRateHz, previousBufferFrames: preBufferFrames)
                 : nil
         }
 
@@ -104,7 +114,7 @@ public struct WatchdogGuard {
         var journal = SystemRestoreJournal()
         var modifiedAnything = false
         journal.previousAudioDeviceID = activeAudioDeviceID
-        var deviceEntry = activeAudioDeviceID.map { AudioDeviceRestoreEntry(deviceID: $0) }
+        var deviceEntry = activeAudioDeviceID.map { AudioDeviceRestoreEntry(deviceID: $0, deviceUID: activeAudioDeviceUID) }
 
         if config.lockSampleRate48k {
             do {
@@ -187,6 +197,7 @@ public struct WatchdogGuard {
         defer { journalLock.unlock() }
 
         guard let deviceID = try? AudioOptimizer.defaultOutputDeviceID() else { return [] }
+        let deviceUID = AudioOptimizer.deviceUID(for: deviceID)
         guard FileManager.default.fileExists(atPath: journalURL.path),
               let data = try? Data(contentsOf: journalURL),
               var journal = try? JSONDecoder().decode(SystemRestoreJournal.self, from: data) else {
@@ -197,12 +208,18 @@ public struct WatchdogGuard {
         if devices.isEmpty, let initialID = journal.previousAudioDeviceID {
             devices.append(AudioDeviceRestoreEntry(
                 deviceID: initialID,
+                deviceUID: nil,
                 previousSampleRateHz: journal.previousSampleRateHz,
                 previousBufferFrames: journal.previousBufferFrames
             ))
         }
-        // Already recorded this device earlier in the same session
-        if devices.contains(where: { $0.deviceID == deviceID }) {
+        // Already recorded this device earlier in the same session (match by persistent UID or numeric ID)
+        if devices.contains(where: {
+            if let uid = deviceUID, let existingUID = $0.deviceUID {
+                return existingUID == uid
+            }
+            return $0.deviceID == deviceID
+        }) {
             return []
         }
 
@@ -213,7 +230,7 @@ public struct WatchdogGuard {
 
         // Write-ahead journal update BEFORE touching the hot-plugged audio device
         var preDevices = devices
-        preDevices.append(AudioDeviceRestoreEntry(deviceID: deviceID, previousSampleRateHz: preHz, previousBufferFrames: preFrames))
+        preDevices.append(AudioDeviceRestoreEntry(deviceID: deviceID, deviceUID: deviceUID, previousSampleRateHz: preHz, previousBufferFrames: preFrames))
         journal.audioDevices = preDevices
         do {
             try saveJournal(journal, to: journalURL)
@@ -222,7 +239,7 @@ public struct WatchdogGuard {
             return logs
         }
 
-        var entry = AudioDeviceRestoreEntry(deviceID: deviceID)
+        var entry = AudioDeviceRestoreEntry(deviceID: deviceID, deviceUID: deviceUID)
         if config.lockSampleRate48k,
            let prevHz = try? AudioOptimizer.setNominalSampleRate(48_000.0, deviceID: deviceID) {
             entry.previousSampleRateHz = prevHz
@@ -265,47 +282,69 @@ public struct WatchdogGuard {
 
         if let devices = journal.audioDevices, !devices.isEmpty {
             for entry in devices {
+                // Resolve by persistent hardware UID when available so we never touch a recycled AudioDeviceID
+                // belonging to another device, and cleanly retire entries for disconnected/unplugged hardware.
+                let resolvedDeviceID: UInt32? = {
+                    if let uid = entry.deviceUID {
+                        return AudioOptimizer.deviceID(forUID: uid)
+                    }
+                    return AudioOptimizer.isDeviceConnected(entry.deviceID) ? entry.deviceID : nil
+                }()
+                guard let targetDeviceID = resolvedDeviceID else {
+                    let label = entry.deviceUID ?? String(entry.deviceID)
+                    logs.append("[Watchdog] 분리된 CoreAudio 장치(\(label))는 복구 대상에서 정리했습니다.")
+                    continue
+                }
                 var failedHz: Double?
                 var failedFrames: UInt32?
                 if let prevHz = entry.previousSampleRateHz {
-                    if (try? AudioOptimizer.setNominalSampleRate(prevHz, deviceID: entry.deviceID)) != nil {
-                        logs.append("[Watchdog] CoreAudio 장치(\(entry.deviceID)) 샘플레이트 원상복구 완료 (\(Int(prevHz)) Hz)")
+                    if (try? AudioOptimizer.setNominalSampleRate(prevHz, deviceID: targetDeviceID)) != nil {
+                        logs.append("[Watchdog] CoreAudio 장치(\(targetDeviceID)) 샘플레이트 원상복구 완료 (\(Int(prevHz)) Hz)")
                     } else {
                         failedHz = prevHz
-                        logs.append("[Watchdog 경고] CoreAudio 장치(\(entry.deviceID)) 샘플레이트 원상복구 실패 (\(Int(prevHz)) Hz)")
+                        logs.append("[Watchdog 경고] CoreAudio 장치(\(targetDeviceID)) 샘플레이트 원상복구 실패 (\(Int(prevHz)) Hz)")
                     }
                 }
                 if let prevFrames = entry.previousBufferFrames {
-                    if (try? AudioOptimizer.setIOBufferFrameSize(prevFrames, deviceID: entry.deviceID)) != nil {
-                        logs.append("[Watchdog] CoreAudio 장치(\(entry.deviceID)) 버퍼 크기 원상복구 완료 (\(prevFrames) Samples)")
+                    if (try? AudioOptimizer.setIOBufferFrameSize(prevFrames, deviceID: targetDeviceID)) != nil {
+                        logs.append("[Watchdog] CoreAudio 장치(\(targetDeviceID)) 버퍼 크기 원상복구 완료 (\(prevFrames) Samples)")
                     } else {
                         failedFrames = prevFrames
-                        logs.append("[Watchdog 경고] CoreAudio 장치(\(entry.deviceID)) 버퍼 크기 원상복구 실패 (\(prevFrames) Samples)")
+                        logs.append("[Watchdog 경고] CoreAudio 장치(\(targetDeviceID)) 버퍼 크기 원상복구 실패 (\(prevFrames) Samples)")
                     }
                 }
                 if failedHz != nil || failedFrames != nil {
                     remainingAudioDevices.append(AudioDeviceRestoreEntry(
-                        deviceID: entry.deviceID,
+                        deviceID: targetDeviceID,
+                        deviceUID: entry.deviceUID,
                         previousSampleRateHz: failedHz,
                         previousBufferFrames: failedFrames
                     ))
                 }
             }
         } else {
-            if let prevHz = journal.previousSampleRateHz {
-                if (try? AudioOptimizer.setNominalSampleRate(prevHz, deviceID: journal.previousAudioDeviceID)) != nil {
-                    logs.append("[Watchdog] CoreAudio 샘플레이트 원상복구 완료 (\(Int(prevHz)) Hz)")
-                } else {
-                    remainingLegacySampleRateHz = prevHz
-                    logs.append("[Watchdog 경고] CoreAudio 샘플레이트 원상복구 실패 (\(Int(prevHz)) Hz)")
+            let legacyDeviceConnected: Bool = {
+                guard let devID = journal.previousAudioDeviceID else { return true }
+                return AudioOptimizer.isDeviceConnected(devID)
+            }()
+            if !legacyDeviceConnected {
+                logs.append("[Watchdog] 분리된 이전 CoreAudio 장치(\(journal.previousAudioDeviceID ?? 0))는 복구 대상에서 정리했습니다.")
+            } else {
+                if let prevHz = journal.previousSampleRateHz {
+                    if (try? AudioOptimizer.setNominalSampleRate(prevHz, deviceID: journal.previousAudioDeviceID)) != nil {
+                        logs.append("[Watchdog] CoreAudio 샘플레이트 원상복구 완료 (\(Int(prevHz)) Hz)")
+                    } else {
+                        remainingLegacySampleRateHz = prevHz
+                        logs.append("[Watchdog 경고] CoreAudio 샘플레이트 원상복구 실패 (\(Int(prevHz)) Hz)")
+                    }
                 }
-            }
-            if let prevFrames = journal.previousBufferFrames {
-                if (try? AudioOptimizer.setIOBufferFrameSize(prevFrames, deviceID: journal.previousAudioDeviceID)) != nil {
-                    logs.append("[Watchdog] CoreAudio 버퍼 크기 원상복구 완료 (\(prevFrames) Samples)")
-                } else {
-                    remainingLegacyBufferFrames = prevFrames
-                    logs.append("[Watchdog 경고] CoreAudio 버퍼 크기 원상복구 실패 (\(prevFrames) Samples)")
+                if let prevFrames = journal.previousBufferFrames {
+                    if (try? AudioOptimizer.setIOBufferFrameSize(prevFrames, deviceID: journal.previousAudioDeviceID)) != nil {
+                        logs.append("[Watchdog] CoreAudio 버퍼 크기 원상복구 완료 (\(prevFrames) Samples)")
+                    } else {
+                        remainingLegacyBufferFrames = prevFrames
+                        logs.append("[Watchdog 경고] CoreAudio 버퍼 크기 원상복구 실패 (\(prevFrames) Samples)")
+                    }
                 }
             }
         }

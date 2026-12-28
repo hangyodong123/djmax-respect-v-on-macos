@@ -27,11 +27,15 @@ public struct LaneKeyPressEvent: Sendable, Equatable {
     public let lane: Int
     public let timestampSec: Double
     public let isDown: Bool
+    /// Physical macOS virtual key code (when available) so switch-chatter filtering only checks
+    /// the same physical key and never drops 5B alternating center keys (`F` / `J`) on Lane 3.
+    public let keyCode: UInt16?
 
-    public init(lane: Int, timestampSec: Double, isDown: Bool) {
+    public init(lane: Int, timestampSec: Double, isDown: Bool, keyCode: UInt16? = nil) {
         self.lane = lane
         self.timestampSec = timestampSec
         self.isDown = isDown
+        self.keyCode = keyCode
     }
 }
 
@@ -513,8 +517,8 @@ public enum SyncEstimator {
     /// Supported DJMAX in-game judgment timing bounds (`-100 ... +100`).
     public static let minInGameTiming: Int = -100
     public static let maxInGameTiming: Int = 100
-    /// Real DJMAX grade scoring weights (`100%, 90%, ..., 10%, 1%, BREAK`). `1%` & `BREAK` award 0 points toward RATE.
-    private static let gradePoints: [Double] = [1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.0, 0.0]
+    /// Real DJMAX grade scoring weights (`100%, 90%, ..., 10%, 1%, BREAK`).
+    private static let gradePoints: [Double] = [1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.01, 0.0]
 
     /// Matches key-down events against note arrival events per lane and computes full sync statistics.
     /// `fallbackZeroBiasAtTimingZeroMs` is the previously locked hardware capture bias at `판정 타이밍 조절 = 0`.
@@ -530,22 +534,25 @@ public enum SyncEstimator {
         matchWindowMs: Double = 135.0,
         chatterThresholdMs: Double = 25.0
     ) -> SyncAnalysisReport {
-        // 1. Filter key-downs & count chatter (< 25ms bounce after key-up on same lane)
-        var lastUpByLane: [Int: Double] = [:]
+        // 1. Filter key-downs & count chatter (< 25ms bounce after key-up on the SAME physical switch).
+        //    Using `keyCode` when available ensures 5B dual-center alternating hits (`F` -> `J` on Lane 3)
+        //    are never mistaken for single-switch bounce!
+        var lastUpBySwitch: [Int: Double] = [:]
         var keyDownsByLane: [Int: [Double]] = [:]
         var chatterCount = 0
         var totalKeyPresses = 0
 
         for ev in keyEvents.sorted(by: { $0.timestampSec < $1.timestampSec }) {
+            let switchKey = ev.keyCode.map { Int($0) } ?? (-1 - ev.lane)
             if ev.isDown {
-                if let lastUp = lastUpByLane[ev.lane], (ev.timestampSec - lastUp) * 1000.0 < chatterThresholdMs {
+                if let lastUp = lastUpBySwitch[switchKey], (ev.timestampSec - lastUp) * 1000.0 < chatterThresholdMs {
                     chatterCount += 1
                     continue
                 }
                 totalKeyPresses += 1
                 keyDownsByLane[ev.lane, default: []].append(ev.timestampSec)
             } else {
-                lastUpByLane[ev.lane] = ev.timestampSec
+                lastUpBySwitch[switchKey] = ev.timestampSec
             }
         }
 

@@ -178,10 +178,61 @@ public struct AudioOptimizer {
         var cfName: Unmanaged<CFString>?
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &cfName)
-        guard status == noErr, let unwrapped = cfName?.takeUnretainedValue() else {
+        guard status == noErr, let unwrapped = cfName?.takeRetainedValue() else {
             return nil
         }
         return unwrapped as String
+    }
+
+    /// Returns the persistent hardware UID (`kAudioDevicePropertyDeviceUID`) for an audio device,
+    /// stable across unplug/replug and macOS reboots (unlike transient numeric `AudioDeviceID`).
+    public static func deviceUID(for deviceID: AudioDeviceID) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfUID: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &cfUID)
+        guard status == noErr, let unwrapped = cfUID?.takeRetainedValue() else {
+            return nil
+        }
+        return unwrapped as String
+    }
+
+    /// Lists all currently connected CoreAudio device IDs.
+    public static func allConnectedDeviceIDs() -> [AudioDeviceID] {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize) == noErr,
+              dataSize >= MemoryLayout<AudioDeviceID>.size else {
+            return []
+        }
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var ids = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize, &ids) == noErr else {
+            return []
+        }
+        return ids
+    }
+
+    public static func isDeviceConnected(_ deviceID: AudioDeviceID) -> Bool {
+        allConnectedDeviceIDs().contains(deviceID)
+    }
+
+    /// Resolves a persistent CoreAudio device UID to its currently connected `AudioDeviceID`, or `nil` if disconnected.
+    public static func deviceID(forUID uid: String) -> AudioDeviceID? {
+        for id in allConnectedDeviceIDs() {
+            if deviceUID(for: id) == uid {
+                return id
+            }
+        }
+        return nil
     }
 
     private static func transportInfo(for deviceID: AudioDeviceID) -> (String, Bool) {

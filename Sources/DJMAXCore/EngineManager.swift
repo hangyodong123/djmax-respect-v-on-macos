@@ -319,64 +319,17 @@ public struct EngineManager {
             progress(EngineInstallProgress(phase: "저지연 엔진 다운로드 준비 중...", fraction: 0.08))
             var request = URLRequest(url: release.archiveURL)
             request.timeoutInterval = 1800
-            request.setValue("DJMAX-Mac-Launcher/0.1", forHTTPHeaderField: "User-Agent")
+            request.setValue("DJMAX-Mac-Launcher/0.2", forHTTPHeaderField: "User-Agent")
 
-            let (bytes, response) = try await URLSession.shared.bytes(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                throw EngineManagerError.downloadFailed("HTTP \(status) (\(release.archiveURL.absoluteString))")
-            }
-
-            let expectedBytes = http.expectedContentLength
             try? fm.removeItem(at: partFile)
-            fm.createFile(atPath: partFile.path, contents: nil)
-            let handle = try FileHandle(forWritingTo: partFile)
-            var hasher = SHA256()
-            var received: Int64 = 0
-            var buffer = Data()
-            buffer.reserveCapacity(256 * 1024)
-            var lastReportBytes: Int64 = 0
+            let received = try await downloadFileStreaming(
+                request: request,
+                destinationURL: partFile,
+                progress: progress
+            )
 
-            do {
-                for try await byte in bytes {
-                    buffer.append(byte)
-                    if buffer.count >= 256 * 1024 {
-                        handle.write(buffer)
-                        hasher.update(data: buffer)
-                        received += Int64(buffer.count)
-                        buffer.removeAll(keepingCapacity: true)
-                        if received - lastReportBytes >= 2 * 1024 * 1024 {
-                            lastReportBytes = received
-                            let recvMB = Double(received) / (1024.0 * 1024.0)
-                            if expectedBytes > 0 {
-                                let totalMB = Double(expectedBytes) / (1024.0 * 1024.0)
-                                let ratio = min(1.0, Double(received) / Double(expectedBytes))
-                                progress(EngineInstallProgress(
-                                    phase: String(format: "엔진 다운로드 중... %.0f / %.0f MB (%.0f%%)", recvMB, totalMB, ratio * 100.0),
-                                    fraction: 0.08 + ratio * 0.72
-                                ))
-                            } else {
-                                progress(EngineInstallProgress(
-                                    phase: String(format: "엔진 다운로드 중... %.0f MB", recvMB),
-                                    fraction: nil
-                                ))
-                            }
-                        }
-                    }
-                }
-                if !buffer.isEmpty {
-                    handle.write(buffer)
-                    hasher.update(data: buffer)
-                    received += Int64(buffer.count)
-                }
-                try handle.close()
-            } catch {
-                try? handle.close()
-                try? fm.removeItem(at: partFile)
-                throw EngineManagerError.downloadFailed(error.localizedDescription)
-            }
-
-            let actualSHA = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            progress(EngineInstallProgress(phase: "다운로드 파일 SHA-256 무결성 검증 중...", fraction: 0.82))
+            let actualSHA = try sha256Hex(of: partFile)
             if actualSHA != expectedSHA {
                 try? fm.removeItem(at: partFile)
                 throw EngineManagerError.checksumMismatch(expected: expectedSHA, actual: actualSHA)
@@ -494,6 +447,136 @@ public struct EngineManager {
             let components = entry.split(separator: "/")
             if components.contains("..") {
                 throw EngineManagerError.unsafeArchiveEntry(entry)
+            }
+        }
+    }
+
+    /// Native chunk-buffered file download via `URLSessionDownloadDelegate` (avoids per-byte AsyncBytes overhead).
+    private static func downloadFileStreaming(
+        request: URLRequest,
+        destinationURL: URL,
+        progress: @escaping @Sendable (EngineInstallProgress) -> Void
+    ) async throws -> Int64 {
+        try await withCheckedThrowingContinuation { continuation in
+            let delegate = StreamingFileDownloadDelegate(
+                destinationURL: destinationURL,
+                sourceURLString: request.url?.absoluteString ?? "",
+                progress: progress,
+                completion: { result in
+                    continuation.resume(with: result)
+                }
+            )
+            let cfg = URLSessionConfiguration.default
+            cfg.timeoutIntervalForRequest = 60
+            cfg.timeoutIntervalForResource = 1800
+            let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+            let task = session.downloadTask(with: request)
+            task.resume()
+            session.finishTasksAndInvalidate()
+        }
+    }
+
+    private final class StreamingFileDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        private let destinationURL: URL
+        private let sourceURLString: String
+        private let progress: @Sendable (EngineInstallProgress) -> Void
+        private let lock = NSLock()
+        private var completion: ((Result<Int64, Error>) -> Void)?
+        private var lastReportedBytes: Int64 = 0
+        private var downloadedBytes: Int64 = 0
+        private var moveError: Error?
+
+        init(
+            destinationURL: URL,
+            sourceURLString: String,
+            progress: @escaping @Sendable (EngineInstallProgress) -> Void,
+            completion: @escaping (Result<Int64, Error>) -> Void
+        ) {
+            self.destinationURL = destinationURL
+            self.sourceURLString = sourceURLString
+            self.progress = progress
+            self.completion = completion
+        }
+
+        private func finishOnce(_ result: Result<Int64, Error>) {
+            let cb: ((Result<Int64, Error>) -> Void)? = lock.withLock {
+                let c = self.completion
+                self.completion = nil
+                return c
+            }
+            cb?(result)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didWriteData bytesWritten: Int64,
+            totalBytesWritten: Int64,
+            totalBytesExpectedToWrite: Int64
+        ) {
+            let shouldReport: Bool = lock.withLock {
+                self.downloadedBytes = totalBytesWritten
+                if totalBytesWritten - self.lastReportedBytes >= 2 * 1024 * 1024 {
+                    self.lastReportedBytes = totalBytesWritten
+                    return true
+                }
+                return false
+            }
+            guard shouldReport else { return }
+            let recvMB = Double(totalBytesWritten) / (1024.0 * 1024.0)
+            if totalBytesExpectedToWrite > 0 {
+                let totalMB = Double(totalBytesExpectedToWrite) / (1024.0 * 1024.0)
+                let ratio = min(1.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+                progress(EngineInstallProgress(
+                    phase: String(format: "엔진 다운로드 중... %.0f / %.0f MB (%.0f%%)", recvMB, totalMB, ratio * 100.0),
+                    fraction: 0.08 + ratio * 0.72
+                ))
+            } else {
+                progress(EngineInstallProgress(
+                    phase: String(format: "엔진 다운로드 중... %.0f MB", recvMB),
+                    fraction: nil
+                ))
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didFinishDownloadingTo location: URL
+        ) {
+            if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                lock.withLock {
+                    self.moveError = EngineManagerError.downloadFailed("HTTP \(http.statusCode) (\(sourceURLString))")
+                }
+                return
+            }
+            let fm = FileManager.default
+            do {
+                try? fm.removeItem(at: destinationURL)
+                try fm.moveItem(at: location, to: destinationURL)
+                let attrs = try fm.attributesOfItem(atPath: destinationURL.path)
+                let finalSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                lock.withLock {
+                    if finalSize > 0 { self.downloadedBytes = finalSize }
+                }
+            } catch {
+                lock.withLock { self.moveError = error }
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let (err, bytes): (Error?, Int64) = lock.withLock {
+                (error ?? self.moveError, self.downloadedBytes)
+            }
+            if let err {
+                try? FileManager.default.removeItem(at: destinationURL)
+                if err is EngineManagerError {
+                    finishOnce(.failure(err))
+                } else {
+                    finishOnce(.failure(EngineManagerError.downloadFailed(err.localizedDescription)))
+                }
+            } else {
+                finishOnce(.success(bytes))
             }
         }
     }

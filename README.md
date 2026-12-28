@@ -52,7 +52,7 @@ Apple Silicon(M1~M4) 맥북에서 [DJMAX RESPECT V](https://store.steampowered.c
 
 **지원 환경**: Apple Silicon Mac (M1~M4), macOS 14.0+, 정품 Steam DJMAX RESPECT V
 
-1. [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest)에서 **DJMAX-Launcher-v0.2.4.dmg**를 내려받아 **Applications** 폴더로 옮깁니다.
+1. [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest)에서 **DJMAX-Launcher-v0.2.5.dmg**를 내려받아 **Applications** 폴더로 옮깁니다.
 2. 앱을 열고 화면 순서대로 클릭합니다.
    - **원클릭 엔진 설치** → **원클릭 Steam 설치** → **Steam 열기**로 게임 설치 → **DJMAX RESPECT V 실행**
 3. 내장 SSD 용량이 부족하면 런처의 **저장 폴더 변경 (외장 SSD)...** 버튼으로 게임 폴더만 외장 SSD에 연결할 수 있습니다.

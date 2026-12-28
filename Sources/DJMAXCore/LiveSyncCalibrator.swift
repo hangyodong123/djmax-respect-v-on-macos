@@ -46,6 +46,8 @@ public struct CapturedGameSnapshot: @unchecked Sendable {
     public let windowWidth: Int
     public let windowHeight: Int
     public let ownerPID: pid_t
+    public let displayName: String?
+    public let displayRefreshHz: Int?
 }
 
 /// Manages macOS permission checks, one-click DJMAX window snapshots, automatic gear detection,
@@ -239,12 +241,17 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         cfg.height = dims.height
         let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
         let rawTitle = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostDisplay = await MainActor.run {
+            HardwareDetector.displayInfo(forWindowFrameCG: window.frame)
+        }
         return CapturedGameSnapshot(
             image: img,
             windowTitle: rawTitle.isEmpty ? "DJMAX RESPECT V" : rawTitle,
             windowWidth: Int(window.frame.width),
             windowHeight: Int(window.frame.height),
-            ownerPID: window.owningApplication?.processID ?? 0
+            ownerPID: window.owningApplication?.processID ?? 0,
+            displayName: hostDisplay?.name,
+            displayRefreshHz: hostDisplay?.maxRefreshHz
         )
     }
 
@@ -531,6 +538,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     public func start(
         layout: GearLayoutConfig,
         enableVisionOCR: Bool = true,
+        onGameWindowContext: (@Sendable (_ displayName: String?, _ displayRefreshHz: Int?, _ windowAspect: Double) -> Void)? = nil,
         onStreamError: (@Sendable (String) -> Void)? = nil,
         onTelemetry: @escaping @Sendable (LiveSyncTelemetry) -> Void
     ) async throws {
@@ -556,6 +564,12 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         let window = try await Self.findDJMAXWindow()
         guard isGenerationCurrent(myGen) else { return }
         let ownerPID = window.owningApplication?.processID ?? 0
+        let windowAspect = Double(window.frame.width) / max(1.0, Double(window.frame.height))
+        let hostDisplay = await MainActor.run {
+            HardwareDetector.displayInfo(forWindowFrameCG: window.frame)
+        }
+        guard isGenerationCurrent(myGen) else { return }
+        onGameWindowContext?(hostDisplay?.name, hostDisplay?.maxRefreshHz, windowAspect)
 
         let keyMap = layout.effectiveKeyCodeToLaneMap
 
@@ -981,7 +995,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 recordedKeyDownCount += 1
                 lastKeyActivitySec = max(lastKeyActivitySec, tsSec)
             }
-            keyEvents.append(LaneKeyPressEvent(lane: lane, timestampSec: tsSec, isDown: isDown))
+            keyEvents.append(LaneKeyPressEvent(lane: lane, timestampSec: tsSec, isDown: isDown, keyCode: keyCode))
         }
     }
 

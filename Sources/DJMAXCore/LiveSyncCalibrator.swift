@@ -183,6 +183,22 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         return (rawW, capH)
     }
 
+    /// Detects mid-session window resizes or aspect changes that invalidate normalized gear coordinates and pixel scroll speed.
+    public static func hasSignificantFrameResize(
+        initialWidth: Int,
+        initialHeight: Int,
+        currentWidth: Int,
+        currentHeight: Int
+    ) -> Bool {
+        guard initialWidth > 0, initialHeight > 0, currentWidth > 0, currentHeight > 0 else { return false }
+        if abs(currentWidth - initialWidth) >= 16 || abs(currentHeight - initialHeight) >= 16 {
+            return true
+        }
+        let initAspect = Double(initialWidth) / Double(initialHeight)
+        let curAspect = Double(currentWidth) / Double(currentHeight)
+        return abs(curAspect - initAspect) / max(0.1, initAspect) >= 0.02
+    }
+
     /// Distinguishes Left Shift (`keyCode == 56`, `NX_DEVICELSHIFTKEYMASK = 0x2`) from Right Shift
     /// (`keyCode == 60`, `NX_DEVICERSHIFTKEYMASK = 0x4`) so releasing one Shift while holding the other
     /// reports an accurate `isDown == false` release edge.
@@ -470,6 +486,10 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var sessionStartHostSec: Double = 0
     private var framesProcessed = 0
     private var lastCapturedHeight: Int = 720
+    private var initialContentWidth: Int = 0
+    private var initialContentHeight: Int = 0
+    private var initialBufferWidth: Int = 0
+    private var initialBufferHeight: Int = 0
     private var lastScrollSpeed: Double?
     private var lastVisionScanSec: Double = 0
     private var lastVisionLabelSec: Double = -10
@@ -537,7 +557,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         guard isGenerationCurrent(myGen) else { return }
         let ownerPID = window.owningApplication?.processID ?? 0
 
-        let keyMap = Dictionary(uniqueKeysWithValues: layout.laneKeyCodes.enumerated().map { ($1, $0) })
+        let keyMap = layout.effectiveKeyCodeToLaneMap
 
         keyLock.withLock {
             self.targetPID = ownerPID
@@ -557,6 +577,10 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             self.observedFastCount = 0
             self.observedSlowCount = 0
             self.framesProcessed = 0
+            self.initialContentWidth = 0
+            self.initialContentHeight = 0
+            self.initialBufferWidth = 0
+            self.initialBufferHeight = 0
             self.lastScrollSpeed = nil
             self.lastVisionScanSec = 0
             self.lastVisionLabelSec = -10
@@ -1109,11 +1133,73 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
         let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
         guard let base = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else { return }
 
+        let contentSize: (Int, Int) = {
+            if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+               let dict = attachments.first,
+               let rectDict = dict[.contentRect] as? NSDictionary,
+               let rect = CGRect(dictionaryRepresentation: rectDict),
+               rect.width > 10 && rect.height > 10 {
+                return (Int(rect.width.rounded()), Int(rect.height.rounded()))
+            }
+            return (w, h)
+        }()
+
+        var resizeAbortCallback: (@Sendable (String) -> Void)?
+        var resizeStoppedStream: SCStream?
+        var resizeStoppedGen: UInt64 = 0
+
         stateLock.lock()
         guard self.stream === stream, isRunningSession, let activeTracker = self.tracker else {
             stateLock.unlock()
             return
         }
+        if self.initialBufferWidth == 0 {
+            self.initialBufferWidth = w
+            self.initialBufferHeight = h
+            self.initialContentWidth = contentSize.0
+            self.initialContentHeight = contentSize.1
+        } else if Self.hasSignificantFrameResize(
+            initialWidth: self.initialBufferWidth,
+            initialHeight: self.initialBufferHeight,
+            currentWidth: w,
+            currentHeight: h
+        ) || Self.hasSignificantFrameResize(
+            initialWidth: self.initialContentWidth,
+            initialHeight: self.initialContentHeight,
+            currentWidth: contentSize.0,
+            currentHeight: contentSize.1
+        ) {
+            resizeStoppedGen = self.sessionGeneration
+            self.sessionGeneration &+= 1
+            self.isRunningSession = false
+            resizeStoppedStream = self.stream
+            self.stream = nil
+            resizeAbortCallback = self.onStreamError
+            self.onStreamError = nil
+            self.onTelemetry = nil
+            stateLock.unlock()
+
+            stopTelemetryTimer()
+            keyLock.withLock {
+                if self.eventTapGeneration == resizeStoppedGen {
+                    self.isKeySessionActive = false
+                }
+            }
+            stopKeyEventTap(expectedGeneration: resizeStoppedGen)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let isIdle: Bool = self.stateLock.withLock { !self.isRunningSession }
+                if isIdle {
+                    self.stopFocusObserver()
+                }
+            }
+            if let stoppedStream = resizeStoppedStream {
+                Task { try? await stoppedStream.stopCapture() }
+            }
+            resizeAbortCallback?("측정 중 게임 창 크기가 변경되어 측정을 중단했습니다. 창 크기를 고정한 뒤 다시 시작해 주세요.")
+            return
+        }
+
         let currentGen = self.sessionGeneration
         let currentLayout = self.layout
         self.lastCapturedHeight = h

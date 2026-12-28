@@ -68,11 +68,19 @@ public enum SyncButtonMode: String, Codable, CaseIterable, Sendable, Identifiabl
             // D(2), F(3), J(38), K(40)
             return [2, 3, 38, 40]
         case .fiveB:
-            // D(2), F(3), Space(49), J(38), K(40)
-            return [2, 3, 49, 38, 40]
+            // S(1), D(2), F(3), K(40), L(37) — with optional secondary center key J(38) on Lane 3
+            return [1, 2, 3, 40, 37]
         case .sixB, .eightB:
             // S(1), D(2), F(3), J(38), K(40), L(37)
             return [1, 2, 3, 38, 40, 37]
+        }
+    }
+
+    /// Optional secondary key bound to the shared center lane (Lane 3) in 5B mode (`J` = keyCode 38).
+    public var defaultSecondaryCenterKeyCode: UInt16? {
+        switch self {
+        case .fiveB: return 38 // J
+        default: return nil
         }
     }
 
@@ -114,6 +122,8 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
     public var judgmentLineY: Double
     /// Mapped macOS virtual key codes per lane (`count == buttonMode.laneCount`).
     public var laneKeyCodes: [UInt16]
+    /// Optional secondary key code for the shared center lane (Lane 3 / index 2) in 5B mode (e.g., `F` + `J`).
+    public var secondaryCenterKeyCode: UInt16?
     /// Locked capture-to-game zero-point bias (ms) learned from FAST/SLOW ML calibration or manual reference lock.
     /// Shared across audio devices on this Mac/gear skin so ScreenCaptureKit pipeline lag is permanently canceled.
     public var calibratedCaptureZeroBiasMs: Double?
@@ -131,6 +141,7 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         gearTop: Double = 0.05,
         judgmentLineY: Double = 0.725,
         laneKeyCodes: [UInt16]? = nil,
+        secondaryCenterKeyCode: UInt16? = nil,
         calibratedCaptureZeroBiasMs: Double? = nil,
         calibratedJudgmentLineY: Double? = nil,
         isConfigured: Bool? = nil,
@@ -141,7 +152,15 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         self.gearRight = gearRight
         self.gearTop = gearTop
         self.judgmentLineY = judgmentLineY
-        self.laneKeyCodes = laneKeyCodes ?? buttonMode.defaultKeyCodes
+        let resolvedKeys = laneKeyCodes ?? buttonMode.defaultKeyCodes
+        self.laneKeyCodes = resolvedKeys
+        if let explicitAlt = secondaryCenterKeyCode {
+            self.secondaryCenterKeyCode = explicitAlt
+        } else if laneKeyCodes == nil {
+            self.secondaryCenterKeyCode = buttonMode.defaultSecondaryCenterKeyCode
+        } else {
+            self.secondaryCenterKeyCode = nil
+        }
         self.calibratedCaptureZeroBiasMs = calibratedCaptureZeroBiasMs
         self.calibratedJudgmentLineY = calibratedJudgmentLineY
         self.isConfigured = isConfigured
@@ -152,13 +171,29 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         judgmentWindow ?? .normal
     }
 
+    /// Complete keyCode -> laneIndex map, including the optional 5B secondary center key (Lane 3 / index 2).
+    public var effectiveKeyCodeToLaneMap: [UInt16: Int] {
+        var map: [UInt16: Int] = [:]
+        for (idx, code) in laneKeyCodes.enumerated() {
+            map[code] = idx
+        }
+        if buttonMode == .fiveB, let alt = secondaryCenterKeyCode, map[alt] == nil, laneKeyCodes.count >= 3 {
+            map[alt] = 2
+        }
+        return map
+    }
+
     public var hasBeenConfigured: Bool {
         if let isConfigured { return isConfigured }
         return calibratedCaptureZeroBiasMs != nil || abs(gearLeft - 0.31) > 0.005 || abs(gearRight - 0.69) > 0.005
     }
 
     public var isValid: Bool {
-        gearLeft >= 0.0
+        let altKeyValid: Bool = {
+            guard buttonMode == .fiveB, let alt = secondaryCenterKeyCode else { return true }
+            return !laneKeyCodes.contains(alt)
+        }()
+        return gearLeft >= 0.0
             && gearRight <= 1.0
             && gearRight > gearLeft + 0.08
             && gearTop >= 0.0
@@ -167,6 +202,7 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
             && judgmentLineY <= 0.96
             && laneKeyCodes.count == buttonMode.laneCount
             && Set(laneKeyCodes).count == laneKeyCodes.count
+            && altKeyValid
     }
 }
 

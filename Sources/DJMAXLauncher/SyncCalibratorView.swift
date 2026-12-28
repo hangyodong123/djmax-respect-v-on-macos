@@ -64,6 +64,7 @@ final class SyncCalibratorViewModel: ObservableObject {
     @Published var statusMessage: String?
     @Published var errorMessage: String?
     @Published var listeningLaneIndex: Int?
+    @Published var isListeningForSecondaryCenterKey: Bool = false
 
     @Published var hardware: HardwareProfile
     @Published var audioTelemetry: AudioDeviceTelemetry?
@@ -248,6 +249,7 @@ final class SyncCalibratorViewModel: ObservableObject {
         stopListeningForLaneKey()
         layout.buttonMode = mode
         layout.laneKeyCodes = mode.defaultKeyCodes
+        layout.secondaryCenterKeyCode = mode.defaultSecondaryCenterKeyCode
         lastReport = nil
         saveLayout()
     }
@@ -278,9 +280,52 @@ final class SyncCalibratorViewModel: ObservableObject {
                 if let duplicateIdx = self.layout.laneKeyCodes.firstIndex(of: event.keyCode), duplicateIdx != targetLane {
                     self.layout.laneKeyCodes[duplicateIdx] = previousCode
                 }
+                if self.layout.secondaryCenterKeyCode == event.keyCode {
+                    self.layout.secondaryCenterKeyCode = previousCode
+                }
                 self.layout.laneKeyCodes[targetLane] = event.keyCode
                 self.saveLayout()
             }
+            self.stopListeningForLaneKey()
+            return nil
+        }
+    }
+
+    func beginListeningForSecondaryCenterKey() {
+        guard !isBusyMeasuring, layout.buttonMode == .fiveB else { return }
+        stopListeningForLaneKey()
+        isListeningForSecondaryCenterKey = true
+        keyCaptureMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            guard let self, self.isListeningForSecondaryCenterKey else { return event }
+            if self.isBusyMeasuring {
+                self.stopListeningForLaneKey()
+                return event
+            }
+            if event.type == .keyDown && event.keyCode == 53 { // Esc cancels
+                self.stopListeningForLaneKey()
+                return nil
+            }
+            if event.type == .keyDown && event.keyCode == 51 { // Backspace clears secondary key
+                self.layout.secondaryCenterKeyCode = nil
+                self.saveLayout()
+                self.stopListeningForLaneKey()
+                return nil
+            }
+            if event.type == .flagsChanged && event.keyCode != 56 && event.keyCode != 60 {
+                return event
+            }
+            if let duplicateIdx = self.layout.laneKeyCodes.firstIndex(of: event.keyCode) {
+                if let prevAlt = self.layout.secondaryCenterKeyCode {
+                    self.layout.laneKeyCodes[duplicateIdx] = prevAlt
+                } else {
+                    self.errorMessage = "이미 L\(duplicateIdx + 1)에 지정된 키입니다. 다른 키를 눌러 주세요."
+                    self.stopListeningForLaneKey()
+                    return nil
+                }
+            }
+            self.layout.secondaryCenterKeyCode = event.keyCode
+            self.errorMessage = nil
+            self.saveLayout()
             self.stopListeningForLaneKey()
             return nil
         }
@@ -292,6 +337,7 @@ final class SyncCalibratorViewModel: ObservableObject {
             keyCaptureMonitor = nil
         }
         listeningLaneIndex = nil
+        isListeningForSecondaryCenterKey = false
     }
 
     func captureSnapshot() {
@@ -345,6 +391,7 @@ final class SyncCalibratorViewModel: ObservableObject {
     func applyFourBKeyPreset(_ keyCodes: [UInt16], label: String) {
         layout.buttonMode = .fourB
         layout.laneKeyCodes = keyCodes
+        layout.secondaryCenterKeyCode = nil
         layout.isConfigured = true
         saveLayout()
         statusMessage = "4B 레인 키를 '\(label)' 배열로 변경했습니다."
@@ -1783,7 +1830,13 @@ struct SyncCalibratorView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     ForEach(0..<vm.layout.buttonMode.laneCount, id: \.self) { lane in
-                        let keyName = lane < vm.layout.laneKeyCodes.count ? MacKeyCodeMapper.label(for: vm.layout.laneKeyCodes[lane]) : "L\(lane + 1)"
+                        let baseKeyName = lane < vm.layout.laneKeyCodes.count ? MacKeyCodeMapper.label(for: vm.layout.laneKeyCodes[lane]) : "L\(lane + 1)"
+                        let keyName: String = {
+                            if vm.layout.buttonMode == .fiveB && lane == 2, let alt = vm.layout.secondaryCenterKeyCode {
+                                return "\(baseKeyName)/\(MacKeyCodeMapper.label(for: alt))"
+                            }
+                            return baseKeyName
+                        }()
                         if let m = r.perLaneMeanMs[lane] {
                             let cnt = r.perLaneMatchCounts[lane] ?? 0
                             Text(String(format: "%@: %+.1fms (%d)", keyName, m + timingCorrectionShift, cnt))
@@ -1957,6 +2010,25 @@ struct SyncCalibratorView: View {
                     }
                     .controlSize(.small)
                     .disabled(vm.isBusyMeasuring)
+                } else if vm.layout.buttonMode == .fiveB {
+                    let altLabel = vm.layout.secondaryCenterKeyCode.map { MacKeyCodeMapper.label(for: $0) } ?? "없음"
+                    Button {
+                        vm.beginListeningForSecondaryCenterKey()
+                    } label: {
+                        Text(vm.isListeningForSecondaryCenterKey ? "키 입력..." : "L3 보조: \(altLabel)")
+                            .font(.caption.monospaced().weight(.semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(vm.isListeningForSecondaryCenterKey ? Color.orange.opacity(0.25) : Color.accentColor.opacity(0.12))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(vm.isListeningForSecondaryCenterKey ? Color.orange : Color.accentColor.opacity(0.4), lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.isBusyMeasuring)
+                    .help("5B 가운데 3번 레인을 두 키(예: F/J)로 나눠 칠 때 보조 키를 지정합니다. Backspace로 해제할 수 있습니다.")
                 }
                 Spacer()
                 Button("게임 화면 스냅샷 가져오기") {
@@ -1968,6 +2040,12 @@ struct SyncCalibratorView: View {
                     vm.autoDetectGearBounds()
                 }
                 .disabled(vm.snapshot == nil || vm.isBusyMeasuring)
+            }
+
+            if vm.layout.buttonMode == .eightB {
+                Text("8B는 메인 6레인 일반 노트로 영점을 측정합니다 (좌/우 트리거도 동일한 판정 타이밍을 공유하므로 제외).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             // Interactive Visual Preview with Gear Overlay + Judgment Line

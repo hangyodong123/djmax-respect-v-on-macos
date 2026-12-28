@@ -1130,4 +1130,33 @@ struct DJMAXCoreTests {
         #expect(bimodalReport.matchedSlowLabelHits >= 60)
         #expect(bimodalReport.zeroBiasLockedFromLabels == true)
     }
+
+    @Test("v0.2.4 improvements: 5B dual center key mapping, 8B 6-column alignment, and mid-capture window resize guard")
+    func testFiveBDualCenterKeyAndWindowResizeGuard() {
+        // 1. 5B default binds S(1), D(2), F(3), K(40), L(37) + secondary center key J(38) both mapped to Lane 3 (index 2)
+        let fiveB = GearLayoutConfig(buttonMode: .fiveB)
+        #expect(fiveB.isValid)
+        #expect(fiveB.secondaryCenterKeyCode == 38)
+        let fiveBMap = fiveB.effectiveKeyCodeToLaneMap
+        #expect(fiveBMap[3] == 2)  // F -> Lane 3
+        #expect(fiveBMap[38] == 2) // J -> Lane 3
+        #expect(fiveBMap.count == 6)
+
+        // Duplicate secondary center key colliding with an existing lane fails validation
+        var badFiveB = fiveB
+        badFiveB.secondaryCenterKeyCode = 3 // collides with F on Lane 3
+        #expect(!badFiveB.isValid)
+
+        // 2. 8B cleanly maps the 6 visual main columns (S D F J K L) with no secondary key
+        let eightB = GearLayoutConfig(buttonMode: .eightB)
+        #expect(eightB.isValid)
+        #expect(eightB.buttonMode.laneCount == 6)
+        #expect(eightB.effectiveKeyCodeToLaneMap.count == 6)
+
+        // 3. Mid-capture window resize / aspect change guard
+        #expect(!LiveSyncCalibrator.hasSignificantFrameResize(initialWidth: 1280, initialHeight: 720, currentWidth: 1280, currentHeight: 720))
+        #expect(!LiveSyncCalibrator.hasSignificantFrameResize(initialWidth: 1280, initialHeight: 720, currentWidth: 1284, currentHeight: 720))
+        #expect(LiveSyncCalibrator.hasSignificantFrameResize(initialWidth: 1280, initialHeight: 720, currentWidth: 1024, currentHeight: 720))
+        #expect(LiveSyncCalibrator.hasSignificantFrameResize(initialWidth: 1280, initialHeight: 720, currentWidth: 1280, currentHeight: 600))
+    }
 }

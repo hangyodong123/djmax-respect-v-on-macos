@@ -21,6 +21,7 @@ final class LauncherViewModel: ObservableObject {
     @Published var consoleLogs: [String] = []
     private var activeActivityToken: NSObjectProtocol?
     private var powerStateObserver: NSObjectProtocol?
+    private var screenParamObserver: NSObjectProtocol?
     private var audioDeviceObserver: AudioOutputDeviceObserver?
     private var appActivationObserver: NSObjectProtocol?
 
@@ -56,6 +57,27 @@ final class LauncherViewModel: ObservableObject {
                 self.appendLog(self.hardware.isLowPowerMode
                     ? "[전원] macOS 저전력 모드 감지됨 -> 자동 최적 모드 60Hz · 128 Samples로 조정"
                     : "[전원] macOS 저전력 모드 해제됨 -> 자동 최적 모드 \(hzLabel) · \(self.config.latencyPreset.audioPeriodFrames) Samples로 복귀")
+            }
+        }
+
+        screenParamObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let updated = HardwareDetector.detectCurrentMac()
+                guard updated.displayName != self.hardware.displayName
+                    || updated.displayMaxRefreshHz != self.hardware.displayMaxRefreshHz else {
+                    return
+                }
+                self.hardware = updated
+                if self.config.playMode == .autoOptimal {
+                    self.config.applyPlayMode(.autoOptimal, hardware: updated)
+                    self.saveConfig()
+                }
+                self.appendLog("[화면 변경] 디스플레이 감지: \(updated.displayName) (\(updated.displayMaxRefreshHz)Hz)")
             }
         }
 

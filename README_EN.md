@@ -113,16 +113,19 @@ Frame cap and Judgment Timing vary depending on your display refresh rate and au
 
 ## Precision Sync Calibrator
 
-Switching from MacBook built-in speakers (`18ms`) to wired earphones (`4ms`) or an external monitor shifts audio and display timing enough to throw off your previous Judgment Timing. Click **Sync Calibrator** in the launcher header to measure exact per-note `ms` timing error and `FAST`/`SLOW` ratios in the background (zero overlay, keeping `Direct` scanout intact).
+Switching from MacBook built-in speakers (`18ms`) to wired earphones (`4ms`) or an external monitor shifts audio and display timing enough to throw off your previous Judgment Timing. Click **Sync Calibrator** in the launcher header to measure exact per-note `ms` timing error in the background (zero overlay, keeping `Direct` scanout intact).
 
-| 1. Grant Permissions (One-Time) | 2. Auto-Detect Gear, Line & Keys | 3. 3-Song Report & Save |
+> [!NOTE]
+> The 2-step boundary zero-point calibration and Auto-Center convergence workflow is inspired by [DmJudge](https://github.com/rne123/DmJudge), implemented natively for macOS (Swift / `ScreenCaptureKit` / `CGEventTap`) with permission from the original author.
+
+| 1. Grant Permissions (One-Time) | 2. Auto-Detect Gear, Line & Keys | 3. Auto-Center (`<= 1ms` Convergence) |
 |---|---|---|
-| ![Permission Setup Gate](docs/img/sync-calibrator-permissions.png) | ![Gear and Judgment Line Auto-Detect](docs/img/sync-calibrator-gear.jpg) | ![Precision Sync Analysis Report](docs/img/sync-calibrator-result.png) |
+| ![Permission Setup Gate](docs/img/sync-calibrator-permissions.png) | ![Gear and Judgment Line Auto-Detect](docs/img/sync-calibrator-gear.jpg) | ![Auto-Center Convergence Report](docs/img/sync-calibrator-result.png) |
 
 1. Grant macOS `Screen Recording` and `Input Monitoring` permissions once and reopen the launcher.
 2. Select your button mode and lane keys (e.g. `DFJK` / `DFKL`), then click **Capture Game Snapshot → Auto-Detect Gear & Judgment Line** on a gameplay screen (one-time setup).
-3. Match **Current DJMAX Timing** to your in-game value, click **Start Precision Calibration**, play **3 different songs back-to-back**, and click **Stop & Analyze** (enable in-game `FAST/SLOW` display).
-4. Save the recommended value to your device profile. Switching between speakers, earphones, DACs, and monitors automatically converts the hardware audio latency delta (`1ms` per step).
+3. **Step 1 — One-Time Baseline (`B₀`) Calibration**: Enable in-game `FAST/SLOW`, pick an easy chart (`SC 5` or below / `MX 12` or below), and play 1 song intentionally fast (`20+ FAST`) followed by 1 song intentionally slow (`20+ SLOW`) in one session to lock the exact hardware capture offset.
+4. **Step 2 — Auto-Center**: Turn in-game `FAST/SLOW` OFF, play 1 to 3 comfortable charts, apply the recommended timing in-game, and click the one-click round sync button until you converge within `1ms`. Saved device profiles automatically convert hardware audio latency deltas (`1ms` per step) when switching outputs.
 
 ---
 
@@ -195,9 +198,10 @@ Open an [Issue](https://github.com/hangyodong123/djmax-respect-v-on-macos/issues
 
 ---
 
-## License & Disclaimer
+## License, References & Disclaimer
 
 - Launcher UI, host optimizer, CLI (`Sources/`, `Tests/`): **MIT License** ([LICENSE](LICENSE))
 - Wine patches and `MacCoreASIO` driver (`scripts/patches/`, `driver/maccoreasio/`): **LGPL-2.1-or-later** ([LICENSE-LGPL-2.1](LICENSE-LGPL-2.1))
+- Sync Calibrator Reference: [DmJudge](https://github.com/rne123/DmJudge) (2-step boundary calibration and Auto-Center workflow inspired by DmJudge, natively implemented for macOS with permission from the original author)
 - All rights to *DJMAX RESPECT V* game content and assets belong to NEOWIZ and Rocky Studio.
 - This is an unofficial open-source project unaffiliated with NEOWIZ, Rocky Studio, CodeWeavers, Valve, or Steinberg. All product names and trademarks belong to their respective owners.

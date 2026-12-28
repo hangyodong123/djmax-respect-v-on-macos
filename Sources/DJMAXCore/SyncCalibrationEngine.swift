@@ -1,3 +1,4 @@
+// Two-step boundary zero-point calibration & Auto-Center workflow inspired by DmJudge (https://github.com/rne123/DmJudge).
 import Foundation
 
 /// A confirmed note arrival time predicted at the exact judgment line Y coordinate via linear track regression.
@@ -86,7 +87,19 @@ public enum SyncConfidenceLevel: String, Sendable, Equatable {
     }
 }
 
+public enum SyncSessionMode: String, Sendable, Equatable {
+    case calibrateBaseline
+    case autoCenter
+}
+
+public struct ZeroBiasMLResult: Sendable, Equatable {
+    public let biasMs: Double
+    public let ciHalfWidthMs: Double
+    public let fittedRecall: Double
+}
+
 public struct SyncAnalysisReport: Sendable, Equatable {
+    public let sessionMode: SyncSessionMode
     public let matchedNotes: Int
     public let detectedArrivals: Int
     public let totalKeyPresses: Int
@@ -103,11 +116,13 @@ public struct SyncAnalysisReport: Sendable, Equatable {
     /// Hardware-only capture zero-bias normalized to `판정 타이밍 조절 = 0` (`captureZeroBiasMs - currentInGameTiming`),
     /// invariant across changes to in-game judgment timing so re-testing at the new setting stays centered at 0ms.
     public let captureZeroBiasAtTimingZeroMs: Double
+    /// 95% confidence interval half-width (ms) of the ML boundary calibration when solved from FAST/SLOW labels.
+    public let zeroBiasCIHalfWidthMs: Double?
     /// Whether `captureZeroBiasMs` was freshly locked from real in-game FAST/SLOW labels in this session.
     public let zeroBiasLockedFromLabels: Bool
     /// Whether `captureZeroBiasMs` is calibrated (either freshly from FAST/SLOW labels or from a previously locked baseline).
     public let hasCalibratedZeroBias: Bool
-    /// Final game-aligned mean error in ms (`rawTrimmedMeanErrorMs + captureZeroBiasMs`). Negative = FAST, Positive = SLOW.
+    /// Final game-aligned 10%-trimmed mean error in ms (`rawTrimmedMeanErrorMs + captureZeroBiasMs`). Negative = FAST, Positive = SLOW.
     public let effectiveMeanErrorMs: Double
     /// Standard deviation of timing error (ms).
     public let jitterSDMs: Double
@@ -448,10 +463,11 @@ public enum SyncEstimator {
         arrivals: [NoteArrivalEvent],
         keyEvents: [LaneKeyPressEvent],
         gameLabels: [GameJudgmentLabelEvent] = [],
+        mode: SyncSessionMode = .autoCenter,
         currentInGameTiming: Int,
         fallbackZeroBiasAtTimingZeroMs: Double? = nil,
         expectedLaneCount: Int? = nil,
-        matchWindowMs: Double = 130.0,
+        matchWindowMs: Double = 135.0,
         chatterThresholdMs: Double = 25.0
     ) -> SyncAnalysisReport {
         // 1. Filter key-downs & count chatter (< 25ms bounce after key-up on same lane)
@@ -514,7 +530,9 @@ public enum SyncEstimator {
         if rawHits.count >= 10 {
             let coarseSorted = rawHits.map(\.rawErrorMs).sorted()
             let coarseCenter = percentile(coarseSorted, 0.5)
-            let centeredWindow = min(matchWindowMs, 90.0)
+            // In baseline calibration mode, players intentionally play early (-45..-75ms) and late (+45..+75ms),
+            // so keep a wide ±110ms centered window to preserve every intentional FAST/SLOW boundary hit.
+            let centeredWindow = (mode == .calibrateBaseline) ? min(matchWindowMs, 110.0) : min(matchWindowMs, 90.0)
             let refined = pairHits(centerMs: coarseCenter, windowMs: centeredWindow)
             if refined.count >= Int(Double(rawHits.count) * 0.7) {
                 rawHits = refined
@@ -563,6 +581,7 @@ public enum SyncEstimator {
 
         guard !hits.isEmpty else {
             return SyncAnalysisReport(
+                sessionMode: mode,
                 matchedNotes: 0,
                 detectedArrivals: arrivals.count,
                 totalKeyPresses: totalKeyPresses,
@@ -573,6 +592,7 @@ public enum SyncEstimator {
                 rawTrimmedMeanErrorMs: 0,
                 captureZeroBiasMs: fallbackZeroBiasAtTimingZeroMs.map { $0 + Double(currentInGameTiming) } ?? 0.0,
                 captureZeroBiasAtTimingZeroMs: fallbackZeroBiasAtTimingZeroMs ?? 0.0,
+                zeroBiasCIHalfWidthMs: nil,
                 zeroBiasLockedFromLabels: false,
                 hasCalibratedZeroBias: fallbackZeroBiasAtTimingZeroMs != nil,
                 effectiveMeanErrorMs: 0,
@@ -601,33 +621,32 @@ public enum SyncEstimator {
         let rawQ75 = percentile(sortedRaw, 0.75)
         let robustJitter = (rawQ75 - rawQ25) / 1.3489795
 
-        // 3. Solve game-locked capture zero-bias from real in-game FAST/SLOW labels.
-        // Tier A (Two-sided tail-ratio solver): When BOTH FAST >= 5 and SLOW >= 5 are observed,
-        // the ratio `F / S` equals `Phi((-W - mu)/sigma) / Phi((-W + mu)/sigma)` — completely invariant
-        // to duplicate lingering flash counts, yellow-line height shifts, and per-hit label pairing noise!
-        // Tier B (One-sided ML boundary solver): When mostly one-sided (e.g. far off zero), solve via ML.
+        // 3. Strict 2-Step Zero-Bias Policy:
+        //    - `.autoCenter`: NEVER overwrites or re-solves B_0! Strictly applies locked B_0 + currentInGameTiming.
+        //    - `.calibrateBaseline`: Solves exact B_0 from real FAST/SLOW boundary hits via distribution-free
+        //      profile-likelihood ML (works accurately on intentional bimodal FAST+SLOW sessions AND normal play!).
         let labeledHits = hits.filter { $0.gameLabel != 0 }
-        let minOneSidedMLCount = (fallbackZeroBiasAtTimingZeroMs != nil) ? 12 : 3
-        let solvedBias: Double? = {
-            if fastLabels >= 5 && slowLabels >= 5 && hits.count >= 100 && robustJitter >= 4.0 {
-                let muFromRatio = solveMeanErrorFromTailRatio(
-                    fastCount: fastLabels,
-                    slowCount: slowLabels,
-                    sigmaMs: robustJitter,
-                    halfWindowMs: normalMax100HalfWindowMs
-                )
-                return muFromRatio - rawTrimmedMean
+        let mlResult: ZeroBiasMLResult? = {
+            switch mode {
+            case .autoCenter:
+                // Never disturb locked B_0 during Auto-Center rounds!
+                if fallbackZeroBiasAtTimingZeroMs != nil {
+                    return nil
+                }
+                // Fallback only if caller ran autoCenter without any B_0 at all
+                guard labeledHits.count >= 3 && hits.count >= 20 else { return nil }
+                return solveCaptureZeroBiasMLResult(hits: hits, halfWindowMs: normalMax100HalfWindowMs)
+            case .calibrateBaseline:
+                guard labeledHits.count >= 3 && hits.count >= 20 else { return nil }
+                return solveCaptureZeroBiasMLResult(hits: hits, halfWindowMs: normalMax100HalfWindowMs)
             }
-            if labeledHits.count >= minOneSidedMLCount && hits.count >= 20 {
-                return solveCaptureZeroBiasML(hits: hits, halfWindowMs: normalMax100HalfWindowMs)
-            }
-            return nil
         }()
+
         let effectiveBias: Double
         let biasAtTimingZero: Double
-        if let solved = solvedBias {
-            effectiveBias = solved
-            biasAtTimingZero = solved - Double(currentInGameTiming)
+        if let solved = mlResult {
+            effectiveBias = solved.biasMs
+            biasAtTimingZero = solved.biasMs - Double(currentInGameTiming)
         } else if let b0 = fallbackZeroBiasAtTimingZeroMs {
             effectiveBias = b0 + Double(currentInGameTiming)
             biasAtTimingZero = b0
@@ -635,8 +654,8 @@ public enum SyncEstimator {
             effectiveBias = 0.0
             biasAtTimingZero = 0.0
         }
-        let biasLocked = solvedBias != nil
-        let hasCalibratedBias = (solvedBias != nil) || (fallbackZeroBiasAtTimingZeroMs != nil)
+        let biasLocked = mlResult != nil
+        let hasCalibratedBias = (mlResult != nil) || (fallbackZeroBiasAtTimingZeroMs != nil)
 
         let alignedErrors = rawErrors.map { $0 + effectiveBias }
         let effectiveMean = rawTrimmedMean + effectiveBias
@@ -658,7 +677,7 @@ public enum SyncEstimator {
             ? (0..<inferredLanes).filter { (perLaneCounts[$0] ?? 0) == 0 && (arrivalsByLane[$0]?.count ?? 0) >= 5 }
             : []
 
-        // Recommendation: 1 DJMAX step = 1 ms. Negative error (FAST) -> increase (+) timing.
+        // Single source of truth: 1 DJMAX step = 1 ms. Negative error (FAST) -> increase (+) timing.
         let delta = Int((-effectiveMean).rounded())
         let recommended = max(-50, min(50, currentInGameTiming + delta))
 
@@ -668,22 +687,29 @@ public enum SyncEstimator {
         let curPct = (Double(curInWin) / Double(alignedErrors.count)) * 100.0
         let projPct = (Double(projInWin) / Double(alignedErrors.count)) * 100.0
 
-        let usedTwoSidedTailRatio = fastLabels >= 5 && slowLabels >= 5 && hits.count >= 100 && robustJitter >= 4.0
+        let hasTwoSidedCalibration = (fastLabels >= 8 && slowLabels >= 8)
         let hasStrongZeroBias =
-            usedTwoSidedTailRatio
-            || (biasLocked && labeledHits.count >= 10)
+            (biasLocked && (hasTwoSidedCalibration || (mlResult?.ciHalfWidthMs ?? 99.0) <= 2.5))
             || (!biasLocked && fallbackZeroBiasAtTimingZeroMs != nil)
 
         let confidence: SyncConfidenceLevel = {
             if !silentLanes.isEmpty {
                 return .low
             }
-            if !hasCalibratedBias && abs(effectiveMean) >= 22.0 {
+            if !hasCalibratedBias {
                 return .low
             }
-            if hits.count >= 120 && robustJitter <= 18.5 && hasCalibratedBias && hasStrongZeroBias {
+            if mode == .calibrateBaseline {
+                if hasTwoSidedCalibration && (mlResult?.ciHalfWidthMs ?? 99.0) <= 3.0 {
+                    return .high
+                } else if labeledHits.count >= 6 {
+                    return .medium
+                }
+                return .low
+            }
+            if hits.count >= 120 && robustJitter <= 22.0 && hasStrongZeroBias {
                 return .high
-            } else if hits.count >= 40 && robustJitter <= 28.0 {
+            } else if hits.count >= 40 && robustJitter <= 30.0 {
                 return .medium
             }
             return .low
@@ -694,36 +720,38 @@ public enum SyncEstimator {
                 let laneStr = silentLanes.map { "L\($0 + 1)" }.joined(separator: ", ")
                 return "키 설정 불일치 감지: \(laneStr) 레인에서 키 입력이 0회였습니다. 인게임 키 배열(예: D F K L)과 아래 '레인 키' 설정을 똑같이 맞춘 뒤 다시 측정해 주세요."
             }
-            if !hasCalibratedBias {
-                return String(
-                    format: "FAST/SLOW 글자가 충분히 감지되지 않아(%d회) 화면 캡처 지연 오차가 아직 보정되지 않았습니다(원시 오차 %+.1fms). 인게임에서 FAST/SLOW 표시를 켠 상태로 1곡 더 치거나, 지금 판정이 잘 맞는 상태라면 위 '현재 상태를 기준(0ms)으로 잠그기'를 1회 눌러 캡처 지연을 고정해 주세요.",
-                    labeledHits.count,
-                    rawTrimmedMean
-                )
+            if mode == .calibrateBaseline {
+                if hasTwoSidedCalibration, let ml = mlResult {
+                    return String(
+                        format: "양쪽 경계(FAST %d회 / SLOW %d회)로 기준 눈금 B₀(%+.1fms, 정밀도 ±%.1fms)을 고정했습니다. 이제 2단계 자동 중점으로 넘어가세요!",
+                        fastLabels, slowLabels, biasAtTimingZero, ml.ciHalfWidthMs
+                    )
+                }
+                if !hasCalibratedBias {
+                    return "FAST/SLOW 표본이 부족합니다(FAST \(fastLabels)회 / SLOW \(slowLabels)회). 쉬운 곡에서 인게임 FAST/SLOW를 켜고 일부러 빠르게·늦게 각각 15회 이상 나오게 쳐 주세요."
+                }
+                return "한쪽 경계 표본이 부족합니다(FAST \(fastLabels)회 / SLOW \(slowLabels)회). 빠름과 늦음 양쪽을 각각 8회 이상 채우면 기준 눈금이 더 정확해집니다."
             }
-            if confidence == .low {
-                return "표본이 적거나(\(hits.count)개) 흔들림이 큽니다(±\(String(format: "%.1f", robustJitter))ms). 기어 박스와 판정선 위치를 한 번 더 확인한 뒤 1곡을 끝까지 쳐 주세요."
+            if !hasCalibratedBias {
+                return "기준 눈금(B₀)이 아직 설정되지 않았습니다. 먼저 1단계에서 기준 눈금을 1회 맞춰 주세요."
+            }
+            if hits.count < 80 || robustJitter > 30.0 {
+                return "표본이 적거나(\(hits.count)개) 흔들림이 큽니다(±\(String(format: "%.1f", robustJitter))ms). 1곡을 끝까지 쳐 주세요."
             }
             let dirText: String
-            if abs(delta) <= 1 {
-                dirText = "현재 영점이 정중앙에 매우 가깝습니다! 지금 값(\(formatSigned(currentInGameTiming)))을 그대로 유지하세요."
+            if abs(effectiveMean) <= 1.0 {
+                dirText = String(format: "1ms 안으로 들어왔습니다! (%+.1fms) 지금 값(%@)을 확정 저장하세요.", effectiveMean, formatSigned(currentInGameTiming))
             } else if delta > 0 {
-                dirText = String(format: "평균 %.1fms 빠르게(FAST) 치고 있습니다. 인게임 판정 타이밍을 %@ → %@ (%+d)로 올리세요.", abs(effectiveMean), formatSigned(currentInGameTiming), formatSigned(recommended), delta)
+                dirText = String(format: "평균 %.1fms 빠르게(FAST) 치고 있습니다. 게임 판정 타이밍을 %@ → %@ (%+d)으로 올리세요.", abs(effectiveMean), formatSigned(currentInGameTiming), formatSigned(recommended), delta)
             } else {
-                dirText = String(format: "평균 %.1fms 느리게(SLOW) 치고 있습니다. 인게임 판정 타이밍을 %@ → %@ (%+d)로 내리세요.", abs(effectiveMean), formatSigned(currentInGameTiming), formatSigned(recommended), delta)
+                dirText = String(format: "평균 %.1fms 느리게(SLOW) 치고 있습니다. 게임 판정 타이밍을 %@ → %@ (%+d)으로 내리세요.", abs(effectiveMean), formatSigned(currentInGameTiming), formatSigned(recommended), delta)
             }
-            let jitterNote: String
-            if robustJitter <= 12.0 {
-                jitterNote = String(format: " 타점 흔들림은 ±%.1fms로 장비와 프레임이 매우 안정적입니다.", robustJitter)
-            } else if robustJitter <= 18.5 {
-                jitterNote = String(format: " 타점 흔들림은 ±%.1fms로 정상 범위입니다.", robustJitter)
-            } else {
-                jitterNote = String(format: " 타점 흔들림이 ±%.1fms로 다소 큽니다(배경 창 숨김 Cmd+Opt+H 및 주사율 설정을 함께 점검하세요).", robustJitter)
-            }
+            let jitterNote = String(format: " 타점 흔들림은 ±%.1fms입니다.", robustJitter)
             return dirText + jitterNote
         }()
 
         return SyncAnalysisReport(
+            sessionMode: mode,
             matchedNotes: hits.count,
             detectedArrivals: arrivals.count,
             totalKeyPresses: totalKeyPresses,
@@ -734,6 +762,7 @@ public enum SyncEstimator {
             rawTrimmedMeanErrorMs: rawTrimmedMean,
             captureZeroBiasMs: effectiveBias,
             captureZeroBiasAtTimingZeroMs: biasAtTimingZero,
+            zeroBiasCIHalfWidthMs: mlResult?.ciHalfWidthMs,
             zeroBiasLockedFromLabels: biasLocked,
             hasCalibratedZeroBias: hasCalibratedBias,
             effectiveMeanErrorMs: effectiveMean,
@@ -753,95 +782,110 @@ public enum SyncEstimator {
         )
     }
 
-    /// Solves the exact true mean timing error `mu` (ms) whose Gaussian tail ratio
-    /// `Phi((-W - mu) / sigma) / (1 - Phi((W - mu) / sigma))` equals `fastCount / slowCount`.
-    /// Completely invariant to duplicate lingering flash inflation (since `c*F / (c*S) == F / S`)!
-    public static func solveMeanErrorFromTailRatio(
-        fastCount: Int,
-        slowCount: Int,
-        sigmaMs: Double,
-        halfWindowMs: Double = normalMax100HalfWindowMs
-    ) -> Double {
-        let f = Double(max(1, fastCount))
-        let s = Double(max(1, slowCount))
-        let targetRatio = f / s
-        let sig = max(4.0, sigmaMs)
-
-        var lo = -35.0
-        var hi = 35.0
-        for _ in 0..<50 {
-            let mid = 0.5 * (lo + hi)
-            let pFast = normalCDF((-halfWindowMs - mid) / sig)
-            let pSlow = max(1e-12, 1.0 - normalCDF((halfWindowMs - mid) / sig))
-            let ratio = pFast / pSlow
-            if ratio > targetRatio {
-                lo = mid
-            } else {
-                hi = mid
-            }
-        }
-        return 0.5 * (lo + hi)
-    }
-
-    /// Solves the capture-to-game clock offset `bias` (in `-40.0 ... +90.0` ms, `0.25ms` steps)
-    /// that maximizes log-likelihood against observed game FAST (`-1`) / SLOW (`+1`) boundary labels.
-    public static func solveCaptureZeroBiasML(
+    /// Solves the capture-to-game clock offset `bias` (in `-50.0 ... +100.0` ms, `0.25ms` steps)
+    /// using distribution-free profile maximum likelihood over OCR recall `q`, plus exact 95% CI width.
+    /// Works accurately on intentional bimodal FAST+SLOW calibration sessions regardless of OCR capture rate!
+    public static func solveCaptureZeroBiasMLResult(
         hits: [MatchedNoteHit],
         halfWindowMs: Double = normalMax100HalfWindowMs
-    ) -> Double? {
+    ) -> ZeroBiasMLResult? {
         let labeled = hits.filter { $0.gameLabel != 0 }
         guard labeled.count >= 3 else { return nil }
 
-        // Moderated boundary sharpness (`sigma = 4.0`, `r = 0.015`) prevents occasional mis-attached
-        // lingering labels from over-pulling `bias` away from the true boundary.
-        let sigma = 4.0
-        let q = 0.72
+        let sigma = 3.5
         let r = 0.015
+        let qGrid: [Double] = [0.15, 0.25, 0.40, 0.55, 0.72]
 
-        func logLikelihood(_ k: Double) -> Double {
-            var ll = 0.0
+        func profileLogLikelihood(_ k: Double) -> (ll: Double, bestQ: Double) {
+            // Precompute per-hit boundary probabilities for this `k` once across all `q` values
+            var pFasts = [Double]()
+            var pSlows = [Double]()
+            var pOuts = [Double]()
+            pFasts.reserveCapacity(hits.count)
+            pSlows.reserveCapacity(hits.count)
+            pOuts.reserveCapacity(hits.count)
             for h in hits {
                 let g = h.rawErrorMs + k
-                let pFast = normalCDF((-halfWindowMs - g) / sigma)
-                let pSlow = 1.0 - normalCDF((halfWindowMs - g) / sigma)
-                let pOut = min(0.999, pFast + pSlow)
-                if h.gameLabel < 0 {
-                    ll += log(max(1e-9, q * pFast + r))
-                } else if h.gameLabel > 0 {
-                    ll += log(max(1e-9, q * pSlow + r))
-                } else {
-                    ll += log(max(1e-9, 1.0 - q * pOut))
+                let pf = normalCDF((-halfWindowMs - g) / sigma)
+                let ps = 1.0 - normalCDF((halfWindowMs - g) / sigma)
+                pFasts.append(pf)
+                pSlows.append(ps)
+                pOuts.append(min(0.999, pf + ps))
+            }
+
+            var bestLL = -Double.greatestFiniteMagnitude
+            var bestQ = 0.55
+            for q in qGrid {
+                var ll = 0.0
+                for i in hits.indices {
+                    let lbl = hits[i].gameLabel
+                    if lbl < 0 {
+                        ll += log(max(1e-9, q * pFasts[i] + r))
+                    } else if lbl > 0 {
+                        ll += log(max(1e-9, q * pSlows[i] + r))
+                    } else {
+                        ll += log(max(1e-9, 1.0 - q * pOuts[i]))
+                    }
+                }
+                if ll > bestLL {
+                    bestLL = ll
+                    bestQ = q
                 }
             }
-            return ll
+            return (bestLL, bestQ)
         }
 
-        // Coarse pass (1.0ms) over wide [-40, +90] ms range to handle 60/120fps capture lag cleanly
+        // Coarse pass (1.0ms) over wide [-50, +100] ms range
+        var coarseGrid: [(k: Double, ll: Double, q: Double)] = []
+        coarseGrid.reserveCapacity(151)
         var bestBias = 0.0
         var bestLL = -Double.greatestFiniteMagnitude
-        var k = -40.0
-        while k <= 90.0001 {
-            let ll = logLikelihood(k)
-            if ll > bestLL {
-                bestLL = ll
+        var bestQ = 0.55
+        var k = -50.0
+        while k <= 100.0001 {
+            let res = profileLogLikelihood(k)
+            coarseGrid.append((k, res.ll, res.bestQ))
+            if res.ll > bestLL {
+                bestLL = res.ll
                 bestBias = k
+                bestQ = res.bestQ
             }
             k += 1.0
         }
 
         // Fine pass (0.25ms) around coarse optimum
-        let lo = max(-40.0, bestBias - 2.0)
-        let hi = min(90.0, bestBias + 2.0)
+        let lo = max(-50.0, bestBias - 3.0)
+        let hi = min(100.0, bestBias + 3.0)
+        var fineGrid: [(k: Double, ll: Double)] = []
         var kf = lo
         while kf <= hi + 0.0001 {
-            let ll = logLikelihood(kf)
-            if ll > bestLL {
-                bestLL = ll
+            let res = profileLogLikelihood(kf)
+            fineGrid.append((kf, res.ll))
+            if res.ll > bestLL {
+                bestLL = res.ll
                 bestBias = kf
+                bestQ = res.bestQ
             }
             kf += 0.25
         }
-        return bestBias
+
+        // 95% confidence interval (`LL >= LL_max - 1.92`, chi-squared 1-df threshold)
+        let ciThreshold = bestLL - 1.92
+        let ciCoarse = coarseGrid.filter { $0.ll >= ciThreshold }.map(\.k)
+        let ciFine = fineGrid.filter { $0.ll >= ciThreshold }.map(\.k)
+        let allCI = ciCoarse + ciFine
+        let ciMin = allCI.min() ?? bestBias
+        let ciMax = allCI.max() ?? bestBias
+        let ciHalfWidth = max(0.25, (ciMax - ciMin) * 0.5)
+
+        return ZeroBiasMLResult(biasMs: bestBias, ciHalfWidthMs: ciHalfWidth, fittedRecall: bestQ)
+    }
+
+    public static func solveCaptureZeroBiasML(
+        hits: [MatchedNoteHit],
+        halfWindowMs: Double = normalMax100HalfWindowMs
+    ) -> Double? {
+        solveCaptureZeroBiasMLResult(hits: hits, halfWindowMs: halfWindowMs)?.biasMs
     }
 
     private static func normalCDF(_ x: Double) -> Double {

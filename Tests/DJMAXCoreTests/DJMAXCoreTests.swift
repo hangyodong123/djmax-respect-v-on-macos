@@ -480,50 +480,6 @@ struct DJMAXCoreTests {
             displayRefreshHz: 120
         )
         #expect(converted.suggestedJudgmentTiming == 16)
-
-        // Verify note-weighted cumulative convergence across 3 real multi-song sessions (13,422 notes -> +20!)
-        let p1 = SyncProfileStore.projectCumulativeOptimal(existingProfile: nil, newMatchedNotes: 4442, newExactOptimalTiming: 18.8)
-        #expect(p1.totalNotes == 4442)
-        #expect(p1.roundedOptimalTiming == 19)
-
-        var profile = DeviceSyncProfile(
-            audioDeviceName: "외장 헤드폰",
-            displayName: "BenQ EX2710S",
-            displayRefreshHz: 165,
-            measuredAudioLatencyMs: 4.04,
-            judgmentTiming: p1.roundedOptimalTiming,
-            accumulatedNotes: p1.totalNotes,
-            accumulatedWeightedTimingSum: p1.weightedSum,
-            accumulatedSessionCount: p1.totalSessions
-        )
-        let p2 = SyncProfileStore.projectCumulativeOptimal(existingProfile: profile, newMatchedNotes: 5349, newExactOptimalTiming: 20.6)
-        #expect(p2.totalNotes == 9791)
-        #expect(p2.roundedOptimalTiming == 20)
-
-        profile.accumulatedNotes = p2.totalNotes
-        profile.accumulatedWeightedTimingSum = p2.weightedSum
-        profile.accumulatedSessionCount = p2.totalSessions
-        let p3 = SyncProfileStore.projectCumulativeOptimal(existingProfile: profile, newMatchedNotes: 3631, newExactOptimalTiming: 19.6)
-        #expect(p3.totalNotes == 13422)
-        #expect(p3.totalSessions == 3)
-        #expect(abs(p3.exactOptimalTiming - 19.71) < 0.08)
-        #expect(p3.roundedOptimalTiming == 20)
-
-        // Verify prior weight decay cap (maxPriorEffectiveNotes = 6000) prevents ancient history from freezing adaptation
-        let heavyOld = DeviceSyncProfile(
-            audioDeviceName: "외장 헤드폰",
-            displayName: "BenQ EX2710S",
-            displayRefreshHz: 165,
-            measuredAudioLatencyMs: 4.04,
-            judgmentTiming: 10,
-            accumulatedNotes: 20_000,
-            accumulatedWeightedTimingSum: 20_000 * 10.0,
-            accumulatedSessionCount: 5
-        )
-        let adapted = SyncProfileStore.projectCumulativeOptimal(existingProfile: heavyOld, newMatchedNotes: 6000, newExactOptimalTiming: 20.0)
-        // Effective prior is capped at 6000 -> equal 50/50 blend between 10.0 and 20.0 = 15.0 (not stuck at 12.3!)
-        #expect(abs(adapted.exactOptimalTiming - 15.0) < 0.05)
-        #expect(adapted.roundedOptimalTiming == 15)
     }
 
     @Test("LaneNoteTracker achieves sub-millisecond arrival prediction while ignoring uniform vertical key beams")
@@ -698,13 +654,6 @@ struct DJMAXCoreTests {
             #expect(abs(solved - trueBias) <= 1.5)
         }
 
-        // Verify duplicate-invariant two-sided Gaussian tail-ratio solver (real 3-song case: F=71, S=12, sigma=16.0 -> -4.9ms)
-        let muRatio = SyncEstimator.solveMeanErrorFromTailRatio(fastCount: 71, slowCount: 12, sigmaMs: 16.0)
-        #expect(abs(muRatio - (-4.87)) < 0.2)
-        // Inflating BOTH F and S by 2x gives the EXACT same mean error!
-        let muRatio2x = SyncEstimator.solveMeanErrorFromTailRatio(fastCount: 142, slowCount: 24, sigmaMs: 16.0)
-        #expect(abs(muRatio2x - muRatio) < 0.01)
-
         // Verify two-pass centered matching prevents 16th-note jack press stealing under -35ms capture lag!
         var jackArrivals: [NoteArrivalEvent] = []
         var jackKeys: [LaneKeyPressEvent] = []
@@ -727,7 +676,7 @@ struct DJMAXCoreTests {
         #expect(abs(jackReport.rawMedianErrorMs - (-35.0)) < 0.5)
         #expect(abs(jackReport.effectiveMeanErrorMs) < 1.0)
 
-        // Verify one-sided low-label ML calibration (only 4 FAST labels, 0 SLOW, no prior B0) caps confidence at .medium
+        // Verify one-sided low-label ML calibration (only 4 FAST labels, 0 SLOW, no prior B0) in calibrateBaseline mode
         let sparseLabels = (0..<4).map { idx in
             GameJudgmentLabelEvent(timestampSec: 1.0 + Double(idx * 4) * 0.25 + 0.03, isFast: true)
         }
@@ -735,12 +684,13 @@ struct DJMAXCoreTests {
             arrivals: arrivals,
             keyEvents: keys,
             gameLabels: sparseLabels,
+            mode: .calibrateBaseline,
             currentInGameTiming: 0,
             fallbackZeroBiasAtTimingZeroMs: nil,
             expectedLaneCount: 4
         )
         #expect(sparseReport.zeroBiasLockedFromLabels == true)
-        #expect(sparseReport.confidence == .medium)
+        #expect(sparseReport.confidence == .low)
     }
 
     @Test("selectDJMAXWindowIndex strictly picks DJMAX Wine window and rejects larger IDE/Launcher windows")
@@ -769,5 +719,78 @@ struct DJMAXCoreTests {
         // When no game is running (only Antigravity + Launcher open): returns nil instead of capturing Antigravity!
         let onlyDecoys = [candidates[0], candidates[4]]
         #expect(LiveSyncCalibrator.selectDJMAXWindowIndex(candidates: onlyDecoys, gamePIDs: []) == nil)
+    }
+
+    @Test("2-Step Baseline Calibration (bimodal FAST+SLOW with partial OCR recall) and Auto-Center B0 immutability")
+    func testTwoStepBaselineCalibrationAndAutoCenterLock() {
+        // 1. Intentional bimodal boundary calibration: half played early (~-42ms), half played late (~+42ms)
+        //    under true hardware bias K = +36.5ms (B_0 = +16.5ms at T = +20) and only 30% OCR detection recall!
+        let trueK = 36.5
+        var hits: [MatchedNoteHit] = []
+        for idx in 0..<400 {
+            let isFastHalf = idx < 220 // intentionally asymmetric (220 early vs 180 late)
+            let spread = Double((idx % 25) - 12) * 2.0 // -24 .. +24 ms around each wall
+            let trueGameErr = (isFastHalf ? -42.0 : 42.0) + spread
+            let raw = trueGameErr - trueK
+            // Simulate partial 30% Vision OCR recall (only every ~3rd out-of-window hit gets tagged)
+            let outsideFast = trueGameErr < -SyncEstimator.normalMax100HalfWindowMs
+            let outsideSlow = trueGameErr > SyncEstimator.normalMax100HalfWindowMs
+            let ocrCaught = (idx % 3 == 0)
+            let label: Int = (outsideFast && ocrCaught) ? -1 : ((outsideSlow && ocrCaught) ? 1 : 0)
+            hits.append(MatchedNoteHit(lane: idx % 4, arrivalTimeSec: Double(idx) * 0.2, pressTimeSec: Double(idx) * 0.2 + raw / 1000.0, rawErrorMs: raw, gameLabel: label))
+        }
+        let mlRes = SyncEstimator.solveCaptureZeroBiasMLResult(hits: hits)
+        #expect(mlRes != nil)
+        if let mlRes {
+            #expect(abs(mlRes.biasMs - trueK) <= 1.0)
+            #expect(mlRes.ciHalfWidthMs <= 2.5)
+        }
+
+        // 2. Auto-Center mode MUST NEVER overwrite locked B_0 even if stray FAST/SLOW labels are passed!
+        var arrivals: [NoteArrivalEvent] = []
+        var keys: [LaneKeyPressEvent] = []
+        let lockedB0 = 16.5
+        // Player plays at T = +16 while true optimal is +22 (hitting 6.0ms FAST: raw = -16.5 - 16 - 6 = -38.5ms)
+        for i in 0..<240 {
+            let lane = i % 4
+            let tArr = 1.0 + Double(i) * 0.18
+            let jitter = Double((i % 5) - 2) * 1.5
+            let rawMs = -38.5 + jitter
+            arrivals.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: tArr, scrollSpeedPxPerSec: 1200, observations: 8, fitResidualPx: 0.4))
+            keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tArr + rawMs / 1000.0, isDown: true))
+            keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tArr + rawMs / 1000.0 + 0.04, isDown: false))
+        }
+        // Inject 20 bogus FAST/SLOW labels — Auto-Center must IGNORE them and preserve B_0 = +16.5ms!
+        let bogusLabels = (0..<10).map { GameJudgmentLabelEvent(timestampSec: 1.5 + Double($0) * 0.5, isFast: true) }
+            + (0..<10).map { GameJudgmentLabelEvent(timestampSec: 10.0 + Double($0) * 0.5, isFast: false) }
+        let acReport1 = SyncEstimator.analyze(
+            arrivals: arrivals,
+            keyEvents: keys,
+            gameLabels: bogusLabels,
+            mode: .autoCenter,
+            currentInGameTiming: 16,
+            fallbackZeroBiasAtTimingZeroMs: lockedB0,
+            expectedLaneCount: 4
+        )
+        #expect(acReport1.zeroBiasLockedFromLabels == false)
+        #expect(abs(acReport1.captureZeroBiasAtTimingZeroMs - lockedB0) < 0.001)
+        #expect(abs(acReport1.effectiveMeanErrorMs - (-6.0)) < 0.4)
+        #expect(acReport1.recommendedInGameTiming == 22)
+        #expect(acReport1.timingDelta == 6)
+
+        // Round 2 after changing in-game timing to +22 (exact same physical hand timing raw = -38.5ms):
+        // gameError = -38.5 + 16.5 + 22 = 0.0ms -> within 1ms convergence!
+        let acReport2 = SyncEstimator.analyze(
+            arrivals: arrivals,
+            keyEvents: keys,
+            gameLabels: [],
+            mode: .autoCenter,
+            currentInGameTiming: 22,
+            fallbackZeroBiasAtTimingZeroMs: lockedB0,
+            expectedLaneCount: 4
+        )
+        #expect(abs(acReport2.effectiveMeanErrorMs) <= 1.0)
+        #expect(acReport2.recommendedInGameTiming == 22)
+        #expect(acReport2.timingDelta == 0)
     }
 }

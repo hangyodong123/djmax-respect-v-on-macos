@@ -137,21 +137,7 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
     public var lastMeasuredMeanMs: Double?
     public var lastMeasuredJitterMs: Double?
     public var lastSampleCount: Int?
-    /// Cumulative note count across pooled calibration sessions for this device (enables rock-solid convergence).
-    public var accumulatedNotes: Int?
-    /// Sum of `Double(notes) * exactOptimalTiming` across pooled sessions.
-    public var accumulatedWeightedTimingSum: Double?
-    /// Number of pooled calibration sessions recorded for this device.
-    public var accumulatedSessionCount: Int?
     public var updatedAt: Date
-
-    public var cumulativeOptimalTimingExact: Double? {
-        guard let notes = accumulatedNotes, notes > 0,
-              let sum = accumulatedWeightedTimingSum else {
-            return nil
-        }
-        return sum / Double(notes)
-    }
 
     public init(
         audioDeviceName: String,
@@ -164,9 +150,6 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
         lastMeasuredMeanMs: Double? = nil,
         lastMeasuredJitterMs: Double? = nil,
         lastSampleCount: Int? = nil,
-        accumulatedNotes: Int? = nil,
-        accumulatedWeightedTimingSum: Double? = nil,
-        accumulatedSessionCount: Int? = nil,
         updatedAt: Date = Date()
     ) {
         self.audioDeviceName = audioDeviceName
@@ -179,23 +162,12 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
         self.lastMeasuredMeanMs = lastMeasuredMeanMs
         self.lastMeasuredJitterMs = lastMeasuredJitterMs
         self.lastSampleCount = lastSampleCount
-        self.accumulatedNotes = accumulatedNotes
-        self.accumulatedWeightedTimingSum = accumulatedWeightedTimingSum
-        self.accumulatedSessionCount = accumulatedSessionCount
         self.updatedAt = updatedAt
     }
 
     public static func makeProfileKey(audioDeviceName: String, displayName: String, displayRefreshHz: Int) -> String {
         "\(audioDeviceName)|\(displayName)|\(displayRefreshHz)Hz"
     }
-}
-
-public struct CumulativeSyncProjection: Sendable, Equatable {
-    public let totalNotes: Int
-    public let totalSessions: Int
-    public let weightedSum: Double
-    public let exactOptimalTiming: Double
-    public let roundedOptimalTiming: Int
 }
 
 /// Result of resolving the recommended in-game judgment timing for the currently connected Audio + Display pair.
@@ -292,45 +264,6 @@ public struct SyncProfileStore {
         let rate = max(telemetry.sampleRateHz, 44_100.0)
         let totalFrames = Double(telemetry.deviceLatencyFrames + telemetry.streamLatencyFrames + telemetry.safetyOffsetFrames + targetBufferFrames)
         return (totalFrames / rate) * 1000.0
-    }
-
-    /// Maximum effective weight (in notes) retained from prior sessions so historical data smooths
-    /// chart-to-chart variance without freezing out genuine future shifts (e.g. new eartips or macOS updates).
-    public static let maxPriorEffectiveNotes: Int = 6000
-
-    /// Projects the new note-weighted cumulative optimal judgment timing when adding a calibrated session
-    /// onto an existing device profile, applying an upper weight cap on older sessions so adaptation stays responsive.
-    public static func projectCumulativeOptimal(
-        existingProfile: DeviceSyncProfile?,
-        newMatchedNotes: Int,
-        newExactOptimalTiming: Double
-    ) -> CumulativeSyncProjection {
-        let prevNotes = max(0, existingProfile?.accumulatedNotes ?? 0)
-        let prevSum = existingProfile?.accumulatedWeightedTimingSum ?? 0.0
-        let prevSessions = max(0, existingProfile?.accumulatedSessionCount ?? (prevNotes > 0 ? 1 : 0))
-
-        let clampedNewNotes = max(1, newMatchedNotes)
-        let totalNotes = prevNotes + clampedNewNotes
-        let totalSessions = prevSessions + 1
-
-        let exact: Double
-        if prevNotes > 0 {
-            let prevMean = prevSum / Double(prevNotes)
-            let effectivePrevWeight = Double(min(prevNotes, maxPriorEffectiveNotes))
-            let newWeight = Double(clampedNewNotes)
-            exact = (effectivePrevWeight * prevMean + newWeight * newExactOptimalTiming) / (effectivePrevWeight + newWeight)
-        } else {
-            exact = newExactOptimalTiming
-        }
-        let weightedSum = exact * Double(totalNotes)
-        let rounded = max(-50, min(50, Int(exact.rounded())))
-        return CumulativeSyncProjection(
-            totalNotes: totalNotes,
-            totalSessions: totalSessions,
-            weightedSum: weightedSum,
-            exactOptimalTiming: exact,
-            roundedOptimalTiming: rounded
-        )
     }
 
     /// Resolves either the exact saved sync profile for the current Audio + Display pair,

@@ -1,6 +1,17 @@
+// Two-step boundary zero-point calibration & Auto-Center UX inspired by DmJudge (https://github.com/rne123/DmJudge).
 import SwiftUI
 import AppKit
 import DJMAXCore
+
+struct AutoCenterRoundRecord: Identifiable {
+    let id = UUID()
+    let roundNumber: Int
+    let playedTiming: Int
+    let errorMs: Double
+    let matchedNotes: Int
+    let suggestedTiming: Int
+    let converged: Bool
+}
 
 @MainActor
 final class SyncCalibratorViewModel: ObservableObject {
@@ -9,6 +20,8 @@ final class SyncCalibratorViewModel: ObservableObject {
     @Published var currentInGameTiming: Int = 0
     @Published var reportPlayedTiming: Int = 0
     @Published var isGearSetupExpanded: Bool = true
+    @Published var activeStep: SyncSessionMode = .calibrateBaseline
+    @Published var autoCenterRounds: [AutoCenterRoundRecord] = []
     @Published var snapshot: CapturedGameSnapshot?
     @Published var hasScreenPermission: Bool = false
     @Published var hasInputPermission: Bool = false
@@ -48,6 +61,49 @@ final class SyncCalibratorViewModel: ObservableObject {
             self.currentInGameTiming = rec
             self.reportPlayedTiming = rec
         }
+        self.activeStep = hasLockedZeroBaseline ? .autoCenter : .calibrateBaseline
+    }
+
+    var hasLockedZeroBaseline: Bool {
+        layout.calibratedCaptureZeroBiasMs != nil
+    }
+
+    func selectStep(_ step: SyncSessionMode) {
+        guard !isMeasuring else { return }
+        if step == .autoCenter {
+            if let rep = lastReport,
+               rep.sessionMode == .calibrateBaseline,
+               rep.zeroBiasLockedFromLabels,
+               rep.silentLaneIndices.isEmpty,
+               rep.observedFastLabels >= 8,
+               rep.observedSlowLabels >= 8 {
+                confirmSolvedBaselineAndProceed(fromReport: rep)
+                return
+            }
+            if !hasLockedZeroBaseline {
+                errorMessage = "먼저 1단계에서 기준 눈금(B₀)을 1회 맞춰 주세요."
+                return
+            }
+        }
+        activeStep = step
+        lastReport = nil
+        errorMessage = nil
+        statusMessage = nil
+    }
+
+    func invalidateZeroBaselineForGeometryChange() {
+        layout.calibratedCaptureZeroBiasMs = nil
+        autoCenterRounds.removeAll()
+        activeStep = .calibrateBaseline
+        lastReport = nil
+    }
+
+    func adjacentBracketTarget(playedTiming: Int, errorMs: Double) -> Int? {
+        guard let prev = autoCenterRounds.last else { return nil }
+        guard abs(prev.playedTiming - playedTiming) == 1 else { return nil }
+        guard prev.errorMs * errorMs < 0 else { return nil }
+        guard abs(errorMs) <= 1.5 else { return nil }
+        return abs(errorMs) <= abs(prev.errorMs) ? playedTiming : prev.playedTiming
     }
 
     var currentAudioDeviceName: String {
@@ -152,7 +208,7 @@ final class SyncCalibratorViewModel: ObservableObject {
             layout.gearRight = geom.right
             if let jy = geom.judgmentLineY {
                 if abs(jy - layout.judgmentLineY) >= 0.002 {
-                    layout.calibratedCaptureZeroBiasMs = nil
+                    invalidateZeroBaselineForGeometryChange()
                 }
                 layout.judgmentLineY = jy
             }
@@ -185,30 +241,115 @@ final class SyncCalibratorViewModel: ObservableObject {
 
     func lockCurrentAsZeroBaseline(fromReport report: SyncAnalysisReport) {
         guard report.matchedNotes >= 20, report.silentLaneIndices.isEmpty else {
-            errorMessage = "모든 레인에 충분한 노트가 매칭된 뒤 기준 영점을 잠글 수 있습니다."
+            errorMessage = "모든 레인에 충분한 노트가 매칭된 뒤 기준 눈금을 잠글 수 있습니다."
             return
         }
         // Store hardware-only capture bias normalized to `판정 타이밍 조절 = 0` (`B_0 = -rawMean - T`)
-        let biasAtZero = -report.rawTrimmedMeanErrorMs - Double(report.currentInGameTiming)
+        let biasAtZero = -report.rawTrimmedMeanErrorMs - Double(reportPlayedTiming)
         layout.calibratedCaptureZeroBiasMs = biasAtZero
+        layout.isConfigured = true
+        currentInGameTiming = reportPlayedTiming
+        autoCenterRounds.removeAll()
+        activeStep = .autoCenter
+        lastReport = nil
         saveLayout()
         errorMessage = nil
-        statusMessage = String(format: "현재 플레이의 캡처 지연(기준0 환산 %+.1fms)을 고정했습니다. 이제 인게임 판정 값을 바꿔 다시 측정해도 정확히 반영됩니다.", biasAtZero)
+        statusMessage = String(format: "현재 플레이의 기준 눈금(B₀ %+.1fms)을 고정했습니다. 이제 2단계 자동 중점을 시작하세요!", biasAtZero)
+    }
+
+    func confirmSolvedBaselineAndProceed(fromReport report: SyncAnalysisReport) {
+        let biasAtZero = report.captureZeroBiasMs - Double(reportPlayedTiming)
+        layout.calibratedCaptureZeroBiasMs = biasAtZero
+        layout.isConfigured = true
+        currentInGameTiming = reportPlayedTiming
+        autoCenterRounds.removeAll()
+        activeStep = .autoCenter
+        lastReport = nil
+        saveLayout()
+        errorMessage = nil
+        statusMessage = String(format: "기준 눈금(B₀ %+.1fms)이 고정되었습니다. 이제 인게임 FAST/SLOW를 끄고 2단계 자동 중점을 시작해 주세요!", biasAtZero)
     }
 
     func clearZeroBaseline() {
         layout.calibratedCaptureZeroBiasMs = nil
+        activeStep = .calibrateBaseline
+        autoCenterRounds.removeAll()
+        lastReport = nil
         saveLayout()
-        statusMessage = "저장된 캡처 기준 영점을 초기화했습니다. 다음 측정에서 FAST/SLOW 글자로 다시 자동 교정합니다."
+        if let existing = existingProfileForCurrentDevice, abs(existing.captureZeroBiasMs) > 0.01 {
+            let cleared = DeviceSyncProfile(
+                audioDeviceName: existing.audioDeviceName,
+                displayName: existing.displayName,
+                displayRefreshHz: existing.displayRefreshHz,
+                measuredAudioLatencyMs: existing.measuredAudioLatencyMs,
+                judgmentTiming: existing.judgmentTiming,
+                noteOutputTimingMs: existing.noteOutputTimingMs,
+                captureZeroBiasMs: 0.0
+            )
+            if let updated = try? SyncProfileStore.upsertProfile(cleared) {
+                profiles = updated
+                onProfilesChanged(updated)
+            }
+        }
+        statusMessage = "저장된 기준 눈금(B₀)을 초기화했습니다. 1단계에서 쉬운 곡으로 빠르게/늦게 쳐서 새로 맞춰 주세요."
+    }
+
+    func applyAutoCenterAdjustment(newTiming: Int, errorMs: Double, fromReport report: SyncAnalysisReport) {
+        let round = AutoCenterRoundRecord(
+            roundNumber: autoCenterRounds.count + 1,
+            playedTiming: reportPlayedTiming,
+            errorMs: errorMs,
+            matchedNotes: report.matchedNotes,
+            suggestedTiming: newTiming,
+            converged: abs(errorMs) <= 1.0
+        )
+        autoCenterRounds.append(round)
+        currentInGameTiming = newTiming
+        reportPlayedTiming = newTiming
+        lastReport = nil
+        errorMessage = nil
+        let sign = newTiming > 0 ? "+\(newTiming)" : "\(newTiming)"
+        statusMessage = "게임 설정을 \(sign)으로 바꾼 것을 반영했습니다. 이제 '자동 중점 \(round.roundNumber + 1)라운드 시작'을 누르고 편하게 1곡 치세요!"
+    }
+
+    func recordFinalAutoCenterConvergence(timing: Int, errorMs: Double, fromReport report: SyncAnalysisReport) {
+        let isDuplicate = autoCenterRounds.last.map {
+            $0.converged && $0.playedTiming == reportPlayedTiming && $0.matchedNotes == report.matchedNotes && abs($0.errorMs - errorMs) < 0.05
+        } ?? false
+        if !isDuplicate {
+            let round = AutoCenterRoundRecord(
+                roundNumber: autoCenterRounds.count + 1,
+                playedTiming: reportPlayedTiming,
+                errorMs: errorMs,
+                matchedNotes: report.matchedNotes,
+                suggestedTiming: timing,
+                converged: true
+            )
+            autoCenterRounds.append(round)
+        }
+        saveCurrentDeviceProfile(timing: timing, fromReport: report)
+    }
+
+    func clearAutoCenterRounds() {
+        autoCenterRounds.removeAll()
+        lastReport = nil
     }
 
     func startMeasurement() {
         guard !isMeasuring else { return }
+        if activeStep == .autoCenter && !hasLockedZeroBaseline {
+            errorMessage = "먼저 1단계에서 기준 눈금(B₀)을 1회 맞춰 주세요."
+            activeStep = .calibrateBaseline
+            return
+        }
         stopListeningForLaneKey()
         saveLayout()
         errorMessage = nil
         lastReport = nil
-        statusMessage = "정밀 측정 시작! 이제 디제이맥스 창으로 돌아가 평소처럼 1~2곡 플레이해 주세요 (게임 위 오버레이 없음)."
+        let isBaseline = (activeStep == .calibrateBaseline)
+        statusMessage = isBaseline
+            ? "1단계 기준 눈금 교정 시작! 쉬운 곡(SC 5↓ / MX 12↓)에서 일부러 빠르게(FAST) 20회, 늦게(SLOW) 20회 쳐 주세요."
+            : "자동 중점 \(autoCenterRounds.count + 1)라운드 시작! 인게임 FAST/SLOW를 끄고 평소 손 박자대로 1곡 편하게 치세요."
         isMeasuring = true
 
         let activeLayout = layout
@@ -221,7 +362,11 @@ final class SyncCalibratorViewModel: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.calibrator.start(layout: activeLayout, onTelemetry: onTel)
+                try await self.calibrator.start(
+                    layout: activeLayout,
+                    enableVisionOCR: isBaseline,
+                    onTelemetry: onTel
+                )
                 self.refreshPermissions()
             } catch {
                 self.isMeasuring = false
@@ -236,25 +381,33 @@ final class SyncCalibratorViewModel: ObservableObject {
     func stopAndAnalyze() {
         guard isMeasuring else { return }
         statusMessage = "수집된 노트 도달 시각과 키 입력 타임스탬프를 분석 중..."
+        let mode = activeStep
         let timing = currentInGameTiming
-        let fallbackBiasAtZero: Double? = layout.calibratedCaptureZeroBiasMs
-            ?? existingProfileForCurrentDevice.flatMap { abs($0.captureZeroBiasMs) > 0.01 ? $0.captureZeroBiasMs : nil }
+        let lockedB0: Double? = (mode == .autoCenter) ? layout.calibratedCaptureZeroBiasMs : nil
 
         Task { [weak self] in
             guard let self else { return }
             let report = await self.calibrator.stopAndAnalyze(
+                mode: mode,
                 currentInGameTiming: timing,
-                fallbackZeroBiasAtTimingZeroMs: fallbackBiasAtZero
+                fallbackZeroBiasAtTimingZeroMs: lockedB0
             )
             self.isMeasuring = false
             self.telemetry = nil
             self.reportPlayedTiming = timing
             self.lastReport = report
-            if report.zeroBiasLockedFromLabels && report.silentLaneIndices.isEmpty {
+
+            if mode == .calibrateBaseline
+                && report.zeroBiasLockedFromLabels
+                && report.silentLaneIndices.isEmpty
+                && report.observedFastLabels >= 8
+                && report.observedSlowLabels >= 8 {
                 self.layout.calibratedCaptureZeroBiasMs = report.captureZeroBiasAtTimingZeroMs
                 self.layout.isConfigured = true
+                self.autoCenterRounds.removeAll()
                 self.saveLayout()
             }
+
             self.statusMessage = report.matchedNotes > 0
                 ? "분석 완료! 총 \(report.matchedNotes)개 노트를 정밀 매칭했습니다."
                 : nil
@@ -266,15 +419,11 @@ final class SyncCalibratorViewModel: ObservableObject {
 
     func saveCurrentDeviceProfile(
         timing: Int,
-        fromReport report: SyncAnalysisReport? = nil,
-        accumulate: Bool = false
+        fromReport report: SyncAnalysisReport? = nil
     ) {
         let existing = existingProfileForCurrentDevice
-        let resolvedTiming: Int
-        let accNotes: Int?
-        let accSum: Double?
-        let accSessions: Int?
         let resolvedBiasAtZero: Double
+        let resolvedMeasuredMeanMs: Double?
 
         if let report {
             // Re-derive hardware-only B_0 using the user-confirmed `reportPlayedTiming` in case they fixed it on the report card!
@@ -285,29 +434,13 @@ final class SyncCalibratorViewModel: ObservableObject {
                 layout.calibratedCaptureZeroBiasMs = resolvedBiasAtZero
                 saveLayout()
             }
-            let exactOptimal = Double(reportPlayedTiming) - report.effectiveMeanErrorMs
-            if accumulate && report.matchedNotes >= 40 && report.hasCalibratedZeroBias {
-                let proj = SyncProfileStore.projectCumulativeOptimal(
-                    existingProfile: existing,
-                    newMatchedNotes: report.matchedNotes,
-                    newExactOptimalTiming: exactOptimal
-                )
-                resolvedTiming = proj.roundedOptimalTiming
-                accNotes = proj.totalNotes
-                accSum = proj.weightedSum
-                accSessions = proj.totalSessions
-            } else {
-                resolvedTiming = timing
-                accNotes = report.matchedNotes >= 40 ? report.matchedNotes : existing?.accumulatedNotes
-                accSum = report.matchedNotes >= 40 ? (Double(report.matchedNotes) * exactOptimal) : existing?.accumulatedWeightedTimingSum
-                accSessions = report.matchedNotes >= 40 ? 1 : existing?.accumulatedSessionCount
-            }
+            let timingCorrectionShift = report.zeroBiasLockedFromLabels
+                ? 0.0
+                : Double(reportPlayedTiming - report.currentInGameTiming)
+            resolvedMeasuredMeanMs = report.effectiveMeanErrorMs + timingCorrectionShift
         } else {
-            resolvedTiming = timing
-            resolvedBiasAtZero = existing?.captureZeroBiasMs ?? 0.0
-            accNotes = existing?.accumulatedNotes
-            accSum = existing?.accumulatedWeightedTimingSum
-            accSessions = existing?.accumulatedSessionCount
+            resolvedBiasAtZero = layout.calibratedCaptureZeroBiasMs ?? existing?.captureZeroBiasMs ?? 0.0
+            resolvedMeasuredMeanMs = existing?.lastMeasuredMeanMs
         }
 
         let profile = DeviceSyncProfile(
@@ -315,43 +448,23 @@ final class SyncCalibratorViewModel: ObservableObject {
             displayName: hardware.displayName,
             displayRefreshHz: hardware.displayMaxRefreshHz,
             measuredAudioLatencyMs: currentEffectiveAudioLatencyMs,
-            judgmentTiming: resolvedTiming,
+            judgmentTiming: timing,
             noteOutputTimingMs: 0,
             captureZeroBiasMs: resolvedBiasAtZero,
-            lastMeasuredMeanMs: report?.effectiveMeanErrorMs ?? existing?.lastMeasuredMeanMs,
+            lastMeasuredMeanMs: resolvedMeasuredMeanMs,
             lastMeasuredJitterMs: report?.robustJitterMs ?? existing?.lastMeasuredJitterMs,
             lastSampleCount: report?.matchedNotes ?? existing?.lastSampleCount,
-            accumulatedNotes: accNotes,
-            accumulatedWeightedTimingSum: accSum,
-            accumulatedSessionCount: accSessions,
             updatedAt: Date()
         )
         do {
             profiles = try SyncProfileStore.upsertProfile(profile)
-            currentInGameTiming = resolvedTiming
+            currentInGameTiming = timing
             onProfilesChanged(profiles)
-            let sign = resolvedTiming > 0 ? "+\(resolvedTiming)" : "\(resolvedTiming)"
+            let sign = timing > 0 ? "+\(timing)" : "\(timing)"
             errorMessage = nil
-            if accumulate, let n = accNotes, let s = accSessions {
-                statusMessage = "누적 \(s)회 (\(n)노트) 합산 완료! '\(currentAudioDeviceName)' 종합 영점을 \(sign)으로 저장했습니다."
-            } else {
-                statusMessage = "'\(currentAudioDeviceName) + \(hardware.displayName) (\(hardware.displayMaxRefreshHz)Hz)' 영점(\(sign))을 저장했습니다."
-            }
+            statusMessage = "'\(currentAudioDeviceName) + \(hardware.displayName) (\(hardware.displayMaxRefreshHz)Hz)' 영점(\(sign))을 저장했습니다."
         } catch {
             errorMessage = "프로필 저장 실패: \(error.localizedDescription)"
-        }
-    }
-
-    func resetAccumulatedHistory(for profile: DeviceSyncProfile) {
-        var updated = profile
-        updated.accumulatedNotes = nil
-        updated.accumulatedWeightedTimingSum = nil
-        updated.accumulatedSessionCount = nil
-        updated.updatedAt = Date()
-        if let saved = try? SyncProfileStore.upsertProfile(updated) {
-            profiles = saved
-            onProfilesChanged(saved)
-            statusMessage = "'\(profile.audioDeviceName)'의 누적 측정 기록을 초기화했습니다."
         }
     }
 
@@ -481,18 +594,7 @@ struct SyncCalibratorView: View {
                             Text(String(format: "오디오 %.1fms", p.measuredAudioLatencyMs))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
-                            if let accNotes = p.accumulatedNotes, accNotes > 0, let accSessions = p.accumulatedSessionCount {
-                                Text("누적 \(accNotes)노트(\(accSessions)회)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                Button {
-                                    vm.resetAccumulatedHistory(for: p)
-                                } label: {
-                                    Text("초기화")
-                                        .font(.caption2)
-                                }
-                                .buttonStyle(.link)
-                            } else if let jitter = p.lastMeasuredJitterMs {
+                            if let jitter = p.lastMeasuredJitterMs {
                                 Text(String(format: "흔들림 ±%.1fms", jitter))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
@@ -654,9 +756,12 @@ struct SyncCalibratorView: View {
     // MARK: - 2. Live Precision Measurement Controls
 
     private var liveMeasurementSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let isBaselineStep = (vm.activeStep == .calibrateBaseline)
+        let targetBoundarySamples = 20
+
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("실전 3곡 연속 정밀 측정 (노트 도달 vs 키 입력 ms)", systemImage: "waveform.path.ecg")
+                Label("정밀 영점 조절 (2단계 자동 중점)", systemImage: "waveform.path.ecg")
                     .font(.headline)
                 Spacer()
                 HStack(spacing: 6) {
@@ -693,52 +798,199 @@ struct SyncCalibratorView: View {
                 .help("권한 상태를 다시 확인합니다")
             }
 
+            // 2-Step Mode Selector Bar
+            HStack(spacing: 8) {
+                stepSelectorButton(
+                    stepNumber: "1단계",
+                    title: "기준 눈금(B₀) 1회 교정",
+                    badgeText: vm.hasLockedZeroBaseline
+                        ? String(format: "고정됨 (%+.1fms)", vm.layout.calibratedCaptureZeroBiasMs ?? 0)
+                        : "먼저 필요",
+                    badgeColor: vm.hasLockedZeroBaseline ? .green : .orange,
+                    isSelected: isBaselineStep,
+                    isDisabled: vm.isMeasuring
+                ) {
+                    vm.selectStep(.calibrateBaseline)
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+
+                stepSelectorButton(
+                    stepNumber: "2단계",
+                    title: "자동 중점 (오토 저지)",
+                    badgeText: vm.hasLockedZeroBaseline ? "FAST/SLOW OFF 권장" : "1단계 후 활성",
+                    badgeColor: vm.hasLockedZeroBaseline ? Color.accentColor : .secondary,
+                    isSelected: !isBaselineStep,
+                    isDisabled: vm.isMeasuring || !vm.hasLockedZeroBaseline
+                ) {
+                    vm.selectStep(.autoCenter)
+                }
+
+                Spacer()
+
+                if vm.hasLockedZeroBaseline && !vm.isMeasuring {
+                    Button("눈금 초기화") {
+                        vm.clearZeroBaseline()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                }
+            }
+
             HStack(spacing: 12) {
                 if !vm.isMeasuring {
                     Button {
                         vm.startMeasurement()
                     } label: {
-                        Label("정밀 영점 측정 시작", systemImage: "record.circle")
-                            .font(.headline)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 4)
+                        Label(
+                            isBaselineStep
+                                ? "1단계: 기준 눈금 교정 시작"
+                                : "자동 중점 \(vm.autoCenterRounds.count + 1)라운드 시작",
+                            systemImage: "record.circle"
+                        )
+                        .font(.headline)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(isBaselineStep ? .orange : .accentColor)
                     .controlSize(.large)
                 } else {
                     Button {
                         vm.stopAndAnalyze()
                     } label: {
-                        Label("측정 종료 및 영점 계산", systemImage: "stop.circle.fill")
-                            .font(.headline)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 4)
+                        Label(
+                            isBaselineStep ? "교정 종료 및 눈금 저장" : "측정 종료 및 영점 계산",
+                            systemImage: "stop.circle.fill"
+                        )
+                        .font(.headline)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
                     .controlSize(.large)
                 }
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     if let tel = vm.telemetry, vm.isMeasuring {
                         HStack(spacing: 12) {
                             Text(String(format: "⏱ %.0f초", tel.elapsedSec))
                             Text("노트 감지: \(tel.detectedArrivals)개")
                             Text("키 입력: \(tel.recordedKeyPresses)회")
-                            Text("글자 인식: F \(tel.observedFastLabels) / S \(tel.observedSlowLabels)")
                         }
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(Color.accentColor)
-                    } else {
-                        Text("1. 위 '현재 디맥 판정'을 인게임 설정과 맞춘 뒤 '정밀 영점 측정 시작'을 누릅니다 (인게임 FAST/SLOW 표시 ON 권장).")
+
+                        if isBaselineStep {
+                            let fOk = tel.observedFastLabels >= targetBoundarySamples
+                            let sOk = tel.observedSlowLabels >= targetBoundarySamples
+                            HStack(spacing: 12) {
+                                boundarySampleProgress(
+                                    label: "FAST 표본",
+                                    count: tel.observedFastLabels,
+                                    target: targetBoundarySamples,
+                                    tint: fOk ? .green : .cyan
+                                )
+                                boundarySampleProgress(
+                                    label: "SLOW 표본",
+                                    count: tel.observedSlowLabels,
+                                    target: targetBoundarySamples,
+                                    tint: sOk ? .green : .orange
+                                )
+                            }
+                            if fOk && sOk {
+                                Text("양쪽 경계 표본이 충분히 모였습니다! 이제 '교정 종료 및 눈금 저장'을 누르세요.")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.green)
+                            } else if fOk {
+                                Text("FAST 충분히 모였어요! 이제 일부러 살짝 늦게(SLOW) 쳐 주세요.")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                            } else if sOk {
+                                Text("SLOW 충분히 모였어요! 이제 일부러 살짝 빠르게(FAST) 쳐 주세요.")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.cyan)
+                            } else {
+                                Text("쉬운 곡에서 일부러 살짝 빠르게(FAST), 일부러 살짝 늦게(SLOW) 각각 20회 이상 나오게 치세요.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text(verbatim: "고정된 기준 눈금(B₀)으로 측정 중입니다. 주력 난이도 곡을 1곡(빠른 확인) 또는 2~3곡 연속(평균) 친 뒤 종료를 누르세요.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if isBaselineStep {
+                        Text(verbatim: "1. 인게임 FAST/SLOW 표시를 켜고(ON), 쉬운 곡(SC 5↓ / MX 12↓)을 고르세요.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text("2. 디맥 창에서 서로 다른 3곡을 연속 플레이한 뒤 '측정 종료 및 영점 계산'을 누르면 곡별 편차가 상쇄된 영점이 나옵니다.")
+                        Text(verbatim: "2. 측정 켜둔 채로 일부러 빠르게 1판(FAST 20회↑) + 늦게 1판(SLOW 20회↑) 연속 치고 마지막에 종료를 누르세요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(verbatim: "1. 인게임 FAST/SLOW를 끄고(OFF 권장), 손이 편한 주력 난이도(99%+ 나오는 곡)로 치세요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(verbatim: "2. 빠른 수렴 확인은 동일곡 1판씩 2~3라운드, 곡별 편차까지 없애려면 한 라운드에 서로 다른 2~3곡 연속 후 종료하세요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(verbatim: "3. 추천 숫자를 게임에 넣고 [게임에서 +XX으로 바꿨어요]를 누르면 1ms 안으로 수렴합니다.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
+            }
+
+            // Round Convergence Strip (DmJudge-style visual cards)
+            if !vm.autoCenterRounds.isEmpty && !isBaselineStep {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("자동 중점 진행 기록")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("기록 초기화") {
+                            vm.clearAutoCenterRounds()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption2)
+                        .disabled(vm.isMeasuring)
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Array(vm.autoCenterRounds.enumerated()), id: \.element.id) { idx, round in
+                                if idx > 0 {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(.orange)
+                                }
+                                VStack(spacing: 2) {
+                                    Text("\(round.roundNumber)R · 판정타이밍")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(.secondary)
+                                    Text(formatSigned(round.playedTiming))
+                                        .font(.title3.monospacedDigit().bold())
+                                        .foregroundStyle(round.converged ? .green : .yellow)
+                                    Text(String(format: "%.1fms %@", abs(round.errorMs), round.errorMs < 0 ? "빠름" : "늦음"))
+                                        .font(.caption2.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(round.converged ? .green : (round.errorMs < 0 ? .cyan : .orange))
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Color(nsColor: .textBackgroundColor))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(round.converged ? Color.green : Color.secondary.opacity(0.25), lineWidth: round.converged ? 1.5 : 1)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+                }
             }
 
             if let msg = vm.statusMessage {
@@ -756,6 +1008,65 @@ struct SyncCalibratorView: View {
         .padding(14)
         .background(Color(nsColor: .controlBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func stepSelectorButton(
+        stepNumber: String,
+        title: String,
+        badgeText: String,
+        badgeColor: Color,
+        isSelected: Bool,
+        isDisabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text(stepNumber)
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(isSelected ? Color.accentColor : Color.secondary.opacity(0.2))
+                    .foregroundStyle(isSelected ? .white : .primary)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                Text(badgeText)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(badgeColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(badgeColor.opacity(0.14))
+                    .clipShape(Capsule())
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(isSelected ? Color.accentColor.opacity(0.12) : Color(nsColor: .textBackgroundColor))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(isSelected ? Color.accentColor : Color.secondary.opacity(0.22), lineWidth: isSelected ? 1.5 : 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .opacity(isDisabled ? 0.55 : 1.0)
+        .disabled(isDisabled)
+    }
+
+    private func boundarySampleProgress(label: String, count: Int, target: Int, tint: Color) -> some View {
+        let ratio = min(1.0, Double(count) / Double(max(1, target)))
+        return HStack(spacing: 6) {
+            Text("\(label) \(count)/\(target)")
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(tint)
+            ProgressView(value: ratio)
+                .tint(tint)
+                .frame(width: 72)
+            if count >= target {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.green)
+            }
+        }
     }
 
     private func permissionPill(_ title: String, granted: Bool, action: @escaping () -> Void) -> some View {
@@ -777,10 +1088,71 @@ struct SyncCalibratorView: View {
     // MARK: - 3. Precision Analysis Report
 
     private func analysisReportSection(_ r: SyncAnalysisReport) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        // Single source of truth for live error & target across the ENTIRE report card (top banner, metrics, AND bottom line!)
+        let timingCorrectionShift = r.zeroBiasLockedFromLabels
+            ? 0.0
+            : Double(vm.reportPlayedTiming - r.currentInGameTiming)
+        let adjustedError = r.effectiveMeanErrorMs + timingCorrectionShift
+        let acDelta = Int((-adjustedError).rounded())
+        let acTarget = max(-50, min(50, vm.reportPlayedTiming + acDelta))
+        let isWithin1Ms = abs(adjustedError) <= 1.0
+        let bracketTarget = (r.sessionMode == .autoCenter)
+            ? vm.adjacentBracketTarget(playedTiming: vm.reportPlayedTiming, errorMs: adjustedError)
+            : nil
+        let isAutoCenterConverged = isWithin1Ms || (bracketTarget != nil)
+        let finalConvergedTiming = isWithin1Ms ? vm.reportPlayedTiming : (bracketTarget ?? vm.reportPlayedTiming)
+        let isAutoCenterQualityOK = r.matchedNotes >= 80 && r.robustJitterMs <= 30.0
+
+        let unifiedBottomDiagnosis: String = {
+            if !r.silentLaneIndices.isEmpty || !r.hasCalibratedZeroBias {
+                return r.diagnosisText
+            }
+            if r.sessionMode == .calibrateBaseline {
+                let liveB0 = r.captureZeroBiasMs - Double(vm.reportPlayedTiming)
+                if r.zeroBiasLockedFromLabels && r.observedFastLabels >= 8 && r.observedSlowLabels >= 8 {
+                    let ciStr = r.zeroBiasCIHalfWidthMs.map { String(format: "±%.1fms", $0) } ?? "-"
+                    return String(
+                        format: "양쪽 경계(FAST %d회 / SLOW %d회)로 기준 눈금 B₀(%+.1fms, 정밀도 %@)을 고정했습니다. 이제 2단계 자동 중점으로 넘어가세요!",
+                        r.observedFastLabels, r.observedSlowLabels, liveB0, ciStr
+                    )
+                }
+                return r.diagnosisText
+            }
+            if !isAutoCenterQualityOK {
+                return "표본이 부족하거나(\(r.matchedNotes)노트) 흔들림이 큽니다(±\(String(format: "%.1f", r.robustJitterMs))ms). 1곡을 끝까지 다시 쳐 주세요."
+            }
+            if isWithin1Ms {
+                return String(
+                    format: "1ms 안으로 들어왔습니다! (%+.1fms) 지금 값(%@)을 확정 저장하세요. 타점 흔들림은 ±%.1fms입니다.",
+                    adjustedError, formatSigned(vm.reportPlayedTiming), r.robustJitterMs
+                )
+            }
+            if let bt = bracketTarget {
+                return String(
+                    format: "인접한 두 값 사이에서 0ms 정중앙을 통과했습니다! 더 가까운 값(%@)으로 확정 저장하세요. (이번 오차 %+.1fms, 흔들림 ±%.1fms)",
+                    formatSigned(bt), adjustedError, r.robustJitterMs
+                )
+            }
+            if acDelta > 0 {
+                return String(
+                    format: "평균 %.1fms 빠르게(FAST) 치고 있습니다. 게임 판정 타이밍을 %@ → %@ (%+d)으로 올린 뒤 [게임에서 바꿨어요]를 누르세요. (흔들림 ±%.1fms)",
+                    abs(adjustedError), formatSigned(vm.reportPlayedTiming), formatSigned(acTarget), acDelta, r.robustJitterMs
+                )
+            } else {
+                return String(
+                    format: "평균 %.1fms 느리게(SLOW) 치고 있습니다. 게임 판정 타이밍을 %@ → %@ (%+d)으로 내린 뒤 [게임에서 바꿨어요]를 누르세요. (흔들림 ±%.1fms)",
+                    abs(adjustedError), formatSigned(vm.reportPlayedTiming), formatSigned(acTarget), acDelta, r.robustJitterMs
+                )
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("정밀 영점 분석 결과", systemImage: "chart.bar.xaxis")
-                    .font(.headline)
+                Label(
+                    r.sessionMode == .calibrateBaseline ? "1단계: 기준 눈금(B₀) 교정 결과" : "2단계: 자동 중점 분석 결과",
+                    systemImage: "chart.bar.xaxis"
+                )
+                .font(.headline)
                 Spacer()
                 Text("신뢰도: \(r.confidence.displayName)")
                     .font(.caption.weight(.semibold))
@@ -791,7 +1163,7 @@ struct SyncCalibratorView: View {
                     .clipShape(Capsule())
             }
 
-            // Hero Recommendation Banner (guarded against key mismatches & uncalibrated capture lag)
+            // Hero Banner
             if !r.silentLaneIndices.isEmpty {
                 HStack(spacing: 12) {
                     Image(systemName: "keyboard.badge.exclamationmark")
@@ -810,96 +1182,186 @@ struct SyncCalibratorView: View {
                 .padding(14)
                 .background(Color.orange.opacity(0.12))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else if r.sessionMode == .calibrateBaseline {
+                let twoSidedOK = r.zeroBiasLockedFromLabels && r.observedFastLabels >= 8 && r.observedSlowLabels >= 8
+                let liveB0 = r.captureZeroBiasMs - Double(vm.reportPlayedTiming)
+                let ciText = r.zeroBiasCIHalfWidthMs.map { String(format: "±%.1fms", $0) } ?? "-"
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 14) {
+                        Image(systemName: twoSidedOK ? "checkmark.seal.fill" : "scope")
+                            .font(.title2)
+                            .foregroundStyle(twoSidedOK ? .green : .orange)
+                        VStack(alignment: .leading, spacing: 4) {
+                            if twoSidedOK {
+                                Text(String(format: "기준 눈금(B₀ %+.1fms) 고정 완료! (정밀도 %@)", liveB0, ciText))
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.green)
+                                Text("양쪽 경계(FAST \(r.observedFastLabels)회 / SLOW \(r.observedSlowLabels)회)가 충분히 모였습니다. 이제 인게임 FAST/SLOW를 끄고 2단계 자동 중점으로 넘어가세요.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if r.zeroBiasLockedFromLabels {
+                                Text("한쪽 경계 표본이 부족합니다 (FAST \(r.observedFastLabels)회 / SLOW \(r.observedSlowLabels)회)")
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.orange)
+                                Text(String(format: "임시 계산된 B₀는 %+.1fms(정밀도 %@)입니다. 정확도를 높이려면 부족한 쪽을 8회 이상 채워 다시 1판 치는 걸 권장합니다.", liveB0, ciText))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("FAST/SLOW 표본이 부족합니다 (FAST \(r.observedFastLabels)회 / SLOW \(r.observedSlowLabels)회)")
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.orange)
+                                Text("쉬운 곡에서 인게임 FAST/SLOW 표시를 켠 상태로 일부러 빠르게·늦게 각각 15회 이상 나오게 쳐 주세요.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 6) {
+                            if twoSidedOK {
+                                Button {
+                                    vm.confirmSolvedBaselineAndProceed(fromReport: r)
+                                } label: {
+                                    Label("2단계: 자동 중점으로 이동", systemImage: "arrow.right.circle.fill")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.green)
+                                .controlSize(.large)
+                            } else if r.zeroBiasLockedFromLabels {
+                                Button("이 눈금으로 2단계 진행") {
+                                    vm.confirmSolvedBaselineAndProceed(fromReport: r)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                            } else {
+                                Button("현재를 기준(0ms)으로 잠그기") {
+                                    vm.lockCurrentAsZeroBaseline(fromReport: r)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .disabled(r.matchedNotes < 20)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Text("교정 시 사용한 인게임 디맥 판정값:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Stepper(value: $vm.reportPlayedTiming, in: -50...50) {
+                            Text(formatSigned(vm.reportPlayedTiming))
+                                .font(.caption.monospacedDigit().bold())
+                                .frame(width: 34, alignment: .trailing)
+                        }
+                        Spacer()
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(14)
+                .background((twoSidedOK ? Color.green : Color.orange).opacity(0.11))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             } else if !r.hasCalibratedZeroBias {
-                HStack(spacing: 14) {
+                HStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.title2)
                         .foregroundStyle(.orange)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("캡처 지연 자동 교정 대기 중 (FAST/SLOW 글자 \(r.observedFastLabels + r.observedSlowLabels)건 감지)")
+                        Text("기준 눈금(B₀)이 아직 고정되지 않았습니다")
                             .font(.subheadline.bold())
                             .foregroundStyle(.orange)
-                        Text(String(format: "원시 측정값(%+.1fms)에는 macOS 화면 캡처 지연(~20~40ms)이 포함되어 있어 추천값을 숨겼습니다. FAST/SLOW가 3회 이상 뜨게 치거나, 현재 판정이 잘 맞는 상태라면 오른쪽 버튼으로 기준(0ms)을 1회 잠가 주세요.", r.rawTrimmedMeanErrorMs))
+                        Text("먼저 위에서 '1단계: 기준 눈금(B₀) 1회 교정'을 완료해 주세요.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
-                    Button {
-                        vm.lockCurrentAsZeroBaseline(fromReport: r)
-                    } label: {
-                        Text("현재를 기준(0ms)으로 잠그기")
-                            .font(.caption.weight(.semibold))
+                }
+                .padding(14)
+                .background(Color.orange.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else if !isAutoCenterQualityOK {
+                HStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("이번 라운드 표본이 부족하거나 흔들림이 큽니다")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.orange)
+                        Text("매칭 \(r.matchedNotes)노트 (최소 80노트 필요) · 흔들림 ±\(String(format: "%.1f", r.robustJitterMs))ms. 1곡을 끝까지 친 뒤 다시 계산해 주세요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                    .disabled(r.matchedNotes < 20)
+                    Spacer()
                 }
                 .padding(14)
                 .background(Color.orange.opacity(0.12))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
             } else {
-                // Live recalculation from `vm.reportPlayedTiming` so fixing a forgotten stepper updates immediately!
-                let liveDelta = Int((-r.effectiveMeanErrorMs).rounded())
-                let liveRecommended = max(-50, min(50, vm.reportPlayedTiming + liveDelta))
-                let liveExactOptimal = Double(vm.reportPlayedTiming) - r.effectiveMeanErrorMs
-                let isAlreadyOptimal = abs(r.effectiveMeanErrorMs) <= 2.0
-                let existingPrevNotes = vm.existingProfileForCurrentDevice?.accumulatedNotes ?? 0
-                let cumulativeProj = SyncProfileStore.projectCumulativeOptimal(
-                    existingProfile: vm.existingProfileForCurrentDevice,
-                    newMatchedNotes: r.matchedNotes,
-                    newExactOptimalTiming: liveExactOptimal
-                )
-
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 14) {
                         VStack(alignment: .leading, spacing: 4) {
-                            if isAlreadyOptimal {
-                                Label("영점 정렬 완료! 지금 값(\(formatSigned(vm.reportPlayedTiming)))을 그대로 유지하세요", systemImage: "checkmark.seal.fill")
-                                    .font(.subheadline.bold())
-                                    .foregroundStyle(.green)
-                                Text(String(format: "이번 세션 미세 오차 %+.1fms (최적 ±2.0ms 이내 · 정밀 추정 %+.1f)", r.effectiveMeanErrorMs, liveExactOptimal))
+                            if isAutoCenterConverged {
+                                Label(
+                                    isWithin1Ms
+                                        ? "1ms 안으로 들어왔어요! 영점 \(formatSigned(finalConvergedTiming)) 확정"
+                                        : "인접 두 값 사이 정중앙 수렴! 영점 \(formatSigned(finalConvergedTiming)) 확정",
+                                    systemImage: "checkmark.seal.fill"
+                                )
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.green)
+                                Text(String(format: "이번 라운드 오차 %+.1fms (%@) · 매칭 %d노트 · 흔들림 ±%.1fms", adjustedError, adjustedError < 0 ? "빠름" : "늦음", r.matchedNotes, r.robustJitterMs))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else {
-                                Text("추천 인게임 판정 타이밍 조절")
+                                Text("자동 중점 \(vm.autoCenterRounds.count + 1)라운드 추천")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                    Text(formatSigned(liveRecommended))
+                                    Text(formatSigned(acTarget))
                                         .font(.system(size: 32, weight: .bold, design: .rounded))
                                         .foregroundStyle(Color.accentColor)
-                                    Text(String(format: "(방금 설정 %@에서 %+d 조정 · 정밀 %+.1f)", formatSigned(vm.reportPlayedTiming), liveDelta, liveExactOptimal))
+                                    Text(String(format: "(방금 설정 %@에서 %+d 조정 · %.1fms %@)", formatSigned(vm.reportPlayedTiming), acDelta, abs(adjustedError), adjustedError < 0 ? "빠름" : "늦음"))
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(.secondary)
                                 }
+                                Text("다 쟀어요! 게임 설정에서 판정 타이밍을 \(formatSigned(acTarget))으로 바꾸고 오른쪽 버튼을 누르세요.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                         Spacer()
                         VStack(alignment: .trailing, spacing: 6) {
-                            if existingPrevNotes > 0 && r.matchedNotes >= 40 {
+                            if isAutoCenterConverged {
                                 Button {
-                                    vm.saveCurrentDeviceProfile(timing: cumulativeProj.roundedOptimalTiming, fromReport: r, accumulate: true)
+                                    vm.recordFinalAutoCenterConvergence(
+                                        timing: finalConvergedTiming,
+                                        errorMs: adjustedError,
+                                        fromReport: r
+                                    )
                                 } label: {
-                                    Label("누적 합산 \(formatSigned(cumulativeProj.roundedOptimalTiming)) 저장 (\(cumulativeProj.totalNotes)노트)", systemImage: "checkmark.seal.fill")
+                                    Label("확정 영점 \(formatSigned(finalConvergedTiming)) 저장", systemImage: "checkmark.seal.fill")
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .tint(isAlreadyOptimal ? .green : .accentColor)
+                                .tint(.green)
+                                .controlSize(.large)
+                            } else {
+                                Button {
+                                    vm.applyAutoCenterAdjustment(
+                                        newTiming: acTarget,
+                                        errorMs: adjustedError,
+                                        fromReport: r
+                                    )
+                                } label: {
+                                    Label("게임에서 \(formatSigned(acTarget))으로 바꿨어요", systemImage: "arrow.triangle.2.circlepath")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.large)
 
-                                Button("이번 결과(\(formatSigned(isAlreadyOptimal ? vm.reportPlayedTiming : liveRecommended)))만 단독 저장") {
-                                    vm.saveCurrentDeviceProfile(timing: isAlreadyOptimal ? vm.reportPlayedTiming : liveRecommended, fromReport: r, accumulate: false)
+                                Button("이 값(\(formatSigned(acTarget))) 바로 최종 저장") {
+                                    vm.saveCurrentDeviceProfile(timing: acTarget, fromReport: r)
                                 }
                                 .buttonStyle(.link)
                                 .font(.caption2)
-                            } else {
-                                Button {
-                                    vm.saveCurrentDeviceProfile(timing: isAlreadyOptimal ? vm.reportPlayedTiming : liveRecommended, fromReport: r, accumulate: true)
-                                } label: {
-                                    Label("영점 \(formatSigned(isAlreadyOptimal ? vm.reportPlayedTiming : liveRecommended)) 저장", systemImage: "checkmark.seal.fill")
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(isAlreadyOptimal ? .green : .accentColor)
-                                .disabled(r.matchedNotes < 15)
                             }
                         }
                     }
@@ -918,25 +1380,23 @@ struct SyncCalibratorView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        if existingPrevNotes > 0 && r.matchedNotes >= 40 {
-                            Text(String(format: "누적 %d회 종합: %@ (%+.1f)", cumulativeProj.totalSessions, formatSigned(cumulativeProj.roundedOptimalTiming), cumulativeProj.exactOptimalTiming))
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(.green)
-                        }
+                        Text("라운드 \(vm.autoCenterRounds.count + 1) 진행 중")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(isAutoCenterConverged ? .green : Color.accentColor)
                     }
                     .padding(.top, 4)
                 }
                 .padding(14)
-                .background((isAlreadyOptimal ? Color.green : Color.accentColor).opacity(0.09))
+                .background((isAutoCenterConverged ? Color.green : Color.accentColor).opacity(0.09))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
             }
 
-            // 4 Metrics Grid
+            // 4 Metrics Grid (100% synced with top banner!)
             HStack(spacing: 10) {
                 metricBox(
-                    title: "평균 타점 오차",
-                    value: String(format: "%+.1f ms", r.effectiveMeanErrorMs),
-                    subtitle: r.effectiveMeanErrorMs < -1.0 ? "빠르게 침 (FAST)" : (r.effectiveMeanErrorMs > 1.0 ? "느리게 침 (SLOW)" : "정중앙")
+                    title: "이번 라운드 타점 오차",
+                    value: String(format: "%+.1f ms", adjustedError),
+                    subtitle: abs(adjustedError) <= 1.0 ? "1ms 이내 정중앙" : (adjustedError < 0 ? "빠르게 침 (FAST)" : "느리게 침 (SLOW)")
                 )
                 metricBox(
                     title: "타점 흔들림 (일관성)",
@@ -946,7 +1406,9 @@ struct SyncCalibratorView: View {
                 metricBox(
                     title: "매칭 노트 수",
                     value: "\(r.matchedNotes)개",
-                    subtitle: "채터링 \(r.chatterCount)회 · 글자 F \(r.observedFastLabels)/S \(r.observedSlowLabels)"
+                    subtitle: r.sessionMode == .calibrateBaseline
+                        ? "FAST \(r.observedFastLabels) / SLOW \(r.observedSlowLabels)"
+                        : "채터링 \(r.chatterCount)회 · B₀ 고정"
                 )
                 metricBox(
                     title: "예상 MAX 100% 비율",
@@ -968,7 +1430,7 @@ struct SyncCalibratorView: View {
                             .foregroundStyle(.green)
                     } else if r.hasCalibratedZeroBias {
                         HStack(spacing: 6) {
-                            Text(String(format: "저장된 캡처 기준 보정 적용 (%+.1fms)", r.captureZeroBiasMs))
+                            Text(String(format: "저장된 캡처 기준 보정 적용 (%+.1fms)", r.captureZeroBiasMs + timingCorrectionShift))
                                 .font(.caption2)
                                 .foregroundStyle(.green)
                             Button("기준 초기화") {
@@ -1017,7 +1479,7 @@ struct SyncCalibratorView: View {
                         let keyName = lane < vm.layout.laneKeyCodes.count ? MacKeyCodeMapper.label(for: vm.layout.laneKeyCodes[lane]) : "L\(lane + 1)"
                         if let m = r.perLaneMeanMs[lane] {
                             let cnt = r.perLaneMatchCounts[lane] ?? 0
-                            Text(String(format: "%@: %+.1fms (%d)", keyName, m, cnt))
+                            Text(String(format: "%@: %+.1fms (%d)", keyName, m + timingCorrectionShift, cnt))
                                 .font(.caption.monospacedDigit())
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 3)
@@ -1037,7 +1499,7 @@ struct SyncCalibratorView: View {
                 }
             }
 
-            Text(r.diagnosisText)
+            Text(unifiedBottomDiagnosis)
                 .font(.caption)
                 .foregroundStyle(.primary)
                 .padding(10)
@@ -1280,7 +1742,7 @@ struct SyncCalibratorView: View {
                     get: { vm.layout.judgmentLineY },
                     set: {
                         if abs($0 - vm.layout.judgmentLineY) >= 0.002 {
-                            vm.layout.calibratedCaptureZeroBiasMs = nil
+                            vm.invalidateZeroBaselineForGeometryChange()
                         }
                         vm.layout.judgmentLineY = $0
                         vm.layout.isConfigured = true

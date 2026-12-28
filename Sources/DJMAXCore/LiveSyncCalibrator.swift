@@ -411,6 +411,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var keyCodeToLane: [UInt16: Int] = [:]
 
     private var isRunningSession = false
+    private var enableVisionOCR = true
     private var sessionStartHostSec: Double = 0
     private var framesProcessed = 0
     private var lastCapturedHeight: Int = 720
@@ -442,6 +443,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     /// Starts live zero-overlay precision measurement on the active `DJMAX RESPECT V` window.
     public func start(
         layout: GearLayoutConfig,
+        enableVisionOCR: Bool = true,
         onTelemetry: @escaping @Sendable (LiveSyncTelemetry) -> Void
     ) async throws {
         guard Self.hasScreenRecordingPermission() else {
@@ -475,6 +477,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             self.lastVisionSawSlow = false
             self.isVisionBusy = false
             self.sessionStartHostSec = Self.currentHostTimeSec()
+            self.enableVisionOCR = enableVisionOCR
             self.isRunningSession = true
             self.onTelemetry = onTelemetry
         }
@@ -524,6 +527,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
     /// Stops live capture cleanly and returns the full precision `SyncAnalysisReport`.
     public func stopAndAnalyze(
+        mode: SyncSessionMode = .autoCenter,
         currentInGameTiming: Int,
         fallbackZeroBiasAtTimingZeroMs: Double? = nil
     ) async -> SyncAnalysisReport {
@@ -557,6 +561,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             arrivals: finalArrivals,
             keyEvents: finalKeys,
             gameLabels: finalLabels,
+            mode: mode,
             currentInGameTiming: currentInGameTiming,
             fallbackZeroBiasAtTimingZeroMs: fallbackZeroBiasAtTimingZeroMs,
             expectedLaneCount: laneCount
@@ -755,10 +760,14 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
     private func maybeScheduleVisionLabelScan(pixelBuffer: CVPixelBuffer, timestampSec: Double, layout: GearLayoutConfig) {
         stateLock.lock()
+        guard enableVisionOCR else {
+            stateLock.unlock()
+            return
+        }
         // Only run Vision OCR while actively playing (recent note arrival or lane key press within 1.2s)
         // so song-select menus, pause overlays, and result screens between songs never emit fake FAST/SLOW labels!
         let isActivelyPlaying = (timestampSec - lastGameplayActivitySec) <= 1.2
-        let shouldRun = isActivelyPlaying && !isVisionBusy && (timestampSec - lastVisionScanSec >= 0.075)
+        let shouldRun = isActivelyPlaying && !isVisionBusy && (timestampSec - lastVisionScanSec >= 0.065)
         if shouldRun {
             isVisionBusy = true
             lastVisionScanSec = timestampSec
@@ -817,11 +826,11 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             self.lastVisionSawFast = sawFast
             self.lastVisionSawSlow = sawSlow
             if sawFast != sawSlow && self.isRunningSession {
-                // Rising-edge trigger prevents a single lingering 300ms FAST/SLOW flash from double-counting,
-                // while still allowing back-to-back stream triggers every >= 380ms.
+                // Rising-edge trigger prevents a single lingering flash from double-counting,
+                // while capturing consecutive intentional FAST/SLOW boundary hits cleanly every >= 240ms.
                 let isRisingEdge = sawFast ? !prevFast : !prevSlow
                 let dt = timestampSec - self.lastVisionLabelSec
-                if (isRisingEdge && dt >= 0.14) || dt >= 0.38 {
+                if (isRisingEdge && dt >= 0.12) || dt >= 0.24 {
                     self.lastVisionLabelSec = timestampSec
                     self.gameLabels.append(GameJudgmentLabelEvent(timestampSec: timestampSec, isFast: sawFast))
                 }

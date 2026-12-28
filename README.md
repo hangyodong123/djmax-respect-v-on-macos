@@ -113,16 +113,19 @@ cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
 
 ## 정밀 영점 조절기
 
-맥북 내장 스피커(`18ms`)에서 유선 이어폰(`4ms`)이나 외장 모니터로 바꾸면 소리 지연과 주사율이 달라져 기존 판정 타이밍이 어긋납니다. 런처 상단의 **영점 조절** 기능은 게임 위에 오버레이를 띄우지 않고(`Direct` 출력 유지) 백그라운드에서 노트 도달 시각과 키 입력 시각, `FAST`/`SLOW` 비율을 분석해 본인 장비에 맞는 판정값을 계산합니다.
+맥북 내장 스피커(`18ms`)에서 유선 이어폰(`4ms`)이나 외장 모니터로 바꾸면 소리 지연과 주사율이 달라져 기존 판정 타이밍이 어긋납니다. 런처 상단의 **영점 조절** 기능은 게임 위에 오버레이를 띄우지 않고(`Direct` 출력 유지) 백그라운드에서 노트 도달 시각과 키 입력 시각을 비교해 최적의 판정 타이밍을 계산합니다.
 
-| 1. macOS 권한 허용 (최초 1회) | 2. 기어 / 판정선 자동 감지 및 키 설정 | 3. 3곡 측정 후 영점 저장 |
+> [!NOTE]
+> 2단계 경계 교정 및 자동 중점(오토 저지) 방식은 [DmJudge (디맥냥이)](https://github.com/rne123/DmJudge) 프로젝트의 아이디어를 참고해 원작자 허락을 받아 macOS 네이티브(Swift / `ScreenCaptureKit` / `CGEventTap`)로 구현했습니다.
+
+| 1. macOS 권한 허용 (최초 1회) | 2. 기어 / 판정선 자동 감지 및 키 설정 | 3. 자동 중점 (`1ms` 이내 수렴) |
 |---|---|---|
-| ![권한 허용 안내 화면](docs/img/sync-calibrator-permissions.png) | ![기어 및 판정선 자동 감지 화면](docs/img/sync-calibrator-gear.jpg) | ![정밀 영점 분석 결과 화면](docs/img/sync-calibrator-result.png) |
+| ![권한 허용 안내 화면](docs/img/sync-calibrator-permissions.png) | ![기어 및 판정선 자동 감지 화면](docs/img/sync-calibrator-gear.jpg) | ![자동 중점 영점 수렴 결과 화면](docs/img/sync-calibrator-result.png) |
 
 1. **영점 조절** 창에서 macOS 권한 2개(`화면 기록`, `입력 모니터링`)를 허용하고 런처를 다시 엽니다.
 2. 버튼 모드와 키 배열(예: `DFJK` / `DFKL`)을 맞춘 뒤, 플레이 화면에서 **게임 화면 스냅샷 가져오기 → 기어 + 판정선 자동 감지**를 누릅니다. (최초 1회)
-3. `현재 디맥 판정`을 인게임 값과 맞춘 뒤 **정밀 영점 측정 시작**을 누르고 서로 다른 **3곡을 연속 플레이**한 다음 **측정 종료**를 누릅니다. (인게임 `FAST/SLOW 표시 ON` 권장)
-4. 추천값을 저장하면 이후 스피커, 이어폰, 모니터를 바꿀 때 오디오 지연 차이를 `1ms` 단위로 자동 환산해 줍니다.
+3. **1단계 기준 눈금(`B₀`) 1회 교정**: 인게임 `FAST/SLOW`를 켠 상태로 쉬운 곡(`SC 5↓` / `MX 12↓`)에서 일부러 빠르게 1판(`FAST 20회↑`) + 늦게 1판(`SLOW 20회↑`) 연속 플레이 후 종료해 캡처 지연을 고정합니다.
+4. **2단계 자동 중점 (오토 저지)**: 인게임 `FAST/SLOW`를 끄고 평소 난이도로 1~3곡 플레이한 뒤, 추천 숫자를 게임에 넣고 **게임에서 +XX으로 바꿨어요**를 누르면 `1ms` 안쪽으로 수렴합니다. 저장해 두면 이후 출력 장치를 바꿀 때 오디오 지연 차이를 `1ms` 단위로 자동 환산해 줍니다.
 
 ---
 
@@ -195,9 +198,10 @@ CLI="/Applications/DJMAX Launcher.app/Contents/Resources/djmax-cli"
 
 ---
 
-## 라이선스 및 저작권
+## 라이선스 및 참고 프로젝트
 
 - 런처 UI, 호스트 최적화 엔진, CLI (`Sources/`, `Tests/`): **MIT License** ([LICENSE](LICENSE))
 - Wine 패치 및 `MacCoreASIO` 드라이버 (`scripts/patches/`, `driver/maccoreasio/`): **LGPL-2.1-or-later** ([LICENSE-LGPL-2.1](LICENSE-LGPL-2.1))
+- 정밀 영점 조절기 참고 레퍼런스: [DmJudge (디맥냥이)](https://github.com/rne123/DmJudge) (2단계 경계 교정 및 자동 중점 흐름 참고, 원작자 허락 하에 macOS 네이티브 구현)
 - 《DJMAX RESPECT V》 게임 본체 및 리소스의 모든 저작권은 NEOWIZ 및 Rocky Studio에 있습니다.
 - 이 프로젝트는 비공식 오픈소스이며 NEOWIZ, Rocky Studio, CodeWeavers, Valve, Steinberg와 무관합니다. 본문에 언급된 제품명과 상표는 각 권리자의 자산입니다.

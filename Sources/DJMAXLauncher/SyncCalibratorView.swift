@@ -849,6 +849,12 @@ struct SyncCalibratorView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             vm.refreshPermissions()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            // Always clear cached game-window display on any display topology / refresh-rate change
+            // (even when the launcher's own NSScreen.main did not change in a dual-monitor setup).
+            vm.detectedGameDisplayName = nil
+            vm.detectedGameDisplayHz = nil
+        }
         .onChange(of: envSyncKey) { _, _ in
             vm.updateEnvironment(
                 hardware: hardware,

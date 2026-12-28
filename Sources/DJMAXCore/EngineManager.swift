@@ -318,7 +318,7 @@ public struct EngineManager {
         if needsDownload {
             progress(EngineInstallProgress(phase: "저지연 엔진 다운로드 준비 중...", fraction: 0.08))
             var request = URLRequest(url: release.archiveURL)
-            request.timeoutInterval = 1800
+            request.timeoutInterval = 60
             request.setValue("DJMAX-Mac-Launcher/0.2", forHTTPHeaderField: "User-Agent")
 
             try? fm.removeItem(at: partFile)

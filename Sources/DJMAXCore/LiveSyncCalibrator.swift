@@ -1142,20 +1142,33 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]]
+        let frameInfo = attachments?.first
+        // Ignore non-complete ScreenCaptureKit status frames (.blank, .idle, .suspended, .started)
+        // so empty/transitional surfaces never trigger false resize aborts or corrupt pixel tracking!
+        if let rawStatus = frameInfo?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: rawStatus),
+           status != .complete {
+            return
+        }
+
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
         let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
         guard let base = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else { return }
 
-        let contentSize: (Int, Int) = {
-            if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-               let dict = attachments.first,
-               let rectDict = dict[.contentRect] as? NSDictionary,
-               let rect = CGRect(dictionaryRepresentation: rectDict),
-               rect.width > 10 && rect.height > 10 {
-                return (Int(rect.width.rounded()), Int(rect.height.rounded()))
+        // `SCStreamFrameInfo.contentRect` is in logical points; multiply by `.scaleFactor` to get surface pixels,
+        // and keep optional (nil when absent) so points are NEVER mixed with raw pixel-buffer fallback dimensions.
+        let contentPixelSize: (Int, Int)? = {
+            guard let dict = frameInfo,
+                  let rectDict = dict[.contentRect] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: rectDict),
+                  rect.width > 10 && rect.height > 10 else {
+                return nil
             }
-            return (w, h)
+            let scale = (dict[.scaleFactor] as? NSNumber)?.doubleValue ?? 1.0
+            let safeScale = max(0.5, scale)
+            return (Int((Double(rect.width) * safeScale).rounded()), Int((Double(rect.height) * safeScale).rounded()))
         }()
 
         var resizeAbortCallback: (@Sendable (String) -> Void)?
@@ -1167,22 +1180,32 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
             stateLock.unlock()
             return
         }
+        var didResize = false
         if self.initialBufferWidth == 0 {
             self.initialBufferWidth = w
             self.initialBufferHeight = h
-            self.initialContentWidth = contentSize.0
-            self.initialContentHeight = contentSize.1
         } else if Self.hasSignificantFrameResize(
             initialWidth: self.initialBufferWidth,
             initialHeight: self.initialBufferHeight,
             currentWidth: w,
             currentHeight: h
-        ) || Self.hasSignificantFrameResize(
-            initialWidth: self.initialContentWidth,
-            initialHeight: self.initialContentHeight,
-            currentWidth: contentSize.0,
-            currentHeight: contentSize.1
         ) {
+            didResize = true
+        }
+        if let cs = contentPixelSize {
+            if self.initialContentWidth == 0 {
+                self.initialContentWidth = cs.0
+                self.initialContentHeight = cs.1
+            } else if Self.hasSignificantFrameResize(
+                initialWidth: self.initialContentWidth,
+                initialHeight: self.initialContentHeight,
+                currentWidth: cs.0,
+                currentHeight: cs.1
+            ) {
+                didResize = true
+            }
+        }
+        if didResize {
             resizeStoppedGen = self.sessionGeneration
             self.sessionGeneration &+= 1
             self.isRunningSession = false

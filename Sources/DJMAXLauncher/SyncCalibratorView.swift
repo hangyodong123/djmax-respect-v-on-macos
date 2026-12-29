@@ -1168,7 +1168,7 @@ final class SyncCalibratorViewModel: ObservableObject {
                 }
                 self.activeMeasurementEnvironment = self.currentEnvironmentSnapshot
                 self.statusMessage = isBaseline
-                    ? "1단계 기준 눈금 교정 시작! 쉬운 곡(MX 10 이하, 사이드 트랙 없는 곡 권장)에서 일부러 빠르게(FAST) 20회, 늦게(SLOW) 20회(최소 각 8회) 쳐 주세요."
+                    ? "1단계 시작! 쉬운 곡(MX 10↓)에서 MAX 100%·90%가 섞이도록 살짝 빠르게 1판(FAST 20↑) + 늦게 1판(SLOW 20↑) 연속 쳐 주세요."
                     : (self.isLastRoundConverged
                         ? "추가 검증 라운드 시작! 인게임 FAST/SLOW를 끄고 평소 손 박자대로 1~3곡 치세요."
                         : "자동 중점 \(self.nextRoundNumber)라운드 시작! 인게임 FAST/SLOW를 끄고 평소 손 박자대로 1곡 편하게 치세요.")
@@ -1572,7 +1572,7 @@ struct SyncCalibratorView: View {
                     badge: "1단계",
                     badgeColor: .orange,
                     title: "기준 눈금(B₀) 1회 교정 (최초 1회)",
-                    detail: "인게임 FAST/SLOW를 켜고(ON), 쉬운 곡(MX 10↓)에서 일부러 빠르게 20회 + 늦게 20회 쳐서 화면 캡처 지연을 한 번만 잠급니다."
+                    detail: "FAST/SLOW ON · 쉬운 곡(MX 10↓)에서 MAX 100%·90%가 섞이도록 살짝 빠르게 1판 + 늦게 1판 연속 플레이. 처음(0)이면 1단계만 음소거 후 노란선 위·아래를 보고 치세요."
                 )
                 guideStepCard(
                     badge: "2단계",
@@ -1979,6 +1979,25 @@ struct SyncCalibratorView: View {
                 }
             }
 
+            if isBaselineStep, vm.audioTelemetry?.isBluetooth == true, !vm.isMeasuring {
+                HStack(spacing: 8) {
+                    Image(systemName: "earbuds")
+                        .foregroundStyle(.orange)
+                    Text("블루투스 지연 감지: 1단계는 음소거 후 눈으로 교정하거나 유선 이어폰·스피커 사용을 권장합니다.")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(9)
+                .background(Color.orange.opacity(0.11))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
             if !isBaselineStep, let mismatchWarning = vm.baselineEnvironmentMismatchReason, !vm.isMeasuring {
                 HStack(spacing: 10) {
                     Image(systemName: "display.trianglebadge.exclamationmark")
@@ -2086,15 +2105,15 @@ struct SyncCalibratorView: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.green)
                             } else if fOk {
-                                Text("FAST 충분히 모였어요! 이제 일부러 살짝 늦게(SLOW) 쳐 주세요.")
+                                Text("FAST 충분! 다음 곡에서 노란선을 살짝 지난 뒤 눌러 SLOW를 채우세요.")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.orange)
                             } else if sOk {
-                                Text("SLOW 충분히 모였어요! 이제 일부러 살짝 빠르게(FAST) 쳐 주세요.")
+                                Text("SLOW 충분! 다음 곡에서 노란선 직전에 눌러 FAST를 채우세요.")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.cyan)
                             } else {
-                                Text("쉬운 곡에서 일부러 살짝 빠르게(FAST), 일부러 살짝 늦게(SLOW) 각각 20회 이상 나오게 치세요.")
+                                Text("MAX 100%·90%(FAST/SLOW)가 섞이도록 살짝 빠르게 1판 + 늦게 1판 치세요.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -2104,12 +2123,16 @@ struct SyncCalibratorView: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else if isBaselineStep {
-                        Text(verbatim: "1. 인게임 FAST/SLOW 표시를 켜고(ON), 쉬운 곡(MX 10 이하, 사이드 트랙 없는 곡 권장)을 고르세요.")
+                        Text(verbatim: "1. 인게임 FAST/SLOW 켜고(ON), 쉬운 곡(MX 10↓ · 사이드 트랙 없는 곡 권장)을 고르세요.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text(verbatim: "2. 측정 켜둔 채로 일부러 빠르게 1판(FAST 20회↑) + 늦게 1판(SLOW 20회↑) 연속 치고 마지막에 종료를 누르세요.")
+                        Text(verbatim: "2. MAX 100%·90%(FAST/SLOW)가 섞일 정도로만 살짝 빠르게 1판 + 늦게 1판 연속 친 뒤 종료하세요.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        Label("처음(0)이면 1단계만 음소거 후 노란선 위(FAST)·아래(SLOW)를 보고 치세요. (기존 판정이 있으면 소리 ON)", systemImage: "speaker.slash")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text(verbatim: "1. 인게임 FAST/SLOW를 끄고(OFF 권장), 손이 편한 주력 난이도(99%+ 나오는 곡)로 치세요.")
                             .font(.caption)

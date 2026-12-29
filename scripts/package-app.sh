@@ -18,6 +18,9 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_DIR/DJMAXLauncher" "$APP_DIR/Contents/MacOS/DJMAXLauncher"
 cp "$BIN_DIR/djmax-cli" "$APP_DIR/Contents/Resources/djmax-cli"
 cp "$ROOT_DIR/scripts/install-engine.sh" "$APP_DIR/Contents/Resources/install-engine.sh"
+if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
+    cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
 chmod +x "$APP_DIR/Contents/MacOS/DJMAXLauncher" "$APP_DIR/Contents/Resources/djmax-cli" "$APP_DIR/Contents/Resources/install-engine.sh"
 
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
@@ -29,6 +32,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <string>ko</string>
     <key>CFBundleExecutable</key>
     <string>DJMAXLauncher</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>org.djmaxmac.launcher</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -70,5 +75,6 @@ echo "==> Packaged native macOS app at: $APP_DIR"
 if [ "${DJMAX_SKIP_APPLICATIONS_SYNC:-0}" != "1" ] && [ -d "/Applications/$APP_NAME" ] && [ -w "/Applications" ] && [ -w "/Applications/$APP_NAME" ]; then
     rm -rf "/Applications/$APP_NAME"
     cp -R "$APP_DIR" "/Applications/$APP_NAME"
+    touch "/Applications/$APP_NAME"
     echo "==> Synced existing install at: /Applications/$APP_NAME"
 fi

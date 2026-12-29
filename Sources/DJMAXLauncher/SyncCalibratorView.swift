@@ -73,6 +73,8 @@ final class SyncCalibratorViewModel: ObservableObject {
         }
     }
     @Published var isGearSetupExpanded: Bool = true
+    @Published var prioritizeGearSetupFirst: Bool = false
+    @Published var showGuidePopover: Bool = false
     @Published var activeStep: SyncSessionMode = .calibrateBaseline
     @Published var autoCenterRounds: [AutoCenterRoundRecord] = [] {
         didSet {
@@ -147,6 +149,7 @@ final class SyncCalibratorViewModel: ObservableObject {
         let loadedLayout = SyncProfileStore.loadGearLayout()
         self.layout = loadedLayout
         self.isGearSetupExpanded = !loadedLayout.hasBeenConfigured
+        self.prioritizeGearSetupFirst = !loadedLayout.hasBeenConfigured
         refreshPermissions()
 
         if let rec = currentRecommendation.suggestedJudgmentTiming {
@@ -800,6 +803,10 @@ final class SyncCalibratorViewModel: ObservableObject {
         }
         stopListeningForLaneKey()
         saveLayout()
+        if layout.hasBeenConfigured {
+            prioritizeGearSetupFirst = false
+            isGearSetupExpanded = false
+        }
         errorMessage = nil
         lastReport = nil
         lastSavedConvergedRoundNumber = nil
@@ -1071,11 +1078,20 @@ struct SyncCalibratorView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Label("정밀 영점 조절 · 장치별 싱크 프로필", systemImage: "metronome.fill")
                         .font(.title3.bold())
-                    Text("노트 도달 시각과 키 입력 시각(ms)을 백그라운드에서 비교해 최적의 인게임 판정 타이밍 숫자를 계산합니다 (오버레이 없음 · Direct 유지)")
+                    Text("화면의 노트 도달 시각과 키 입력 시각(ms)을 비교해 최적의 인게임 판정 숫자를 찾아 드립니다 (오버레이 없음 · Direct 유지)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button {
+                    vm.showGuidePopover.toggle()
+                } label: {
+                    Label("사용 가이드", systemImage: "questionmark.circle")
+                }
+                .help("처음 사용하는 분을 위한 3단계 영점 측정 요약 가이드를 엽니다.")
+                .popover(isPresented: $vm.showGuidePopover, arrowEdge: .bottom) {
+                    syncCalibratorGuidePopover
+                }
                 Button("닫기") {
                     vm.cleanupBeforeDismiss()
                     onClose()
@@ -1090,11 +1106,19 @@ struct SyncCalibratorView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     deviceProfileSection
                     if vm.hasAllRequiredPermissions {
-                        liveMeasurementSection
-                        if let report = vm.lastReport {
-                            analysisReportSection(report)
+                        if vm.prioritizeGearSetupFirst {
+                            gearSetupSection
+                            liveMeasurementSection
+                            if let report = vm.lastReport {
+                                analysisReportSection(report)
+                            }
+                        } else {
+                            liveMeasurementSection
+                            if let report = vm.lastReport {
+                                analysisReportSection(report)
+                            }
+                            gearSetupSection
                         }
-                        gearSetupSection
                     } else {
                         permissionGateSection
                     }
@@ -1125,6 +1149,97 @@ struct SyncCalibratorView: View {
         }
     }
 
+    // MARK: - 0. First-Time User Quick Guide Popover
+
+    private var syncCalibratorGuidePopover: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("영점 조절 3단계 가이드", systemImage: "book.pages")
+                    .font(.headline)
+                Spacer()
+                Button("닫기") {
+                    vm.showGuidePopover = false
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+            }
+
+            Text("처음 1번만 준비·1단계를 끝내면, 다음부터는 바로 2단계 실전 측정만 하시면 됩니다.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 10) {
+                guideStepCard(
+                    badge: "준비",
+                    badgeColor: .secondary,
+                    title: "기어 · 판정선 · 레인 키 맞추기 (최초 1회)",
+                    detail: "곡 화면(일시정지 가능)을 띄우고 [스냅샷 가져오기] → [자동 감지]를 누른 뒤, 내 키 배열(DFJK / DFKL 등)이 맞는지 확인하세요."
+                )
+                guideStepCard(
+                    badge: "1단계",
+                    badgeColor: .orange,
+                    title: "기준 눈금(B₀) 1회 교정 (최초 1회)",
+                    detail: "인게임 FAST/SLOW를 켜고(ON), 쉬운 곡(MX 10↓)에서 일부러 빠르게 20회 + 늦게 20회 쳐서 화면 캡처 지연을 한 번만 잠급니다."
+                )
+                guideStepCard(
+                    badge: "2단계",
+                    badgeColor: .accentColor,
+                    title: "자동 중점으로 내 영점 확정 (실전)",
+                    detail: "인게임 FAST/SLOW를 끄고(OFF 권장), 주력곡 1~3곡을 평소대로 치세요. ±5ms 이내면 바로 저장하거나 [표본 추가] 후 통합 영점으로 확정합니다."
+                )
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("꼭 알아두세요")
+                    .font(.caption.bold())
+                Label("런처 숫자를 바꿔도 게임 설정은 자동 변경되지 않습니다. 찾은 숫자를 인게임 F10 > 판정 타이밍 조절에 직접 입력해 주세요.", systemImage: "slider.horizontal.3")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Label("FADE IN 이펙터는 반드시 꺼 주세요. 노트가 가려지면 정확한 추적이 어렵습니다.", systemImage: "eye.slash")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Label("이어폰 ↔ 스피커 등 오디오 장치를 바꾸면 재측정 없이 1ms 단위로 영점이 자동 환산됩니다.", systemImage: "headphones")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(18)
+        .frame(width: 420)
+    }
+
+    private func guideStepCard(badge: String, badgeColor: Color, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(badge)
+                .font(.caption2.bold())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(badgeColor)
+                .clipShape(Capsule())
+                .frame(width: 46)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
     // MARK: - 1. Device Sync Profile & 1ms Auto-Conversion
 
     private var deviceProfileSection: some View {
@@ -1139,6 +1254,7 @@ struct SyncCalibratorView: View {
                     .padding(.vertical, 3)
                     .background(Color.accentColor.opacity(0.14))
                     .clipShape(Capsule())
+                    .help("현재 오디오 장치의 하드웨어 지연 + ASIO 버퍼(Samples) 합계입니다. 장치를 바꾸면 이 차이만큼 영점을 1ms 단위로 자동 환산합니다.")
             }
 
             HStack(spacing: 12) {
@@ -1171,11 +1287,13 @@ struct SyncCalibratorView: View {
                             .frame(width: 44, alignment: .trailing)
                     }
                     .disabled(vm.isBusyMeasuring)
+                    .help("인게임 F10 '판정 타이밍 조절'과 똑같이 맞추세요. 런처에서 숫자를 바꿔도 게임 설정은 자동 변경되지 않습니다.")
                     Button("현재 값 저장") {
                         vm.saveCurrentDeviceProfile(timing: vm.currentInGameTiming)
                     }
                     .controlSize(.small)
                     .disabled(vm.isBusyMeasuring)
+                    .help("측정 없이 지금 입력된 숫자를 현재 오디오 + 모니터 조합의 영점으로 바로 저장합니다.")
                 }
             }
             .padding(12)
@@ -1385,10 +1503,11 @@ struct SyncCalibratorView: View {
                     .controlSize(.small)
                     .frame(width: 118)
                     .disabled(vm.isBusyMeasuring)
+                    .help("인게임에서 플레이하는 판정 난이도(프리스타일 기본 = 노멀)에 맞추세요. 1단계 교정 경계와 예상 정확도(RATE) 계산에 사용됩니다.")
                 }
 
                 HStack(spacing: 6) {
-                    Text("현재 디맥 판정:")
+                    Text("현재 인게임 판정:")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Stepper(value: $vm.currentInGameTiming, in: -100...100) {
@@ -1402,6 +1521,7 @@ struct SyncCalibratorView: View {
                 .padding(.vertical, 3)
                 .background(Color(nsColor: .textBackgroundColor))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
+                .help("인게임 F10 '판정 타이밍 조절'과 똑같이 맞추세요. 런처에서 숫자를 바꿔도 게임 안 설정은 자동 변경되지 않습니다.")
 
                 permissionPill("화면 기록", granted: vm.hasScreenPermission) {
                     LiveSyncCalibrator.requestScreenRecordingPermission()
@@ -1435,6 +1555,7 @@ struct SyncCalibratorView: View {
                 ) {
                     vm.selectStep(.calibrateBaseline)
                 }
+                .help("화면 캡처 지연 + 판정선 위치 오차를 한 번만 측정해 고정합니다. 같은 모니터·해상도·스킨이면 다시 하지 않아도 됩니다.")
 
                 Image(systemName: "chevron.right")
                     .font(.caption2.bold())
@@ -1450,6 +1571,7 @@ struct SyncCalibratorView: View {
                 ) {
                     vm.selectStep(.autoCenter)
                 }
+                .help("고정된 기준 눈금(B₀)으로 평소 박자대로 쳐서 최적 판정값을 찾습니다. 눈의 무의식 보정을 막기 위해 인게임 FAST/SLOW를 끄는 걸 권장합니다.")
 
                 Spacer()
 
@@ -1459,6 +1581,7 @@ struct SyncCalibratorView: View {
                     }
                     .buttonStyle(.link)
                     .font(.caption2)
+                    .help("저장된 1단계 기준 눈금(B₀)을 지우고 새로 교정합니다. 모니터·해상도·기어 스킨을 바꿨을 때 사용하세요.")
                 }
             }
 
@@ -1714,6 +1837,7 @@ struct SyncCalibratorView: View {
                             .tint(.green)
                             .controlSize(.small)
                             .disabled(vm.isBusyMeasuring)
+                            .help("누적된 여러 곡의 노트를 모두 합쳐 계산한 최종 영점을 현재 장치 프로필에 저장합니다.")
                         }
                         .padding(10)
                         .background(Color.green.opacity(0.10))
@@ -2039,6 +2163,7 @@ struct SyncCalibratorView: View {
                                 .buttonStyle(.borderedProminent)
                                 .tint(.orange)
                                 .disabled(r.matchedNotes < 20)
+                                .help("FAST/SLOW 글자가 인식되지 않을 때, 방금 친 플레이가 인게임에서 정확히 정중앙(0ms)이었다고 가정하고 수동으로 기준을 잠그는 비상용 기능입니다.")
                             }
                         }
                     }
@@ -2204,6 +2329,7 @@ struct SyncCalibratorView: View {
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.regular)
+                                    .help("지금 판정 설정 그대로 이번 곡을 누적 표본에 넣습니다. 서로 다른 2~3곡을 모으면 곡별 싱크 편차를 평균 낸 통합 영점이 계산됩니다.")
 
                                     Button {
                                         if vm.saveCurrentDeviceProfile(timing: acTarget, fromReport: r) {
@@ -2221,6 +2347,7 @@ struct SyncCalibratorView: View {
                                     .tint(.green)
                                     .controlSize(.regular)
                                     .disabled(isDirectSaved)
+                                    .help("추가 측정 없이 지금 추천된 값을 현재 오디오 + 모니터 조합의 영점으로 바로 저장합니다.")
                                 }
 
                                 Button("\(formatSigned(acTarget))으로 바꾸고 1ms 직접 재확인") {
@@ -2232,6 +2359,7 @@ struct SyncCalibratorView: View {
                                 }
                                 .buttonStyle(.link)
                                 .font(.caption2)
+                                .help("인게임 판정 숫자를 추천값으로 바꾼 뒤, 실제로 1ms 이내 정중앙이 나오는지 한 판 더 측정해 확인합니다.")
                             } else {
                                 let isDirectSaved = (vm.lastSavedDirectTiming == acTarget)
                                 Button {
@@ -2312,11 +2440,13 @@ struct SyncCalibratorView: View {
                     value: String(format: "%+.1f ms", adjustedError),
                     subtitle: abs(adjustedError) <= 1.0 ? "1ms 이내 정중앙" : (adjustedError < 0 ? "빠르게 침 (FAST)" : "느리게 침 (SLOW)")
                 )
+                .help("마이너스(-)는 빠르게(FAST), 플러스(+)는 늦게(SLOW) 쳤다는 뜻입니다. ±1ms 이내면 정중앙입니다.")
                 metricBox(
                     title: "타점 흔들림 (일관성)",
                     value: String(format: "±%.1f ms", r.robustJitterMs),
                     subtitle: r.robustJitterMs <= 12.0 ? "매우 안정적" : (r.robustJitterMs <= 18.5 ? "정상 범위" : "환경/창 점검 권장")
                 )
+                .help("노트마다 타점이 얼마나 고르게 찍혔는지 보여줍니다. ±12ms 이하는 매우 안정적, ±18ms 이하는 정상 범위입니다.")
                 metricBox(
                     title: "매칭 노트 수",
                     value: "\(r.matchedNotes)개",
@@ -2324,11 +2454,13 @@ struct SyncCalibratorView: View {
                         ? "매칭 F \(r.matchedFastLabelHits) / S \(r.matchedSlowLabelHits)"
                         : "채터링 \(r.chatterCount)회 · B₀ 고정"
                 )
+                .help("화면에서 감지한 노트와 실제 키 입력이 1:1로 연결된 개수입니다. 표본이 많을수록 영점이 정확해집니다.")
                 metricBox(
                     title: "예상 정확도 (\(activeWindow.shortName))",
                     value: String(format: "%.2f%%", liveRec.bestRatePct),
                     subtitle: String(format: "현재 %.2f%% → 보정 후", liveRec.currentRatePct)
                 )
+                .help("방금 친 타점 분포를 추천 판정값으로 이동했을 때 예상되는 DJMAX 정확도(RATE %)입니다.")
             }
 
             if r.sessionMode == .autoCenter && r.hasCalibratedZeroBias && isAutoCenterQualityOK {
@@ -2361,6 +2493,7 @@ struct SyncCalibratorView: View {
                     .foregroundStyle(.secondary)
                     Spacer()
                 }
+                .help("방금 친 노트 중 가장 빠르거나 늦은 타점이 MAX 100% 경계까지 얼마나 여유가 있는지 보여줍니다. 마이너스(-)는 90% 이하가 난 노트가 있음을 뜻합니다.")
             }
 
             let suspectChatterLanes = r.chatterByLane
@@ -2557,6 +2690,31 @@ struct SyncCalibratorView: View {
             }
 
             if vm.isGearSetupExpanded {
+                if vm.prioritizeGearSetupFirst {
+                    HStack(spacing: 10) {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(Color.accentColor)
+                        Text("먼저 1회만 완료하세요: ① 게임에서 곡 화면(일시정지 가능) 열기 → ② 스냅샷 가져오기 → ③ 자동 감지 → ④ 레인 키 확인")
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        if vm.layout.hasBeenConfigured {
+                            Button("설정 완료 · 1단계로") {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    vm.prioritizeGearSetupFirst = false
+                                    vm.isGearSetupExpanded = false
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.accentColor.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
                 HStack(spacing: 12) {
                     Spacer()
                     HStack(spacing: 8) {
@@ -2615,6 +2773,7 @@ struct SyncCalibratorView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(vm.isBusyMeasuring)
+                    .help("클릭한 뒤 게임에서 이 레인에 사용하는 키를 누르세요. (Esc로 취소)")
                 }
                 if vm.layout.buttonMode == .fourB {
                     Divider().frame(height: 16)
@@ -2653,11 +2812,13 @@ struct SyncCalibratorView: View {
                     vm.captureSnapshot()
                 }
                 .disabled(vm.isBusyMeasuring)
+                .help("실행 중인 DJMAX 창을 캡처해 미리보기에 띄웁니다. 곡 플레이 화면(일시정지 가능)에서 눌러 주세요.")
 
                 Button("기어 + 판정선 자동 감지") {
                     vm.autoDetectGearBounds()
                 }
                 .disabled(vm.snapshot == nil || vm.isBusyMeasuring)
+                .help("스냅샷에서 어두운 기어 영역과 노란 판정선 높이를 자동으로 찾아 맞춥니다.")
             }
 
             if vm.layout.buttonMode == .eightB {
@@ -2731,6 +2892,29 @@ struct SyncCalibratorView: View {
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.3), lineWidth: 1))
 
+            // Compact visual legend so first-time users immediately know what each overlay line means
+            HStack(spacing: 14) {
+                HStack(spacing: 5) {
+                    RoundedRectangle(cornerRadius: 1).fill(Color.yellow).frame(width: 14, height: 3)
+                    Text("노란선: 판정선 중앙")
+                }
+                HStack(spacing: 5) {
+                    RoundedRectangle(cornerRadius: 1).stroke(Color.accentColor, lineWidth: 1.5).frame(width: 12, height: 10)
+                    Text("파란선: 기어 레인")
+                }
+                HStack(spacing: 5) {
+                    RoundedRectangle(cornerRadius: 1).stroke(Color.cyan.opacity(0.8), style: StrokeStyle(lineWidth: 1, dash: [3, 2])).frame(width: 12, height: 10)
+                    Text("하늘 점선: 노트 추적 구간 (자동)")
+                }
+                Spacer()
+                if vm.hasLockedZeroBaseline {
+                    Text("※ 노란 판정선 높이를 바꾸면 기준 눈금(B₀)이 초기화됩니다")
+                        .foregroundStyle(.orange)
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+
             // Precision Geometry Sliders (debounced disk persistence on drag completion)
             HStack(spacing: 16) {
                 sliderField("기어 왼쪽 끝", value: Binding(
@@ -2739,6 +2923,7 @@ struct SyncCalibratorView: View {
                 ), range: 0.02...0.80) { editing in
                     if !editing { vm.saveLayout() }
                 }
+                .help("기어 맨 왼쪽 레인 안쪽 경계에 맞추세요.")
 
                 sliderField("기어 오른쪽 끝", value: Binding(
                     get: { vm.layout.gearRight },
@@ -2746,6 +2931,7 @@ struct SyncCalibratorView: View {
                 ), range: 0.20...0.98) { editing in
                     if !editing { vm.saveLayout() }
                 }
+                .help("기어 맨 오른쪽 레인 안쪽 경계에 맞추세요.")
 
                 sliderField("노란 판정선 높이", value: Binding(
                     get: { vm.layout.judgmentLineY },
@@ -2753,6 +2939,7 @@ struct SyncCalibratorView: View {
                 ), range: 0.45...0.94) { editing in
                     if !editing { vm.saveLayout() }
                 }
+                .help("노트가 판정되는 노란 바 정중앙에 맞추세요. 1단계 교정 후 높이를 바꾸면 기준 눈금(B₀)이 초기화됩니다.")
             }
             .disabled(vm.isBusyMeasuring)
             } // end if vm.isGearSetupExpanded

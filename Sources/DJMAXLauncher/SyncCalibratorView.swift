@@ -2401,53 +2401,55 @@ struct SyncCalibratorView: View {
                         .font(.caption2)
                         .disabled(vm.isBusyMeasuring)
                     }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(vm.autoCenterRounds) { round in
-                                let isWithin5 = abs(round.errorMs) <= 5.0
-                                ZStack(alignment: .topTrailing) {
-                                    VStack(spacing: 2) {
-                                        HStack(spacing: 3) {
-                                            Text("\(round.roundNumber)R · \(round.matchedNotes)노트")
+                    let roundColumns = Array(repeating: GridItem(.flexible(minimum: 140), spacing: 8), count: 4)
+                    LazyVGrid(columns: roundColumns, alignment: .leading, spacing: 8) {
+                        ForEach(vm.autoCenterRounds) { round in
+                            let isWithin5 = abs(round.errorMs) <= 5.0
+                            ZStack(alignment: .topTrailing) {
+                                VStack(spacing: 2) {
+                                    HStack(spacing: 3) {
+                                        Text("\(round.roundNumber)R · \(round.matchedNotes)노트")
+                                            .font(.system(size: 9))
+                                            .foregroundStyle(.secondary)
+                                        if round.converged {
+                                            Image(systemName: "checkmark.circle.fill")
                                                 .font(.system(size: 9))
-                                                .foregroundStyle(.secondary)
-                                            if round.converged {
-                                                Image(systemName: "checkmark.circle.fill")
-                                                    .font(.system(size: 9))
-                                                    .foregroundStyle(.green)
-                                            }
+                                                .foregroundStyle(.green)
                                         }
-                                        Text(String(format: "적정 %+.1f", round.impliedOptimalTiming))
-                                            .font(.callout.monospacedDigit().bold())
-                                            .foregroundStyle(round.converged ? .green : (isWithin5 ? .primary : .orange))
-                                        Text("설정 \(formatSigned(round.playedTiming)) · \(String(format: "%.1fms %@", abs(round.errorMs), round.errorMs < 0 ? "빠름" : "늦음"))")
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundStyle(round.converged ? .green : (round.errorMs < 0 ? .cyan : .orange))
                                     }
-                                    .padding(.leading, 12)
-                                    .padding(.trailing, 20)
-                                    .padding(.vertical, 7)
-
-                                    if !vm.isBusyMeasuring {
-                                        Button {
-                                            vm.removeAutoCenterRound(id: round.id)
-                                        } label: {
-                                            Image(systemName: "xmark.circle.fill")
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(.secondary.opacity(0.75))
-                                        }
-                                        .buttonStyle(.plain)
-                                        .padding(4)
-                                        .help("이 라운드 표본을 기록 및 통합 평균에서 제외합니다")
-                                    }
+                                    Text(String(format: "적정 %+.1f", round.impliedOptimalTiming))
+                                        .font(.callout.monospacedDigit().bold())
+                                        .foregroundStyle(round.converged ? .green : (isWithin5 ? .primary : .orange))
+                                    Text("설정 \(formatSigned(round.playedTiming)) · \(String(format: "%.1fms %@", abs(round.errorMs), round.errorMs < 0 ? "빠름" : "늦음"))")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(round.converged ? .green : (round.errorMs < 0 ? .cyan : .orange))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
                                 }
-                                .background(Color(nsColor: .textBackgroundColor))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .stroke(round.converged ? Color.green : Color.secondary.opacity(0.25), lineWidth: round.converged ? 1.5 : 1)
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .frame(maxWidth: .infinity)
+                                .padding(.leading, 10)
+                                .padding(.trailing, 18)
+                                .padding(.vertical, 7)
+
+                                if !vm.isBusyMeasuring {
+                                    Button {
+                                        vm.removeAutoCenterRound(id: round.id)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary.opacity(0.75))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .padding(4)
+                                    .help("이 라운드 표본을 기록 및 통합 평균에서 제외합니다")
+                                }
                             }
+                            .background(Color(nsColor: .textBackgroundColor))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(round.converged ? Color.green : Color.secondary.opacity(0.25), lineWidth: round.converged ? 1.5 : 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
                     }
 
@@ -3305,9 +3307,13 @@ struct SyncCalibratorView: View {
                     metricBox(
                         title: "타점 흔들림 (일관성)",
                         value: String(format: "±%.1f ms", r.robustJitterMs),
-                        subtitle: r.robustJitterMs <= 12.0 ? "매우 안정적" : (r.robustJitterMs <= 18.5 ? "정상 범위" : "환경/창 점검 권장")
+                        subtitle: r.sessionMode == .calibrateBaseline
+                            ? "1단계 의도적 분산 (정상)"
+                            : (r.robustJitterMs <= 12.0 ? "매우 안정적" : (r.robustJitterMs <= 18.5 ? "정상 범위" : "환경/창 점검 권장"))
                     )
-                    .help("노트마다 타점이 얼마나 고르게 찍혔는지 보여줍니다. ±12ms 이하는 매우 안정적, ±18ms 이하는 정상 범위입니다.")
+                    .help(r.sessionMode == .calibrateBaseline
+                          ? "1단계에서는 일부러 빠르게(FAST)와 늦게(SLOW)를 벌려 치기 때문에 흔들림 수치가 크게 나오는 것이 정상입니다."
+                          : "노트마다 타점이 얼마나 고르게 찍혔는지 보여줍니다. ±12ms 이하는 매우 안정적, ±18ms 이하는 정상 범위입니다.")
                     metricBox(
                         title: "매칭 노트 수",
                         value: "\(r.matchedNotes)개",

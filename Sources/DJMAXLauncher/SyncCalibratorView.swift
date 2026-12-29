@@ -766,7 +766,7 @@ final class SyncCalibratorViewModel: ObservableObject {
             noteOutputTimingMs: 0,
             captureZeroBiasMs: biasAtZero,
             lastMeasuredMeanMs: residualMean,
-            lastMeasuredJitterMs: existing?.lastMeasuredJitterMs,
+            lastMeasuredJitterMs: lastReport?.robustJitterMs ?? existing?.lastMeasuredJitterMs,
             lastSampleCount: summary.totalMatchedNotes,
             updatedAt: Date()
         )

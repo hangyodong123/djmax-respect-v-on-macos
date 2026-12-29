@@ -841,19 +841,22 @@ public enum SyncEstimator {
         }
 
         // 1.5. Filter fake long-note body arrivals while the same lane key is already physically held down
-        //      (inspired by DmJudge `Matcher.held_since`): if the key was pressed >= 120ms earlier (outside match window)
-        //      and remained held through `arrivalTimeSec` (with no alternate 5B switch freshly pressed on that lane),
-        //      it is physically impossible to be a fresh tap note.
+        //      (inspired by DmJudge `Matcher.held_since`): compare physical holds against `expectedPressSec`
+        //      (visual arrival shifted by `pass1CenterMs` into the key clock!) with a 20ms release margin
+        //      so high positive timings (+85) still catch fake bodies AND negative timings (-40) never drop
+        //      real tap notes immediately following a long-note release!
         let holdPreSec = 0.120
+        let holdReleaseMarginSec = 0.020
         let sortedRawArrivals = arrivals.sorted(by: { $0.arrivalTimeSec < $1.arrivalTimeSec })
         var heldBodyDrops = 0
         var sortedArrivals: [NoteArrivalEvent] = []
         sortedArrivals.reserveCapacity(sortedRawArrivals.count)
         for a in sortedRawArrivals {
+            let expectedPressSec = a.arrivalTimeSec + pass1CenterMs / 1000.0
             let holds = holdIntervalsByLane[a.lane] ?? []
             let laneSwitchDowns = keyDownsWithSwitchByLane[a.lane] ?? []
             let isHeldBody = holds.contains { hold in
-                guard hold.start <= a.arrivalTimeSec - holdPreSec && hold.end >= a.arrivalTimeSec else {
+                guard hold.start <= expectedPressSec - holdPreSec && hold.end >= expectedPressSec + holdReleaseMarginSec else {
                     return false
                 }
                 let startDiffMs = (hold.start - a.arrivalTimeSec) * 1000.0
@@ -873,14 +876,16 @@ public enum SyncEstimator {
 
         // Blind / low-detection check (long-note aware):
         // LaneNoteTracker intentionally skips tall long-note bodies (>39px), so exclude confirmed long holds
-        // (>= 160ms explicit hold duration) from the expected tap-note denominator to avoid false FADE IN blocks
-        // on long-note-heavy charts while still catching real FADE IN or misaligned gear!
+        // (>= 160ms explicit hold duration) from the expected tap-note denominator when enough tap presses (>= 40)
+        // exist, avoiding false FADE IN blocks on long-note-heavy charts while still catching real FADE IN!
         let detectionFlags: (low: Bool, severe: Bool) = {
             guard totalKeyPresses >= 100 else { return (false, false) }
-            let expectedTapPresses = max(1, totalKeyPresses - longHoldPresses)
+            let expectedTapPresses = max(0, totalKeyPresses - longHoldPresses)
             let overallRatio = Double(sortedArrivals.count) / Double(totalKeyPresses)
-            let tapRatio = Double(sortedArrivals.count) / Double(expectedTapPresses)
-            let effectiveRatio = max(overallRatio, tapRatio)
+            let effectiveRatio: Double = {
+                guard expectedTapPresses >= 40 else { return overallRatio }
+                return max(overallRatio, Double(sortedArrivals.count) / Double(expectedTapPresses))
+            }()
             let severeLow = effectiveRatio < 0.35
             let overallLow = effectiveRatio < 0.55
             var consecutiveLowChunks = 0

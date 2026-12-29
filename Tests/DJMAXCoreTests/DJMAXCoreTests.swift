@@ -1731,5 +1731,53 @@ struct DJMAXCoreTests {
             _ = grayTracker.processBGRAFrame(baseAddress: ptr.baseAddress!, width: w, height: h, bytesPerRow: bpr, timestampSec: 1.02)
         }
         #expect(grayTracker.isLastFrameGameplay == false)
+
+        // 5. `held_since` aligns hold checks to expected physical press clock (`arrivalTimeSec + pass1CenterMs`):
+        //    5A) High positive timing (T=+85, B0=+25 -> -110ms) still catches fake mid-hold bodies!
+        var highArr: [NoteArrivalEvent] = []
+        var highKeys: [LaneKeyPressEvent] = []
+        for i in 0..<40 {
+            let lane = i % 4
+            let tHead = 2.0 + Double(i) * 0.60
+            highArr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: tHead, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.4))
+            highArr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: tHead + 0.200, scrollSpeedPxPerSec: 1100, observations: 5, fitResidualPx: 0.8))
+            highKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: tHead - 0.110, isDown: true))
+            highKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: tHead - 0.110 + 0.260, isDown: false))
+        }
+        let highHoldRep = SyncEstimator.analyze(
+            arrivals: highArr,
+            keyEvents: highKeys,
+            mode: .autoCenter,
+            currentInGameTiming: 85,
+            fallbackZeroBiasAtTimingZeroMs: 25.0,
+            expectedLaneCount: 4
+        )
+        #expect(highHoldRep.heldBodyDrops == 40)
+        #expect(highHoldRep.matchedNotes == 40)
+
+        //    5B) Negative timing (T=-50, B0=+10 -> +40ms) NEVER drops real tap notes right after a long-note release!
+        var negArr: [NoteArrivalEvent] = []
+        var negKeys: [LaneKeyPressEvent] = []
+        for i in 0..<40 {
+            let lane = i % 4
+            let tHead = 2.0 + Double(i) * 0.80
+            negArr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: tHead, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.4))
+            negKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: tHead + 0.040, isDown: true))
+            negKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: tHead + 0.310, isDown: false))
+            // Next real tap arrives visually at tHead+0.305 (BEFORE keyUp 0.310!) and is cleanly pressed 35ms after keyUp at tHead+0.345 (+40ms)
+            negArr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: tHead + 0.305, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.4))
+            negKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: tHead + 0.345, isDown: true))
+            negKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: tHead + 0.385, isDown: false))
+        }
+        let negHoldRep = SyncEstimator.analyze(
+            arrivals: negArr,
+            keyEvents: negKeys,
+            mode: .autoCenter,
+            currentInGameTiming: -50,
+            fallbackZeroBiasAtTimingZeroMs: 10.0,
+            expectedLaneCount: 4
+        )
+        #expect(negHoldRep.heldBodyDrops == 0)
+        #expect(negHoldRep.matchedNotes == 80)
     }
 }

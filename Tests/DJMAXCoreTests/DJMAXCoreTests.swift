@@ -2834,4 +2834,246 @@ struct DJMAXCoreTests {
         )
         #expect(BottleManager.shouldRestartExistingSteam(previousStamp: stampGUI, desiredStamp: stampCLI, isSilentBackgroundSteam: false) == true)
     }
+
+    @Test("Round 4 regression suite: chord missing-note OCR guard, origin-invariant 165ms/190ms boundary & ML censoring, blind-lane detection, unverified reference conversion, and outer-lane long-note gear bridging")
+    func testRound4ReviewRegressionSuite() throws {
+        // 1.1: Simultaneous chord (`gap = 0.0`, 15ms key spread, 65ms OCR lag) where FAST visual note is dropped:
+        //      missing 0..50 must drop ambiguous chord labels & keep balanced B0 ~ +15.0ms (+20); missing 60 must block auto-save!
+        for missing in [0, 20, 50, 60] {
+            var arr: [NoteArrivalEvent] = []
+            var keys: [LaneKeyPressEvent] = []
+            var labels: [GameJudgmentLabelEvent] = []
+            for i in 0..<120 {
+                let t = 1.0 + Double(i)
+                let j = Double(i % 11 - 5)
+                let lane = (i % 2) * 2
+                let fast = i % 4 < 2
+                let e1 = fast ? (-47.0 + j) : (47.0 + j)
+                let e2 = fast ? (-32.0 + j) : (32.0 + j)
+                let p1 = t + (e1 - 35.0) / 1000.0
+                if !(fast && ((i / 4) * 2 + i % 2) < missing) {
+                    arr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: t, scrollSpeedPxPerSec: 1200, observations: 9, fitResidualPx: 0.2))
+                }
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: p1, isDown: true, keyCode: UInt16(lane + 1)))
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: p1 + 0.04, isDown: false, keyCode: UInt16(lane + 1)))
+                labels.append(GameJudgmentLabelEvent(timestampSec: p1 + (fast ? 0.065 : 0.095), isFast: fast, isRisingEdge: true))
+                let a2 = t + (fast ? 0.0 : 0.25)
+                let p2 = a2 + (e2 - 35.0) / 1000.0
+                arr.append(NoteArrivalEvent(lane: lane + 1, arrivalTimeSec: a2, scrollSpeedPxPerSec: 1200, observations: 9, fitResidualPx: 0.2))
+                keys.append(LaneKeyPressEvent(lane: lane + 1, timestampSec: p2, isDown: true, keyCode: UInt16(lane + 2)))
+                keys.append(LaneKeyPressEvent(lane: lane + 1, timestampSec: p2 + 0.04, isDown: false, keyCode: UInt16(lane + 2)))
+            }
+            let r = SyncEstimator.analyze(
+                arrivals: arr,
+                keyEvents: keys,
+                gameLabels: labels,
+                mode: .calibrateBaseline,
+                currentInGameTiming: 20,
+                expectedLaneCount: 4
+            )
+            if missing < 60 {
+                #expect(r.matchedFastLabelHits == 60 - missing)
+                #expect(r.isBaselineCalibrationReliable == true)
+                #expect(abs(r.captureZeroBiasAtTimingZeroMs - 15.0) < 0.8)
+            } else {
+                #expect(r.matchedFastLabelHits == 0)
+                #expect(r.isBaselineCalibrationReliable == false)
+            }
+        }
+
+        // 1.2A: Identical relative 165ms spacing MUST produce bit-identical label counts & auto-save decision
+        //       regardless of timestamp origin (0s vs 1,000,000s host uptime)!
+        var originResults: [(Int, Bool)] = []
+        for offset in [0.0, 600.0, 10_000.0, 100_000.0, 1_000_000.0] {
+            var arr: [NoteArrivalEvent] = []
+            var keys: [LaneKeyPressEvent] = []
+            var labels: [GameJudgmentLabelEvent] = []
+            for i in 0..<120 {
+                let t = 1.0 + Double(i) + offset
+                let j = Double(i % 11 - 5)
+                let lane = (i % 2) * 2
+                let fast = i % 4 < 2
+                let e1 = fast ? (-47.0 + j) : (47.0 + j)
+                let e2 = fast ? (-32.0 + j) : (32.0 + j)
+                let aPrev = t - (fast ? 0.130 : 0.25)
+                let pPrev = aPrev + (e2 - 35.0) / 1000.0
+                let p1 = t + (e1 - 35.0) / 1000.0
+                arr.append(NoteArrivalEvent(lane: lane + 1, arrivalTimeSec: aPrev, scrollSpeedPxPerSec: 1200, observations: 9, fitResidualPx: 0.2))
+                keys.append(LaneKeyPressEvent(lane: lane + 1, timestampSec: pPrev, isDown: true, keyCode: UInt16(lane + 2)))
+                keys.append(LaneKeyPressEvent(lane: lane + 1, timestampSec: pPrev + 0.04, isDown: false, keyCode: UInt16(lane + 2)))
+                arr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: t, scrollSpeedPxPerSec: 1200, observations: 9, fitResidualPx: 0.2))
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: p1, isDown: true, keyCode: UInt16(lane + 1)))
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: p1 + 0.04, isDown: false, keyCode: UInt16(lane + 1)))
+                labels.append(GameJudgmentLabelEvent(timestampSec: p1 + 0.050, isFast: fast, isRisingEdge: true))
+            }
+            let r = SyncEstimator.analyze(
+                arrivals: arr,
+                keyEvents: keys,
+                gameLabels: labels,
+                mode: .calibrateBaseline,
+                currentInGameTiming: 20,
+                expectedLaneCount: 4
+            )
+            originResults.append((r.matchedFastLabelHits, r.isBaselineCalibrationReliable))
+        }
+        #expect(originResults.allSatisfy { $0 == originResults[0] })
+
+        // 1.2B: 166ms & 180ms delayed OCR on 62.5ms pairs MUST be blocked (`auto == false`)
+        for lagMs in [166.0, 180.0] {
+            var arr: [NoteArrivalEvent] = []
+            var keys: [LaneKeyPressEvent] = []
+            var labels: [GameJudgmentLabelEvent] = []
+            for i in 0..<120 {
+                let t = 1.0 + Double(i)
+                let j = Double(i % 11 - 5)
+                let lane = (i % 2) * 2
+                let fast = i % 4 < 2
+                let e1 = fast ? (-47.0 + j) : (47.0 + j)
+                let e2 = fast ? (-32.0 + j) : (32.0 + j)
+                let p1 = t + (e1 - 35.0) / 1000.0
+                let a2 = t + (fast ? 0.0625 : 0.25)
+                let p2 = a2 + (e2 - 35.0) / 1000.0
+                arr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: t, scrollSpeedPxPerSec: 1200, observations: 9, fitResidualPx: 0.2))
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: p1, isDown: true, keyCode: UInt16(lane + 1)))
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: p1 + 0.04, isDown: false, keyCode: UInt16(lane + 1)))
+                labels.append(GameJudgmentLabelEvent(timestampSec: p1 + (fast ? lagMs : 95.0) / 1000.0, isFast: fast, isRisingEdge: true))
+                arr.append(NoteArrivalEvent(lane: lane + 1, arrivalTimeSec: a2, scrollSpeedPxPerSec: 1200, observations: 9, fitResidualPx: 0.2))
+                keys.append(LaneKeyPressEvent(lane: lane + 1, timestampSec: p2, isDown: true, keyCode: UInt16(lane + 2)))
+                keys.append(LaneKeyPressEvent(lane: lane + 1, timestampSec: p2 + 0.04, isDown: false, keyCode: UInt16(lane + 2)))
+            }
+            let r = SyncEstimator.analyze(
+                arrivals: arr,
+                keyEvents: keys,
+                gameLabels: labels,
+                mode: .calibrateBaseline,
+                currentInGameTiming: 20,
+                expectedLaneCount: 4
+            )
+            #expect(r.matchedFastLabelHits == 0)
+            #expect(r.isBaselineCalibrationReliable == false)
+        }
+
+        // 1.3: Per-lane visual blindness (Lane 0 completely hidden or 50% missing with 200 physical keys):
+        //      0/200 MUST flag blindLaneIndices == [0] & .low confidence; 100/200 MUST cap confidence at .medium!
+        for missedLane0 in [100, 200] {
+            var arr: [NoteArrivalEvent] = []
+            var keys: [LaneKeyPressEvent] = []
+            for i in 0..<800 {
+                let lane = i % 4
+                let t = 1.0 + Double(i) * 0.2
+                let raw = (lane == 0 ? -5.0 : -35.0) + Double((i % 5) - 2)
+                if !(lane == 0 && (i / 4) < missedLane0) {
+                    arr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: t, scrollSpeedPxPerSec: 1200, observations: 9, fitResidualPx: 0.2))
+                }
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: t + raw / 1000.0, isDown: true, keyCode: UInt16(lane + 1)))
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: t + raw / 1000.0 + 0.20, isDown: false, keyCode: UInt16(lane + 1)))
+            }
+            let r = SyncEstimator.analyze(
+                arrivals: arr,
+                keyEvents: keys,
+                mode: .autoCenter,
+                currentInGameTiming: 20,
+                fallbackZeroBiasAtTimingZeroMs: 15.0,
+                expectedLaneCount: 4,
+                baselineCIHalfWidthMs: 1.0
+            )
+            #expect(r.isLowDetectionWarning == true)
+            if missedLane0 == 200 {
+                #expect(r.blindLaneIndices == [0])
+                #expect(r.confidence == .low)
+            } else {
+                #expect(r.confidence == .medium)
+            }
+        }
+
+        // 7: Unverified profile (`isBaselineVerified == false`) MUST stay marked temporary across buffer/device conversion
+        let unverified = DeviceSyncProfile(
+            audioDeviceName: "DAC A",
+            audioDeviceUID: "UID-A",
+            audioBackend: AudioBackendMode.macCoreASIO.rawValue,
+            latencyModelVersion: 2,
+            displayName: "Screen",
+            displayRefreshHz: 120,
+            measuredAudioLatencyMs: 19.29,
+            judgmentTiming: 7,
+            isBaselineVerified: false
+        )
+        let convBuf = SyncProfileStore.resolveRecommendation(
+            profiles: [unverified],
+            audioDeviceName: "DAC A",
+            audioDeviceUID: "UID-A",
+            audioBackend: .macCoreASIO,
+            currentAudioLatencyMs: 27.29,
+            displayName: "Screen",
+            displayRefreshHz: 120
+        )
+        if case .convertedFromReference(_, _, _, _, let displayMatched) = convBuf {
+            #expect(displayMatched == false)
+            #expect(convBuf.summaryBadgeText.contains("임시 환산"))
+            #expect(convBuf.summaryBadgeText.contains("미검증 B₀"))
+        } else {
+            Issue.record("Expected temporary conversion warning when converting an unverified profile across buffer change")
+        }
+        let convOther = SyncProfileStore.resolveRecommendation(
+            profiles: [unverified],
+            audioDeviceName: "DAC B",
+            audioDeviceUID: "UID-B",
+            audioBackend: .macCoreASIO,
+            currentAudioLatencyMs: 19.29,
+            displayName: "Screen",
+            displayRefreshHz: 120
+        )
+        if case .convertedFromReference(_, _, _, _, let displayMatched) = convOther {
+            #expect(displayMatched == false)
+            #expect(convOther.summaryBadgeText.contains("미검증 B₀"))
+        } else {
+            Issue.record("Expected temporary conversion warning when converting from an unverified reference profile")
+        }
+
+        // Outer-lane full-height bright long note MUST NOT truncate 4-lane gear to 3 lanes on first-time auto-detect!
+        let gw = 640, gh = 414
+        var pixels = [UInt8](repeating: 45, count: gw * gh * 4)
+        for y in 0..<gh {
+            for x in 0..<gw {
+                let off = (y * gw + x) * 4
+                pixels[off + 3] = 255
+                // Bright side rails at x = 195..205 (lum 144) and x = 437..447 (lum 190)
+                if (x >= 195 && x <= 205) || (x >= 437 && x <= 447) {
+                    let v: UInt8 = x < 300 ? 144 : 190
+                    pixels[off] = v; pixels[off + 1] = v; pixels[off + 2] = v
+                } else if x >= 207 && x <= 435 {
+                    // Pitch-black 4-lane gear interior
+                    pixels[off] = 0; pixels[off + 1] = 0; pixels[off + 2] = 0
+                    // Full-height glowing 250-luminance long note covering Lane 1 (x = 215..268), leaving 8px dark sliver (207..214)
+                    if x >= 215 && x <= 268 && y < 296 {
+                        pixels[off] = 250; pixels[off + 1] = 240; pixels[off + 2] = 220
+                    }
+                    // Bright yellow judgment bar at y = 297..303
+                    if y >= 297 && y <= 303 {
+                        pixels[off] = 40; pixels[off + 1] = 220; pixels[off + 2] = 245
+                    }
+                }
+            }
+        }
+        let cgImg: CGImage = pixels.withUnsafeMutableBytes { rawBuf in
+            let ctx = CGContext(
+                data: rawBuf.baseAddress,
+                width: gw,
+                height: gh,
+                bitsPerComponent: 8,
+                bytesPerRow: gw * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            )!
+            return ctx.makeImage()!
+        }
+        let detectedGear = LiveSyncCalibrator.autoDetectGearGeometry(from: cgImg)
+        #expect(detectedGear != nil)
+        if let g = detectedGear {
+            let leftPx = g.left * Double(gw)
+            let rightPx = g.right * Double(gw)
+            #expect(abs(leftPx - 207.0) <= 6.0)
+            #expect(abs(rightPx - 436.0) <= 6.0)
+        }
+    }
 }

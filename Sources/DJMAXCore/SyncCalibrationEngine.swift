@@ -242,8 +242,11 @@ public struct SyncAnalysisReport: Sendable, Equatable {
     public let perLaneMeanMs: [Int: Double]
     /// Per-lane matched note counts (helps detect unmapped/mismatched lane keys like DFKL vs DFJK!).
     public let perLaneMatchCounts: [Int: Int]
-    /// Lanes that had zero matched notes while other lanes were actively played.
+    /// Lanes that had zero matched notes while other lanes were actively played (wrong keybinding).
     public let silentLaneIndices: [Int]
+    /// Lanes that had abundant physical key presses (`>= 20`) but severely missing visual detections/matches (`< 25%`)
+    /// while other lanes were visible (e.g. truncated gear width or lane obstruction).
+    public let blindLaneIndices: [Int]
     /// 5ms histogram bins from `-50ms` to `+50ms`.
     public let histogram: [TimingHistogramBin]
 
@@ -1052,7 +1055,7 @@ public enum SyncEstimator {
         // Active-song key window: trims isolated menu/warmup taps separated by >= 1.2s breaks before/after
         // the song, while EXPANDING continuously through unbroken gameplay presses (gap <= 1.2s) so partial
         // lead-in/lead-out blind segments are NEVER silently discarded from the detection/match denominator!
-        let activeKeyWindow: (rawKeys: [Double], filteredKeys: [Double], longHoldCount: Int, shortTapKeys: [Double]) = {
+        let activeKeyWindow: (rawKeys: [Double], filteredKeys: [Double], longHoldCount: Int, shortTapKeys: [Double], winLo: Double, winHi: Double) = {
             if sortedArrivals.count >= 20,
                let firstArr = sortedArrivals.first?.arrivalTimeSec,
                let lastArr = sortedArrivals.last?.arrivalTimeSec,
@@ -1078,14 +1081,18 @@ public enum SyncEstimator {
                     rawKeys: rawKeyDownTimes.filter { $0 >= winLo && $0 <= winHi },
                     filteredKeys: allKeyDownTimes.filter { $0 >= winLo && $0 <= winHi },
                     longHoldCount: longHoldStartTimes.filter { $0 >= winLo && $0 <= winHi }.count,
-                    shortTapKeys: shortTapKeyDownTimes.filter { $0 >= winLo && $0 <= winHi }
+                    shortTapKeys: shortTapKeyDownTimes.filter { $0 >= winLo && $0 <= winHi },
+                    winLo: winLo,
+                    winHi: winHi
                 )
             }
             return (
                 rawKeys: rawKeyDownTimes,
                 filteredKeys: allKeyDownTimes,
                 longHoldCount: longHoldStartTimes.count,
-                shortTapKeys: shortTapKeyDownTimes
+                shortTapKeys: shortTapKeyDownTimes,
+                winLo: -Double.infinity,
+                winHi: Double.infinity
             )
         }()
 
@@ -1357,42 +1364,76 @@ public enum SyncEstimator {
             }
         }
 
-        // Pair Vision FAST/SLOW labels causally using tight post-press latency (`-10..120ms`) and recency:
-        // NEVER cherry-pick the most extreme `rawErrorMs` across separate beats, and drop ANY ambiguous label
-        // whenever ANY physical keyDown (matched OR visually missed!) occurred in `[lbl - 165ms .. latestPress - 25ms]`.
-        // This prevents missed first notes AND 121-140ms delayed OCR frames from attaching an earlier beat's
-        // FAST/SLOW flash onto a subsequent normal MAX 100% note! (Independent qFast/qSlow ML remains unbiased.)
+        // Pair Vision FAST/SLOW labels causally using integer 0.1ms (100µs) relative deltas so every
+        // inclusion boundary is 100% invariant to absolute timestamp origin (0s vs 1,000,000s uptime!).
+        // Drop ANY ambiguous label when:
+        //   (A) ANY earlier non-chord physical key press (matched OR visually missed!) falls within
+        //       `190.0ms` before `lbl` and `> 25.0ms` before the triggering beat, OR
+        //   (B) ANY physical key inside the `±25.0ms` chord cluster around the triggering beat has NO
+        //       matched visual note (prevents a missed FAST chord note from labeling its normal partner!).
+        // Crucially, mark unlabeled hits overlapping a dropped ambiguous label as `ocrCensored = true` and
+        // exclude them from the ML boundary fit so censored dense/missing beats never masquerade as MAX 100%!
+        @inline(__always)
+        func tenthsMs(_ deltaSec: Double) -> Int64 {
+            Int64((deltaSec * 10_000.0).rounded())
+        }
         let sortedLabels = gameLabels.sorted(by: { $0.timestampSec < $1.timestampSec })
-        let ocrAmbiguityLookbackSec = 0.165
+        let ocrWindowLoTenths: Int64 = -100       // -10.0ms
+        let ocrWindowHiTenths: Int64 = 1200       // +120.0ms
+        let ocrRenderMinTenths: Int64 = 120       // +12.0ms
+        let ocrChordRadiusTenths: Int64 = 250     // ±25.0ms
+        let ocrAmbiguityLookbackTenths: Int64 = 1900 // 190.0ms
+        var ocrCensored = [Bool](repeating: false, count: rawHits.count)
+
         for lbl in sortedLabels {
-            var allInWindow: [(idx: Int, dtMs: Double)] = []
+            var allInWindow: [(idx: Int, dt: Int64)] = []
             for idx in rawHits.indices {
-                let dtMs = (lbl.timestampSec - rawHits[idx].pressTimeSec) * 1000.0
-                if dtMs >= -10.0 && dtMs <= 120.0 {
-                    allInWindow.append((idx: idx, dtMs: dtMs))
+                let dt = tenthsMs(lbl.timestampSec - rawHits[idx].pressTimeSec)
+                if dt >= ocrWindowLoTenths && dt <= ocrWindowHiTenths {
+                    allInWindow.append((idx: idx, dt: dt))
                 }
             }
             guard !allInWindow.isEmpty else { continue }
             // Prefer hits that had at least 12ms to render onto the DJMAX judgment HUD; fall back if none >= 12ms
-            let rendered = allInWindow.filter { $0.dtMs >= 12.0 }
+            let rendered = allInWindow.filter { $0.dt >= ocrRenderMinTenths }
             let pool = rendered.isEmpty ? allInWindow : rendered
-            guard let mostRecent = pool.min(by: { $0.dtMs < $1.dtMs }) else { continue }
+            guard let mostRecent = pool.min(by: { $0.dt < $1.dt }) else { continue }
             let latestPressSec = rawHits[mostRecent.idx].pressTimeSec
 
-            // Drop ANY ambiguous label when an earlier non-chord physical key press (even if its visual note was
-            // dropped or occurred 121..165ms earlier!) falls inside the extended causal lookback window.
-            let lookbackStart = lbl.timestampSec - ocrAmbiguityLookbackSec
-            let chordCutoff = latestPressSec - 0.025
-            let hasEarlierNonChordBeat = rawKeyDownTimes.contains {
-                $0 >= lookbackStart && $0 < chordCutoff
+            // (A) Earlier non-chord physical key press (including visually missed notes and 121..190ms delayed OCR)
+            let hasEarlierNonChordBeat = allKeyDownTimes.contains { keyT in
+                let dtFromLbl = tenthsMs(lbl.timestampSec - keyT)
+                let gapBeforeLatest = tenthsMs(latestPressSec - keyT)
+                return dtFromLbl <= ocrAmbiguityLookbackTenths && gapBeforeLatest > ocrChordRadiusTenths
             }
-            if hasEarlierNonChordBeat {
+            // (B) Unmatched physical key inside the simultaneous chord cluster (`±25.0ms` around `latestPressSec`)
+            let physicalChordCount = allKeyDownTimes.reduce(0) { acc, keyT in
+                let chordDelta = abs(tenthsMs(keyT - latestPressSec))
+                let dtFromLbl = tenthsMs(lbl.timestampSec - keyT)
+                return acc + ((chordDelta <= ocrChordRadiusTenths && dtFromLbl >= ocrWindowLoTenths) ? 1 : 0)
+            }
+            let matchedChordCount = allInWindow.reduce(0) { acc, entry in
+                let chordDelta = abs(tenthsMs(rawHits[entry.idx].pressTimeSec - latestPressSec))
+                return acc + (chordDelta <= ocrChordRadiusTenths ? 1 : 0)
+            }
+            let hasUnmatchedChordKey = physicalChordCount > matchedChordCount
+
+            if hasEarlierNonChordBeat || hasUnmatchedChordKey {
+                // Censor all hits in the dropped ambiguous label's lookback window so they are treated as
+                // missing OCR observations instead of false MAX 100% (`gameLabel == 0`) hits in ML!
+                for idx in rawHits.indices {
+                    let dt = tenthsMs(lbl.timestampSec - rawHits[idx].pressTimeSec)
+                    if dt >= ocrWindowLoTenths && dt <= ocrAmbiguityLookbackTenths {
+                        ocrCensored[idx] = true
+                    }
+                }
                 continue
             }
 
             // Simultaneous chord cluster (within 25ms of the most recent triggering hit), targeting unlabeled hits only
             let chordCluster = pool.filter {
-                rawHits[$0.idx].gameLabel == 0 && abs(rawHits[$0.idx].pressTimeSec - latestPressSec) <= 0.025
+                rawHits[$0.idx].gameLabel == 0
+                    && abs(tenthsMs(rawHits[$0.idx].pressTimeSec - latestPressSec)) <= ocrChordRadiusTenths
             }
             guard !chordCluster.isEmpty else { continue }
             let chosenIdx: Int
@@ -1470,6 +1511,7 @@ public enum SyncEstimator {
                 perLaneMeanMs: [:],
                 perLaneMatchCounts: [:],
                 silentLaneIndices: [],
+                blindLaneIndices: [],
                 histogram: makeEmptyHistogram(),
                 currentInGameTiming: currentInGameTiming,
                 recommendedInGameTiming: currentInGameTiming,
@@ -1510,6 +1552,11 @@ public enum SyncEstimator {
         //    - `.calibrateBaseline`: Solves exact B_0 from real FAST/SLOW boundary hits via distribution-free
         //      profile-likelihood ML at the selected judgment window (`Normal`/`Hard`/`Max`).
         let labeledHits = hits.filter { $0.gameLabel != 0 }
+        // Exclude unlabeled hits whose causal window overlapped a dropped ambiguous OCR label so ML
+        // treats them as censored/missing observations rather than false MAX 100% (`gameLabel == 0`) hits!
+        let mlHits: [MatchedNoteHit] = hits.enumerated().compactMap { idx, h in
+            (h.gameLabel == 0 && ocrCensored[idx]) ? nil : h
+        }
         let mlResult: ZeroBiasMLResult? = {
             switch mode {
             case .autoCenter:
@@ -1518,11 +1565,11 @@ public enum SyncEstimator {
                     return nil
                 }
                 // Fallback only if caller ran autoCenter without any B_0 at all
-                guard labeledHits.count >= 3 && hits.count >= 20 else { return nil }
-                return solveCaptureZeroBiasMLResult(hits: hits, halfWindowMs: win)
+                guard labeledHits.count >= 3 && mlHits.count >= 20 else { return nil }
+                return solveCaptureZeroBiasMLResult(hits: mlHits, halfWindowMs: win)
             case .calibrateBaseline:
-                guard labeledHits.count >= 3 && hits.count >= 20 else { return nil }
-                return solveCaptureZeroBiasMLResult(hits: hits, halfWindowMs: win)
+                guard labeledHits.count >= 3 && mlHits.count >= 20 else { return nil }
+                return solveCaptureZeroBiasMLResult(hits: mlHits, halfWindowMs: win)
             }
         }()
 
@@ -1561,6 +1608,53 @@ public enum SyncEstimator {
             ? (0..<inferredLanes).filter { (perLaneCounts[$0] ?? 0) == 0 && (arrivalsByLane[$0]?.count ?? 0) >= 5 }
             : []
 
+        // Per-lane visual visibility check (catches 1 missing/occluded lane like truncated gear width where
+        // overall 75% match rate looks OK, while one active lane has 0%..50% detections and skews the average!).
+        // Uses per-lane active non-long-hold key presses (merged across 5B dual center keys) so 70% long-note
+        // charts stay clean while 40ms/200ms tap presses with missing lane visuals are reliably caught!
+        var activeKeysByLane: [Int: Int] = [:]
+        var activeExpectedTapKeysByLane: [Int: Int] = [:]
+        for lane in 0..<inferredLanes {
+            let lanePresses = (keyDownsByLane[lane] ?? []).filter { $0 >= activeKeyWindow.winLo && $0 <= activeKeyWindow.winHi }
+            activeKeysByLane[lane] = lanePresses.count
+            let laneLongHolds = (holdIntervalsByLane[lane] ?? []).filter { hold in
+                hold.isExplicitRelease
+                    && (hold.end - hold.start) >= 0.280
+                    && hold.start >= activeKeyWindow.winLo
+                    && hold.start <= activeKeyWindow.winHi
+            }.count
+            activeExpectedTapKeysByLane[lane] = max(0, lanePresses.count - laneLongHolds)
+        }
+        var laneMatchRates: [Int: Double] = [:]
+        for lane in 0..<inferredLanes {
+            let rawK = activeKeysByLane[lane] ?? 0
+            let expK = activeExpectedTapKeysByLane[lane] ?? 0
+            let denom = expK >= 20 ? expK : rawK
+            if denom >= 20 {
+                laneMatchRates[lane] = min(1.0, Double(perLaneCounts[lane] ?? 0) / Double(denom))
+            }
+        }
+        var blindLanes: [Int] = []
+        var hasPerLaneVisibilityDrop = false
+        if hits.count >= 40 && laneMatchRates.count >= 2 {
+            for lane in 0..<inferredLanes {
+                guard let rate = laneMatchRates[lane] else { continue }
+                let arrCount = arrivalsByLane[lane]?.count ?? 0
+                let rawK = activeKeysByLane[lane] ?? 0
+                let otherRates = laneMatchRates.filter { $0.key != lane }.map(\.value)
+                let otherAvg = otherRates.isEmpty ? 0.0 : (otherRates.reduce(0.0, +) / Double(otherRates.count))
+                // Severe blind lane: abundant physical presses (`>= 20`) with `< 25%` match rate OR zero arrivals
+                // while other active lanes are being detected (`>= 50%`)!
+                if otherAvg >= 0.50 && ((rawK >= 20 && arrCount == 0) || rate < 0.25) {
+                    blindLanes.append(lane)
+                } else if otherAvg >= 0.80 && rate < min(0.65, otherAvg * 0.70) {
+                    // Partial per-lane drop (e.g. Lane 1 at 50% while Lanes 2-4 are at 100%) -> degrade confidence!
+                    hasPerLaneVisibilityDrop = true
+                }
+            }
+        }
+        let effectiveLowDetectionWarning = isLowDetectionWarning || !blindLanes.isEmpty || hasPerLaneVisibilityDrop
+
         // Real DJMAX RATE (%) plateau recommendation & margins across -100 ... +100 (inspired by DmJudge `recommend()`).
         let rateRec = recommendTiming(
             alignedErrorsMs: alignedErrors,
@@ -1597,6 +1691,7 @@ public enum SyncEstimator {
         let isBaselineCalibrationReliable = (mode == .calibrateBaseline)
             && biasLocked
             && silentLanes.isEmpty
+            && blindLanes.isEmpty
             && !isSevereDetectionFailure
             && !isSevereMatchFailure
             && hasTwoSidedCalibration
@@ -1616,12 +1711,12 @@ public enum SyncEstimator {
             || (!biasLocked && fallbackZeroBiasAtTimingZeroMs != nil && !hasWideStoredBaseline)
 
         let confidence: SyncConfidenceLevel = {
-            if !silentLanes.isEmpty || isSevereDetectionFailure || isSevereMatchFailure || !hasCalibratedBias {
+            if !silentLanes.isEmpty || !blindLanes.isEmpty || isSevereDetectionFailure || isSevereMatchFailure || !hasCalibratedBias {
                 return .low
             }
             if mode == .calibrateBaseline {
                 if isBaselineCalibrationReliable {
-                    return (isLowDetectionWarning || isLowMatchRateWarning || isLowCaptureFPS || isHighSpeedLowFPSWarning) ? .medium : .high
+                    return (effectiveLowDetectionWarning || isLowMatchRateWarning || isLowCaptureFPS || isHighSpeedLowFPSWarning) ? .medium : .high
                 } else if biasLocked && labeledHits.count >= 6 && mlCI <= 6.0 {
                     return .medium
                 }
@@ -1630,7 +1725,7 @@ public enum SyncEstimator {
             if isPeriodicAmbiguityWarning {
                 return .low
             }
-            let hasAdvisoryDegrade = isLowDetectionWarning
+            let hasAdvisoryDegrade = effectiveLowDetectionWarning
                 || isLowMatchRateWarning
                 || isChatterSensitiveWarning
                 || isLowCaptureFPS
@@ -1648,6 +1743,10 @@ public enum SyncEstimator {
             if !silentLanes.isEmpty {
                 let laneStr = silentLanes.map { "L\($0 + 1)" }.joined(separator: ", ")
                 return "키 설정 불일치 감지: \(laneStr) 레인에서 키 입력이 0회였습니다. 인게임 키 배열(예: D F K L)과 아래 '레인 키' 설정을 똑같이 맞춘 뒤 다시 측정해 주세요."
+            }
+            if !blindLanes.isEmpty {
+                let laneStr = blindLanes.map { "L\($0 + 1)" }.joined(separator: ", ")
+                return "특정 레인 노트 검출 누락: \(laneStr) 레인에 키 입력은 들어왔지만 화면 노트가 거의 감지되지 않았습니다. 기어 좌우 경계가 모든 레인을 정확히 감싸고 있는지 확인해 주세요."
             }
             if isSevereDetectionFailure {
                 return "노트 감지율이 매우 낮습니다(감지 \(sortedArrivals.count)개 / 키 입력 \(totalKeyPresses)회). FADE IN 이펙터를 끄고 기어 위치와 노트 스킨을 확인한 뒤 다시 측정해 주세요."
@@ -1711,7 +1810,7 @@ public enum SyncEstimator {
             chatterCount: chatterCount,
             chatterByLane: chatterByLane,
             heldBodyDrops: heldBodyDrops,
-            isLowDetectionWarning: isLowDetectionWarning,
+            isLowDetectionWarning: effectiveLowDetectionWarning,
             isSevereDetectionFailure: isSevereDetectionFailure,
             observedFastLabels: fastLabels,
             observedSlowLabels: slowLabels,
@@ -1731,6 +1830,7 @@ public enum SyncEstimator {
             perLaneMeanMs: perLaneMean,
             perLaneMatchCounts: perLaneCounts,
             silentLaneIndices: silentLanes,
+            blindLaneIndices: blindLanes,
             histogram: buildHistogram(alignedErrors),
             currentInGameTiming: currentInGameTiming,
             recommendedInGameTiming: recommended,
@@ -2043,87 +2143,130 @@ public enum SyncEstimator {
         // eliminates coarse-grid quantization bias & profile-LL jaggedness).
         // Keep tied q for one-sided sessions so the missing side stays properly constrained.
         let qFine: [Double] = stride(from: 0.05, through: 0.9501, by: 0.05).map { $0 }
-        let hasFastLabels = hits.contains { $0.gameLabel < 0 }
-        let hasSlowLabels = hits.contains { $0.gameLabel > 0 }
-        let useIndependentQ = hasFastLabels && hasSlowLabels
+        let fastLabeledRaw = hits.filter { $0.gameLabel < 0 }.map(\.rawErrorMs).sorted()
+        let slowLabeledRaw = hits.filter { $0.gameLabel > 0 }.map(\.rawErrorMs).sorted()
+        let useIndependentQ = !fastLabeledRaw.isEmpty && !slowLabeledRaw.isEmpty
+        let useBalancedTwoWall = (fastLabeledRaw.count >= 8) && (slowLabeledRaw.count >= 8)
         let separable = halfWindowMs >= 15.0
 
-        func profileLogLikelihood(_ k: Double) -> (ll: Double, bestQ: Double) {
+        // Compute k-independent fixed half-weights so both FAST and SLOW walls have identical 50/50 total weight
+        // when centering `K` (completely smooth in `k` with zero boundary discontinuities!), while `rawLL`
+        // keeps exact unweighted likelihoods for the 95% profile-likelihood confidence interval.
+        let hitWeights: [Double] = {
+            guard useBalancedTwoWall else { return [Double](repeating: 1.0, count: hits.count) }
+            let fastMed = percentile(fastLabeledRaw, 0.5)
+            let slowMed = percentile(slowLabeledRaw, 0.5)
+            let splitRaw = 0.5 * (fastMed + slowMed)
+            let nFastSide = hits.filter { $0.rawErrorMs <= splitRaw }.count
+            let nSlowSide = hits.count - nFastSide
+            guard nFastSide >= 8, nSlowSide >= 8 else { return [Double](repeating: 1.0, count: hits.count) }
+            let wFast = 0.5 * Double(hits.count) / Double(nFastSide)
+            let wSlow = 0.5 * Double(hits.count) / Double(nSlowSide)
+            return hits.map { $0.rawErrorMs <= splitRaw ? wFast : wSlow }
+        }()
+
+        func profileLogLikelihood(_ k: Double) -> (ll: Double, balancedLL: Double, bestQ: Double) {
             if useIndependentQ && separable {
                 var constLL = 0.0
+                var constBalLL = 0.0
                 var fastProbs = [Double]()
                 var fastLabels = [Int]()
+                var fastWeights = [Double]()
                 var slowProbs = [Double]()
                 var slowLabels = [Int]()
+                var slowWeights = [Double]()
                 fastProbs.reserveCapacity(hits.count / 2)
                 fastLabels.reserveCapacity(hits.count / 2)
+                fastWeights.reserveCapacity(hits.count / 2)
                 slowProbs.reserveCapacity(hits.count / 2)
                 slowLabels.reserveCapacity(hits.count / 2)
+                slowWeights.reserveCapacity(hits.count / 2)
 
-                for h in hits {
+                for (idx, h) in hits.enumerated() {
                     let g = h.rawErrorMs + k
+                    let w = hitWeights[idx]
                     let pf = normalCDF((-halfWindowMs - g) / sigma)
                     let ps = 1.0 - normalCDF((halfWindowMs - g) / sigma)
                     if pf >= 1e-7 {
                         fastProbs.append(pf)
                         fastLabels.append(h.gameLabel)
+                        fastWeights.append(w)
                     } else if ps >= 1e-7 {
                         slowProbs.append(ps)
                         slowLabels.append(h.gameLabel)
+                        slowWeights.append(w)
                     } else {
-                        constLL += (h.gameLabel == 0) ? logOneMinus2R : logR
+                        let term = (h.gameLabel == 0) ? logOneMinus2R : logR
+                        constLL += term
+                        constBalLL += w * term
                     }
                 }
 
                 var bestFastLL = fastProbs.isEmpty ? 0.0 : -Double.greatestFiniteMagnitude
+                var bestFastBalLL = fastProbs.isEmpty ? 0.0 : -Double.greatestFiniteMagnitude
                 var bestQF = 0.50
                 if !fastProbs.isEmpty {
                     for qF in qFine {
                         let sQF = scale * qF
                         var ll = 0.0
+                        var balLL = 0.0
                         for i in fastProbs.indices {
                             let pF = sQF * fastProbs[i] + r
                             let lbl = fastLabels[i]
+                            let term: Double
                             if lbl < 0 {
-                                ll += log(max(1e-9, pF))
+                                term = log(max(1e-9, pF))
                             } else if lbl > 0 {
-                                ll += logR
+                                term = logR
                             } else {
-                                ll += log(max(1e-9, 1.0 - pF - r))
+                                term = log(max(1e-9, 1.0 - pF - r))
                             }
+                            ll += term
+                            balLL += fastWeights[i] * term
                         }
                         if ll > bestFastLL {
                             bestFastLL = ll
+                        }
+                        if balLL > bestFastBalLL {
+                            bestFastBalLL = balLL
                             bestQF = qF
                         }
                     }
                 }
 
                 var bestSlowLL = slowProbs.isEmpty ? 0.0 : -Double.greatestFiniteMagnitude
+                var bestSlowBalLL = slowProbs.isEmpty ? 0.0 : -Double.greatestFiniteMagnitude
                 var bestQS = 0.50
                 if !slowProbs.isEmpty {
                     for qS in qFine {
                         let sQS = scale * qS
                         var ll = 0.0
+                        var balLL = 0.0
                         for i in slowProbs.indices {
                             let pS = sQS * slowProbs[i] + r
                             let lbl = slowLabels[i]
+                            let term: Double
                             if lbl > 0 {
-                                ll += log(max(1e-9, pS))
+                                term = log(max(1e-9, pS))
                             } else if lbl < 0 {
-                                ll += logR
+                                term = logR
                             } else {
-                                ll += log(max(1e-9, 1.0 - r - pS))
+                                term = log(max(1e-9, 1.0 - r - pS))
                             }
+                            ll += term
+                            balLL += slowWeights[i] * term
                         }
                         if ll > bestSlowLL {
                             bestSlowLL = ll
+                        }
+                        if balLL > bestSlowBalLL {
+                            bestSlowBalLL = balLL
                             bestQS = qS
                         }
                     }
                 }
 
-                return (constLL + bestFastLL + bestSlowLL, 0.5 * (bestQF + bestQS))
+                return (constLL + bestFastLL + bestSlowLL, constBalLL + bestFastBalLL + bestSlowBalLL, 0.5 * (bestQF + bestQS))
             }
 
             var pFasts = [Double]()
@@ -2184,21 +2327,25 @@ public enum SyncEstimator {
                     }
                 }
             }
-            return (bestLL, bestQ)
+            return (bestLL, bestLL, bestQ)
         }
 
         // Coarse pass (1.0ms) over wide [-120, +180] ms range (supports ±100 in-game timing & Bluetooth/TV lag)
         var coarseGrid: [(k: Double, ll: Double, q: Double)] = []
         coarseGrid.reserveCapacity(301)
         var bestBias = 0.0
-        var bestLL = -Double.greatestFiniteMagnitude
+        var bestBalLL = -Double.greatestFiniteMagnitude
+        var bestRawLL = -Double.greatestFiniteMagnitude
         var bestQ = 0.50
         var k = -120.0
         while k <= 180.0001 {
             let res = profileLogLikelihood(k)
             coarseGrid.append((k, res.ll, res.bestQ))
-            if res.ll > bestLL {
-                bestLL = res.ll
+            if res.ll > bestRawLL {
+                bestRawLL = res.ll
+            }
+            if res.balancedLL > bestBalLL {
+                bestBalLL = res.balancedLL
                 bestBias = k
                 bestQ = res.bestQ
             }
@@ -2208,28 +2355,31 @@ public enum SyncEstimator {
         // Fine pass (0.25ms) around coarse optimum + 3-point parabolic vertex interpolation (inspired by DmJudge `fit_zero`)
         let lo = max(-120.0, bestBias - 3.0)
         let hi = min(180.0, bestBias + 3.0)
-        var fineGrid: [(k: Double, ll: Double)] = []
+        var fineGrid: [(k: Double, ll: Double, balLL: Double)] = []
         var bestFineIdx = -1
-        var bestFineLL = -Double.greatestFiniteMagnitude
+        var bestFineBalLL = -Double.greatestFiniteMagnitude
         var kf = lo
         while kf <= hi + 0.0001 {
             let res = profileLogLikelihood(kf)
-            fineGrid.append((kf, res.ll))
-            if res.ll > bestFineLL {
-                bestFineLL = res.ll
+            fineGrid.append((kf, res.ll, res.balancedLL))
+            if res.ll > bestRawLL {
+                bestRawLL = res.ll
+            }
+            if res.balancedLL > bestFineBalLL {
+                bestFineBalLL = res.balancedLL
                 bestFineIdx = fineGrid.count - 1
             }
-            if res.ll >= bestLL {
-                bestLL = res.ll
+            if res.balancedLL >= bestBalLL {
+                bestBalLL = res.balancedLL
                 bestBias = kf
                 bestQ = res.bestQ
             }
             kf += 0.25
         }
         if bestFineIdx > 0 && bestFineIdx < fineGrid.count - 1 {
-            let a = fineGrid[bestFineIdx - 1].ll
-            let b = fineGrid[bestFineIdx].ll
-            let c = fineGrid[bestFineIdx + 1].ll
+            let a = fineGrid[bestFineIdx - 1].balLL
+            let b = fineGrid[bestFineIdx].balLL
+            let c = fineGrid[bestFineIdx + 1].balLL
             let denom = a - 2.0 * b + c
             if denom < -1e-9 {
                 let offset = max(-0.25, min(0.25, 0.25 * 0.5 * (a - c) / denom))
@@ -2237,13 +2387,13 @@ public enum SyncEstimator {
             }
         }
 
-        // 95% confidence interval (`LL >= LL_max - 1.92`, chi-squared 1-df threshold)
-        let ciThreshold = bestLL - 1.92
+        // 95% profile-likelihood confidence interval (`rawLL >= bestRawLL - 1.92`, chi-squared 1-df threshold)
+        let ciThreshold = bestRawLL - 1.92
         let ciCoarse = coarseGrid.filter { $0.ll >= ciThreshold }.map(\.k)
         let ciFine = fineGrid.filter { $0.ll >= ciThreshold }.map(\.k)
         let allCI = ciCoarse + ciFine
-        let ciMin = allCI.min() ?? bestBias
-        let ciMax = allCI.max() ?? bestBias
+        let ciMin = min(bestBias, allCI.min() ?? bestBias)
+        let ciMax = max(bestBias, allCI.max() ?? bestBias)
         let ciHalfWidth = max(0.25, (ciMax - ciMin) * 0.5)
 
         return ZeroBiasMLResult(biasMs: bestBias, ciHalfWidthMs: ciHalfWidth, fittedRecall: bestQ)

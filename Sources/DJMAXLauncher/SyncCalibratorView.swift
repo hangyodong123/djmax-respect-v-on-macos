@@ -77,17 +77,25 @@ final class SyncCalibratorViewModel: ObservableObject {
                 refreshLiveRateRecommendation()
                 if let r = lastReport,
                    r.isBaselineCalibrationReliable {
-                    layout.calibratedCaptureZeroBiasMs = r.captureZeroBiasMs - Double(reportPlayedTiming)
-                    layout.calibratedCaptureZeroBiasCIHalfWidthMs = r.zeroBiasCIHalfWidthMs
-                    layout.calibratedZeroBiasManualLock = false
-                    layout.calibratedJudgmentLineY = layout.judgmentLineY
-                    layout.calibratedDisplayKey = currentDisplayKey
+                    var updatedLayout = layout
+                    updatedLayout.calibratedCaptureZeroBiasMs = r.captureZeroBiasMs - Double(reportPlayedTiming)
+                    updatedLayout.calibratedCaptureZeroBiasCIHalfWidthMs = r.zeroBiasCIHalfWidthMs
+                    updatedLayout.calibratedZeroBiasManualLock = false
+                    updatedLayout.calibratedJudgmentLineY = layout.judgmentLineY
+                    updatedLayout.calibratedDisplayKey = currentDisplayKey
                     if let aspect = lastCapturedWindowAspect {
-                        layout.calibratedWindowAspect = aspect
+                        updatedLayout.calibratedWindowAspect = aspect
                     }
-                    layout.calibratedEnvSignature = currentCalibrationEnvSignature
-                    currentInGameTiming = reportPlayedTiming
-                    saveLayout()
+                    updatedLayout.calibratedEnvSignature = currentCalibrationEnvSignature
+                    do {
+                        try SyncProfileStore.saveGearLayout(updatedLayout)
+                        layout = updatedLayout
+                        currentInGameTiming = reportPlayedTiming
+                    } catch {
+                        layout = SyncProfileStore.loadGearLayout()
+                        statusMessage = nil
+                        errorMessage = "기어·눈금 설정 저장 실패: \(error.localizedDescription)"
+                    }
                 }
                 if let r = lastReport, r.sessionMode == .autoCenter {
                     if let curID = currentReportSavedRoundID {
@@ -1277,12 +1285,11 @@ final class SyncCalibratorViewModel: ObservableObject {
                     onStreamError: onErr,
                     onTelemetry: onTel
                 )
-                let startedGen = self.calibrator.currentSessionGeneration
-                guard self.measurementToken == token else {
-                    await self.calibrator.cancel(expectedGeneration: startedGen)
-                    return
-                }
-                self.activeCalibratorGeneration = startedGen
+                // If this start attempt was superseded while awaiting window/stream setup, `LiveSyncCalibrator`
+                // has already aborted its own stale generation without touching the new session — NEVER read
+                // `currentSessionGeneration` here or call `cancel()`, which would kill the newly restarted session!
+                guard self.measurementToken == token else { return }
+                self.activeCalibratorGeneration = self.calibrator.currentSessionGeneration
                 self.isPreparing = false
                 if let ws = self.calibrator.capturedWindowSize {
                     self.observedWindowSize = ws
@@ -1349,9 +1356,48 @@ final class SyncCalibratorViewModel: ObservableObject {
             self.isStopping = false
             self.telemetry = nil
             self.activeMeasurementEnvironment = nil
-            if let freshAudio = try? AudioOptimizer.probeDefaultOutputDevice() {
-                self.audioTelemetry = freshAudio
-                self.onAudioTelemetryUpdated?(freshAudio)
+
+            // Guard against mid-measurement audio device switch, CoreAudio HAL buffer re-negotiation (e.g. 64 -> 256),
+            // or post-measurement audio probe failure so we NEVER save a measurement under stale latency!
+            let postAudio = try? AudioOptimizer.probeDefaultOutputDevice()
+            if let postAudio {
+                let postEffectiveMs = SyncProfileStore.effectiveAudioLatencyMs(
+                    telemetry: postAudio,
+                    targetBufferFrames: self.activeBufferFrames,
+                    audioBackend: self.activeAudioBackend,
+                    useObservedBuffer: true
+                )
+                self.audioTelemetry = postAudio
+                self.onAudioTelemetryUpdated?(postAudio)
+                let audioIdentityChanged = (postAudio.deviceUID != frozenEnv.audioDeviceUID)
+                    || (postAudio.deviceName != frozenEnv.audioDeviceName)
+                let audioLatencyChanged = frozenEnv.isAudioLatencyKnown
+                    && abs(postEffectiveMs - frozenEnv.effectiveAudioLatencyMs) >= 0.5
+                if audioIdentityChanged || audioLatencyChanged {
+                    let newKey = self.currentEnvironmentSnapshot.environmentKey
+                    if let rEnv = self.roundsEnvironment, rEnv.environmentKey != newKey {
+                        self.autoCenterRounds.removeAll()
+                        self.roundsEnvironment = nil
+                        self.lastSavedConvergedRoundNumber = nil
+                        self.currentReportSavedRoundID = nil
+                    }
+                    self.lastReport = nil
+                    self.lastReportEnvironment = nil
+                    self.statusMessage = nil
+                    self.errorMessage = String(
+                        format: "측정 도중 오디오 장치 또는 실제 버퍼가 변경되어(%.1fms → %.1fms) 결과를 폐기했습니다. 오디오 버퍼가 안정된 뒤 다시 측정해 주세요.",
+                        frozenEnv.effectiveAudioLatencyMs, postEffectiveMs
+                    )
+                    return
+                }
+            } else if frozenEnv.isAudioLatencyKnown {
+                self.audioTelemetry = nil
+                self.onAudioTelemetryUpdated?(nil)
+                self.lastReport = nil
+                self.lastReportEnvironment = nil
+                self.statusMessage = nil
+                self.errorMessage = "측정 종료 시 오디오 출력 장치 상태를 다시 확인하지 못해 결과를 폐기했습니다. 오디오 연결을 확인한 뒤 다시 측정해 주세요."
+                return
             }
 
             // Guard against moving the DJMAX window onto a different monitor/refresh-rate mid-measurement
@@ -1384,31 +1430,44 @@ final class SyncCalibratorViewModel: ObservableObject {
             self.lastReport = report
 
             // Single source of truth: ONLY auto-save & overwrite B₀ when Step 1 calibration is genuinely tight
-            // (`ciHalfWidthMs <= 3.0`, both FAST & SLOW >= 8, boundary-straddling interior hits, no severe failure)!
+            // (`ciHalfWidthMs <= 3.0`, both FAST & SLOW >= 8, boundary-straddling interior hits, no severe failure),
+            // and persist to disk FIRST so write failures never leave in-memory `layout` falsely locked!
+            var baselineAutoSaveFailed = false
             if mode == .calibrateBaseline && report.isBaselineCalibrationReliable {
-                self.layout.calibratedCaptureZeroBiasMs = report.captureZeroBiasAtTimingZeroMs
-                self.layout.calibratedCaptureZeroBiasCIHalfWidthMs = report.zeroBiasCIHalfWidthMs
-                self.layout.calibratedZeroBiasManualLock = false
-                self.layout.calibratedJudgmentLineY = self.layout.judgmentLineY
-                self.layout.calibratedDisplayKey = self.currentDisplayKey
+                var updatedLayout = self.layout
+                updatedLayout.calibratedCaptureZeroBiasMs = report.captureZeroBiasAtTimingZeroMs
+                updatedLayout.calibratedCaptureZeroBiasCIHalfWidthMs = report.zeroBiasCIHalfWidthMs
+                updatedLayout.calibratedZeroBiasManualLock = false
+                updatedLayout.calibratedJudgmentLineY = self.layout.judgmentLineY
+                updatedLayout.calibratedDisplayKey = self.currentDisplayKey
                 if let aspect = self.lastCapturedWindowAspect {
-                    self.layout.calibratedWindowAspect = aspect
+                    updatedLayout.calibratedWindowAspect = aspect
                 }
-                self.layout.calibratedEnvSignature = self.currentCalibrationEnvSignature
-                self.layout.isConfigured = true
-                self.autoCenterRounds.removeAll()
-                self.roundsEnvironment = nil
-                self.lastSavedConvergedRoundNumber = nil
-                self.currentReportSavedRoundID = nil
-                self.lastSavedDirectTiming = nil
-                self.saveLayout()
+                updatedLayout.calibratedEnvSignature = self.currentCalibrationEnvSignature
+                updatedLayout.isConfigured = true
+                do {
+                    try SyncProfileStore.saveGearLayout(updatedLayout)
+                    self.layout = updatedLayout
+                    self.autoCenterRounds.removeAll()
+                    self.roundsEnvironment = nil
+                    self.lastSavedConvergedRoundNumber = nil
+                    self.currentReportSavedRoundID = nil
+                    self.lastSavedDirectTiming = nil
+                } catch {
+                    baselineAutoSaveFailed = true
+                    self.layout = SyncProfileStore.loadGearLayout()
+                    self.statusMessage = nil
+                    self.errorMessage = "기준 눈금(B₀) 자동 저장 실패: \(error.localizedDescription)"
+                }
             }
 
-            self.statusMessage = report.matchedNotes > 0
-                ? "분석 완료! 총 \(report.matchedNotes)개 노트를 정밀 매칭했습니다."
-                : nil
-            if report.matchedNotes == 0 {
-                self.errorMessage = report.diagnosisText
+            if !baselineAutoSaveFailed {
+                self.statusMessage = report.matchedNotes > 0
+                    ? "분석 완료! 총 \(report.matchedNotes)개 노트를 정밀 매칭했습니다."
+                    : nil
+                if report.matchedNotes == 0 {
+                    self.errorMessage = report.diagnosisText
+                }
             }
         }
     }
@@ -1430,16 +1489,24 @@ final class SyncCalibratorViewModel: ObservableObject {
                 ? (report.captureZeroBiasMs - Double(reportPlayedTiming))
                 : report.captureZeroBiasAtTimingZeroMs
             if report.isBaselineCalibrationReliable {
-                layout.calibratedCaptureZeroBiasMs = resolvedBiasAtZero
-                layout.calibratedCaptureZeroBiasCIHalfWidthMs = report.zeroBiasCIHalfWidthMs
-                layout.calibratedZeroBiasManualLock = false
-                layout.calibratedJudgmentLineY = layout.judgmentLineY
-                layout.calibratedDisplayKey = currentDisplayKey
+                var updatedLayout = layout
+                updatedLayout.calibratedCaptureZeroBiasMs = resolvedBiasAtZero
+                updatedLayout.calibratedCaptureZeroBiasCIHalfWidthMs = report.zeroBiasCIHalfWidthMs
+                updatedLayout.calibratedZeroBiasManualLock = false
+                updatedLayout.calibratedJudgmentLineY = layout.judgmentLineY
+                updatedLayout.calibratedDisplayKey = currentDisplayKey
                 if let aspect = lastCapturedWindowAspect {
-                    layout.calibratedWindowAspect = aspect
+                    updatedLayout.calibratedWindowAspect = aspect
                 }
-                layout.calibratedEnvSignature = currentCalibrationEnvSignature
-                saveLayout()
+                updatedLayout.calibratedEnvSignature = currentCalibrationEnvSignature
+                do {
+                    try SyncProfileStore.saveGearLayout(updatedLayout)
+                    layout = updatedLayout
+                } catch {
+                    layout = SyncProfileStore.loadGearLayout()
+                    errorMessage = "기어·눈금 설정 저장 실패: \(error.localizedDescription)"
+                    return false
+                }
             }
             let timingCorrectionShift = report.zeroBiasLockedFromLabels
                 ? 0.0
@@ -1470,7 +1537,9 @@ final class SyncCalibratorViewModel: ObservableObject {
                 baselineVerified = report.isBaselineCalibrationReliable
             }
         } else {
-            baselineVerified = existing?.isBaselineVerified ?? (hasLockedZeroBaseline ? isCurrentBaselineVerified : nil)
+            // Whenever a B₀ is currently locked, ALWAYS reflect its current verification status so switching
+            // from a verified B₀ to a manual-lock or unverified B₀ never inherits stale `true` from an old profile!
+            baselineVerified = hasLockedZeroBaseline ? isCurrentBaselineVerified : existing?.isBaselineVerified
         }
 
         let profile = DeviceSyncProfile(
@@ -2595,12 +2664,12 @@ struct SyncCalibratorView: View {
         let finalConvergedTiming = (isWithin1Ms || isRateOptimalAtCurrent) ? vm.reportPlayedTiming : (bracketTarget ?? vm.reportPlayedTiming)
         let isSevereLowMatch = r.isSevereMatchFailure
         let displayedMatchRatioPct = (r.detectedArrivals >= 40 ? min(r.matchRatio, r.arrivalMatchRatio) : r.matchRatio) * 100.0
-        let isAutoCenterQualityOK = r.matchedNotes >= 80 && r.robustJitterMs <= 30.0 && !r.isSevereDetectionFailure && !r.isPeriodicAmbiguityWarning && !isSevereLowMatch
+        let isAutoCenterQualityOK = r.matchedNotes >= 80 && r.robustJitterMs <= 30.0 && r.blindLaneIndices.isEmpty && !r.isSevereDetectionFailure && !r.isPeriodicAmbiguityWarning && !isSevereLowMatch
         let twoSidedOK = r.isBaselineCalibrationReliable
         let hasTwoSidedButWideCI = r.zeroBiasLockedFromLabels && !r.isBaselineCalibrationReliable && r.matchedFastLabelHits >= 8 && r.matchedSlowLabelHits >= 8
 
         let unifiedBottomDiagnosis: String = {
-            if !r.silentLaneIndices.isEmpty || r.isSevereDetectionFailure || !r.hasCalibratedZeroBias {
+            if !r.silentLaneIndices.isEmpty || !r.blindLaneIndices.isEmpty || r.isSevereDetectionFailure || !r.hasCalibratedZeroBias {
                 return r.diagnosisText
             }
             if r.sessionMode == .calibrateBaseline {
@@ -2676,7 +2745,7 @@ struct SyncCalibratorView: View {
             }
 
             // Non-blocking advisory banners for low detection, low match rate, chatter sensitivity, periodic ambiguity, or low FPS
-            if r.isLowDetectionWarning && !r.isSevereDetectionFailure && r.silentLaneIndices.isEmpty {
+            if r.isLowDetectionWarning && !r.isSevereDetectionFailure && r.silentLaneIndices.isEmpty && r.blindLaneIndices.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "eye.trianglebadge.exclamationmark")
                         .font(.caption)
@@ -2805,6 +2874,27 @@ struct SyncCalibratorView: View {
                             .font(.subheadline.bold())
                             .foregroundStyle(.orange)
                         Text("아래 '레인 키' 설정을 실제 인게임 키 배열(예: D F K L)과 똑같이 맞춘 뒤 다시 1곡 측정해 주세요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(14)
+                .background(Color.orange.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else if !r.blindLaneIndices.isEmpty {
+                let laneNames = r.blindLaneIndices.map { idx in
+                    idx < vm.layout.laneKeyCodes.count ? "L\(idx + 1)(\(MacKeyCodeMapper.label(for: vm.layout.laneKeyCodes[idx])))" : "L\(idx + 1)"
+                }.joined(separator: ", ")
+                HStack(spacing: 12) {
+                    Image(systemName: "viewfinder.trianglebadge.exclamationmark")
+                        .font(.title2)
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("특정 레인 노트가 감지되지 않았습니다 (\(laneNames))")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.orange)
+                        Text("해당 레인에 키 입력은 들어왔지만 화면 노트가 거의 잡히지 않았습니다. 기어 좌우 경계가 모든 레인을 덮고 있는지 확인한 뒤 다시 측정해 주세요.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

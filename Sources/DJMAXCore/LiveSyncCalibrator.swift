@@ -328,8 +328,8 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
         let edgeMargin = max(4, Int(Double(w) * 0.02))
         let railProbe = max(6, Int(Double(w) * 0.015))
-        // Bridge single-lane bright obstructions (full-height long notes, key beams, HUD digits) up to ~8.5% of window width.
-        let maxInteriorGap = max(12, Int(Double(w) * 0.085))
+        // Bridge single-lane bright obstructions (full-height long notes, key beams, HUD digits) up to ~9.5% of window width.
+        let maxInteriorGap = max(12, Int(Double(w) * 0.095))
         let maxRailBridgeWidth = max(4, Int(Double(w) * 0.032))
 
         func findBestSpan(darkThreshold: Double) -> (start: Int, end: Int, score: Double)? {
@@ -347,9 +347,12 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 rawSpans.append((curStart, w))
             }
 
-            // Reject outer window borders/letterboxes before bridging so dark outer backgrounds never merge into the gear!
+            // Reject outer window borders/letterboxes before bridging, while keeping narrow (`>= 4px`) dark
+            // inner-lane margins right inside the gear side rail so a full-height long note on Lane 1 or the
+            // rightmost lane can still bridge cleanly back to the true outer rail!
+            let minAnchorWidth = max(4, Int(Double(w) * 0.006))
             let innerSpans = rawSpans.filter { s, e in
-                s > edgeMargin && e < (w - edgeMargin) && (e - s) >= max(8, Int(Double(w) * 0.025))
+                s > edgeMargin && e < (w - edgeMargin) && (e - s) >= minAnchorWidth
             }
 
             // Build candidate spans: raw inner spans plus gap-bridged contiguous runs.
@@ -389,15 +392,21 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 let rightRailPeak = (e..<rightRailEnd).map { colMean[$0] }.max() ?? 0
                 let leftRailP15 = (leftRailStart..<s).map { colLum[$0] }.max() ?? 0
                 let rightRailP15 = (e..<rightRailEnd).map { colLum[$0] }.max() ?? 0
-                let railBonus = min(leftRailPeak, rightRailPeak)
-                let solidRailBonus = min(leftRailP15, rightRailP15)
+                // Cap rail brightness bonuses at 110 so a real bright gear rail (lum ~120-160) is never outscored
+                // by a glowing 255-luminance full-height long note masquerading as an interior "rail"!
+                let railBonus = min(110.0, min(leftRailPeak, rightRailPeak))
+                let solidRailBonus = min(110.0, min(leftRailP15, rightRailP15))
+                let cappedLeftRail = min(120.0, leftRailPeak)
+                let cappedRightRail = min(120.0, rightRailPeak)
 
-                // Compute interior darkness quality so pitch-black interior lanes beat brighter BGA-OFF spans
-                let interiorP15 = (s..<e).map { colLum[$0] }.reduce(0.0, +) / Double(max(1, len))
+                // Use median interior `colLum` (p50 across columns) instead of mean so a single bright full-height
+                // long note covering 1 of 4 lanes does not penalize the full 4-lane gear behind a 3-lane crop!
+                let sortedInterior = colLum[s..<e].sorted()
+                let interiorP15 = sortedInterior.isEmpty ? 255.0 : sortedInterior[sortedInterior.count / 2]
 
                 // Prefer centered/standard gear spans bounded on BOTH sides by genuine continuous gear side rails
                 let centerDist = abs((Double(s + e) * 0.5 / Double(w)) - 0.5)
-                let symmetryPenalty = abs(leftRailPeak - rightRailPeak) * 0.35
+                let symmetryPenalty = abs(cappedLeftRail - cappedRightRail) * 0.35
                 let railFloorBonus = railBonus >= 45.0 ? 80.0 : 0.0
                 let solidRailFloorBonus = solidRailBonus >= 60.0 ? 75.0 : 0.0
                 let score = railBonus * 2.2

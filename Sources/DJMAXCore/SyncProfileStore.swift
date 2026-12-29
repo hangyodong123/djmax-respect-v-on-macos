@@ -402,6 +402,9 @@ public enum DeviceSyncRecommendation: Sendable, Equatable {
         case .convertedFromReference(let timing, let ref, let deltaMs, _, let displayMatched):
             let sign = timing > 0 ? "+\(timing)" : "\(timing)"
             let deltaStr = String(format: "%+.1fms", deltaMs)
+            if ref.isBaselineVerified == false {
+                return "임시 환산: 판정 타이밍 \(sign) (미검증 B₀ 프로필 기준 · 오디오 \(deltaStr), 1단계 재교정 권장)"
+            }
             if displayMatched {
                 return "자동 환산 추천: 판정 타이밍 \(sign) (\(ref.audioDeviceName) 대비 오디오 \(deltaStr))"
             } else {
@@ -598,12 +601,13 @@ public struct SyncProfileStore {
         if let exact {
             let comparableLatency = latencyForProfileModel(exact)
             let bufferDeltaMs = comparableLatency - exact.measuredAudioLatencyMs
+            let isExactVerified = (exact.isBaselineVerified != false)
             // If ASIO buffer size or driver latency changed on the same device (>= 0.5ms), convert automatically!
             if abs(bufferDeltaMs) >= 0.5 {
                 let converted = exact.judgmentTiming - Int(bufferDeltaMs.rounded())
                 let clamped = max(-100, min(100, converted))
                 // If converting a legacy v1 profile across a buffer change where v1 and v2 models diverge,
-                // mark as temporary (`displayMatched: false`) so the UI clearly recommends a quick re-calibration.
+                // OR converting from an unverified B₀ profile, mark temporary (`displayMatched: false`)!
                 let isLegacyModelDivergence = ((exact.latencyModelVersion ?? 1) < 2)
                     && (currentLegacyAudioLatencyMs != nil)
                     && abs(currentAudioLatencyMs - (currentLegacyAudioLatencyMs ?? currentAudioLatencyMs)) >= 0.5
@@ -612,7 +616,7 @@ public struct SyncProfileStore {
                     referenceProfile: exact,
                     audioLatencyDeltaMs: bufferDeltaMs,
                     currentAudioLatencyMs: comparableLatency,
-                    displayMatched: !isLegacyModelDivergence
+                    displayMatched: !isLegacyModelDivergence && isExactVerified
                 )
             }
             // If a legacy v1 profile is queried while the hardware forced a different actual buffer than requested,
@@ -629,12 +633,17 @@ public struct SyncProfileStore {
             return .exactSaved(exact)
         }
 
-        // Prefer a saved profile on the exact same display, refresh rate, and audio backend so display & backend
-        // latency cancel out cleanly; otherwise fall back to the most recently calibrated profile with a warning.
+        // Prefer a verified saved profile on the exact same display, refresh rate, and audio backend so display,
+        // backend, and verified B₀ trust all carry over cleanly; fall back to unverified only if no verified exists.
+        let verifiedProfiles = sortedProfiles.filter { $0.isBaselineVerified != false }
         let reference: DeviceSyncProfile? =
-            sortedProfiles.first(where: { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz && backendMatches($0) })
+            verifiedProfiles.first(where: { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz && backendMatches($0) })
+            ?? sortedProfiles.first(where: { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz && backendMatches($0) })
+            ?? verifiedProfiles.first(where: { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz })
             ?? sortedProfiles.first(where: { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz })
+            ?? verifiedProfiles.first(where: { $0.displayName == displayName })
             ?? sortedProfiles.first(where: { $0.displayName == displayName })
+            ?? verifiedProfiles.first
             ?? sortedProfiles.first
 
         guard let ref = reference else {
@@ -650,7 +659,10 @@ public struct SyncProfileStore {
         let isLegacyCrossModel = ((ref.latencyModelVersion ?? 1) < 2)
             && (currentLegacyAudioLatencyMs != nil)
             && abs(currentAudioLatencyMs - (currentLegacyAudioLatencyMs ?? currentAudioLatencyMs)) >= 0.5
-        let displayMatched = (ref.displayName == displayName && ref.displayRefreshHz == displayRefreshHz && backendMatches(ref)) && !isLegacyCrossModel
+        let isRefVerified = (ref.isBaselineVerified != false)
+        let displayMatched = (ref.displayName == displayName && ref.displayRefreshHz == displayRefreshHz && backendMatches(ref))
+            && !isLegacyCrossModel
+            && isRefVerified
         return .convertedFromReference(
             recommendedJudgmentTiming: clamped,
             referenceProfile: ref,

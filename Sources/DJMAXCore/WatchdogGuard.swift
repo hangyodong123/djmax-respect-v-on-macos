@@ -214,21 +214,58 @@ public struct WatchdogGuard {
             ))
         }
         // If this device was already recorded earlier in the same session (e.g. unplugged and re-plugged USB DAC),
-        // preserve its ORIGINAL pre-session restore entry untouched while re-applying 48kHz & low-latency buffer!
-        if devices.contains(where: {
+        // preserve any existing ORIGINAL pre-session restore values untouched, while backfilling any `nil` field
+        // whose initial setter failed (write-ahead!) before re-applying 48kHz & low-latency buffer!
+        if let existingIdx = devices.firstIndex(where: {
             if let uid = deviceUID, let existingUID = $0.deviceUID {
                 return existingUID == uid
             }
             return $0.deviceID == deviceID
         }) {
             var reLogs: [String] = []
-            if config.lockSampleRate48k,
-               let prevHz = try? AudioOptimizer.setNominalSampleRate(48_000.0, deviceID: deviceID),
-               abs(prevHz - 48_000.0) >= 1.0 {
-                reLogs.append("[Audio 재연결] 기존 장치 샘플레이트 \(Int(prevHz)) Hz -> 48,000 Hz 재적용 (원복 기준 유지)")
+            var existingEntry = devices[existingIdx]
+            let needsHzRecord = config.lockSampleRate48k && existingEntry.previousSampleRateHz == nil
+            let needsFramesRecord = existingEntry.previousBufferFrames == nil
+            let preHz: Double? = needsHzRecord ? (try? AudioOptimizer.nominalSampleRate(for: deviceID)) : nil
+            let preFrames: UInt32? = needsFramesRecord ? (try? AudioOptimizer.ioBufferFrameSize(for: deviceID)) : nil
+
+            // Write-ahead backfill BEFORE mutating any previously-failed field so crash/exit recovery restores it!
+            if (needsHzRecord && preHz != nil) || (needsFramesRecord && preFrames != nil) || existingEntry.deviceID != deviceID {
+                var preEntry = existingEntry
+                preEntry.deviceID = deviceID
+                if needsHzRecord, let preHz { preEntry.previousSampleRateHz = preHz }
+                if needsFramesRecord, let preFrames { preEntry.previousBufferFrames = preFrames }
+                var preDevices = devices
+                preDevices[existingIdx] = preEntry
+                journal.audioDevices = preDevices
+                do {
+                    try saveJournal(journal, to: journalURL)
+                } catch {
+                    reLogs.append("[Watchdog 오류] 재연결 장치 복구 저널 저장 실패로 오디오 변경 중단: \(error.localizedDescription)")
+                    return reLogs
+                }
+            }
+
+            existingEntry.deviceID = deviceID
+            if config.lockSampleRate48k {
+                if let prevHz = try? AudioOptimizer.setNominalSampleRate(48_000.0, deviceID: deviceID) {
+                    if existingEntry.previousSampleRateHz == nil {
+                        existingEntry.previousSampleRateHz = prevHz
+                    }
+                    if abs(prevHz - 48_000.0) >= 1.0 {
+                        reLogs.append("[Audio 재연결] 기존 장치 샘플레이트 \(Int(prevHz)) Hz -> 48,000 Hz 재적용 (원복 기준 유지)")
+                    }
+                }
             }
             let targetFrames = config.latencyPreset.audioPeriodFrames
-            _ = try? AudioOptimizer.setIOBufferFrameSize(targetFrames, deviceID: deviceID)
+            if let prevFrames = try? AudioOptimizer.setIOBufferFrameSize(targetFrames, deviceID: deviceID) {
+                if existingEntry.previousBufferFrames == nil {
+                    existingEntry.previousBufferFrames = prevFrames
+                }
+            }
+            devices[existingIdx] = existingEntry
+            journal.audioDevices = devices
+            try? saveJournal(journal, to: journalURL)
             return reLogs
         }
 

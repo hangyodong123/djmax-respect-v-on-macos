@@ -991,7 +991,7 @@ struct ContentView: View {
                 .font(.caption)
             }
 
-            Text("맥북 120Hz(ProMotion) 실측 기준으로 노트 끊김과 입력 지연을 최소화한 조합입니다.")
+            Text("맥북 내장(120Hz) 및 외장 고주사율 모니터 기준으로 노트 끊김과 입력 지연을 최소화한 조합입니다.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1002,7 +1002,7 @@ struct ContentView: View {
                 section: "DISPLAY (실측 최적 · 창모드 권장)",
                 items: [
                     "디스플레이 모드: Windowed (창모드 · 전체화면 대비 판정 안정적)",
-                    "해상도: 1800 x 1013 (14인치 맥북 프로 가로 1:1 권장)",
+                    "해상도: 모니터 크기에 맞는 16:9 권장 (1280×720 · 1600×900 · 1920×1080 / 16:10은 1280×800)",
                     "초당 프레임 제한: 120 fps (저발열·기본) 또는 240 fps (최소 지연·부드러운 낙하)",
                     "런처 수동 주사율: '제한 없음' 유지"
                 ]

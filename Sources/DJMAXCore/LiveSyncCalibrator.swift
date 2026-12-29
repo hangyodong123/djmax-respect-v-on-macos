@@ -330,6 +330,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         let railProbe = max(6, Int(Double(w) * 0.015))
         // Bridge single-lane bright obstructions (full-height long notes, key beams, HUD digits) up to ~8.5% of window width.
         let maxInteriorGap = max(12, Int(Double(w) * 0.085))
+        let maxRailBridgeWidth = max(4, Int(Double(w) * 0.032))
 
         func findBestSpan(darkThreshold: Double) -> (start: Int, end: Int, score: Double)? {
             var rawSpans: [(Int, Int)] = []
@@ -351,20 +352,25 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 s > edgeMargin && e < (w - edgeMargin) && (e - s) >= max(8, Int(Double(w) * 0.025))
             }
 
-            // Build candidate spans: raw inner spans plus gap-bridged contiguous runs (ignoring bright side rails).
+            // Build candidate spans: raw inner spans plus gap-bridged contiguous runs.
+            // Critically, NEVER bridge across a narrow, top-to-bottom bright gear side rail (`p15 >= 75` & narrow width),
+            // which prevents dark outer BGA-OFF backgrounds from fusing across the rail into the lanes!
             var candidates: [(Int, Int)] = innerSpans
             if innerSpans.count >= 2 {
-                var mergedStart = innerSpans[0].0
-                var mergedEnd = innerSpans[0].1
-                for i in 1..<innerSpans.count {
-                    let (ns, ne) = innerSpans[i]
-                    let gap = ns - mergedEnd
-                    if gap <= maxInteriorGap {
-                        mergedEnd = ne
-                        candidates.append((mergedStart, mergedEnd))
-                    } else {
-                        mergedStart = ns
-                        mergedEnd = ne
+                for startIdx in 0..<innerSpans.count {
+                    let mergedStart = innerSpans[startIdx].0
+                    var mergedEnd = innerSpans[startIdx].1
+                    if startIdx + 1 < innerSpans.count {
+                        for i in (startIdx + 1)..<innerSpans.count {
+                            let (ns, ne) = innerSpans[i]
+                            let gap = ns - mergedEnd
+                            guard gap <= maxInteriorGap else { break }
+                            let gapPeakP15 = (mergedEnd..<ns).map { colLum[$0] }.max() ?? 0.0
+                            let isOuterGearRail = (gapPeakP15 >= 75.0 && gap <= maxRailBridgeWidth)
+                            if isOuterGearRail { break }
+                            mergedEnd = ne
+                            candidates.append((mergedStart, mergedEnd))
+                        }
                     }
                 }
             }
@@ -381,13 +387,27 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 let rightRailEnd = min(w, e + railProbe)
                 let leftRailPeak = (leftRailStart..<s).map { colMean[$0] }.max() ?? 0
                 let rightRailPeak = (e..<rightRailEnd).map { colMean[$0] }.max() ?? 0
+                let leftRailP15 = (leftRailStart..<s).map { colLum[$0] }.max() ?? 0
+                let rightRailP15 = (e..<rightRailEnd).map { colLum[$0] }.max() ?? 0
                 let railBonus = min(leftRailPeak, rightRailPeak)
+                let solidRailBonus = min(leftRailP15, rightRailP15)
 
-                // Prefer centered/standard gear spans with strong symmetric side rails (avoid bridging into outer dark BGA)
+                // Compute interior darkness quality so pitch-black interior lanes beat brighter BGA-OFF spans
+                let interiorP15 = (s..<e).map { colLum[$0] }.reduce(0.0, +) / Double(max(1, len))
+
+                // Prefer centered/standard gear spans bounded on BOTH sides by genuine continuous gear side rails
                 let centerDist = abs((Double(s + e) * 0.5 / Double(w)) - 0.5)
-                let symmetryPenalty = abs(leftRailPeak - rightRailPeak) * 0.4
+                let symmetryPenalty = abs(leftRailPeak - rightRailPeak) * 0.35
                 let railFloorBonus = railBonus >= 45.0 ? 80.0 : 0.0
-                let score = railBonus * 2.5 + railFloorBonus + frac * 110.0 - centerDist * 45.0 - symmetryPenalty
+                let solidRailFloorBonus = solidRailBonus >= 60.0 ? 75.0 : 0.0
+                let score = railBonus * 2.2
+                    + solidRailBonus * 1.1
+                    + railFloorBonus
+                    + solidRailFloorBonus
+                    + frac * 115.0
+                    - interiorP15 * 4.5
+                    - centerDist * 55.0
+                    - symmetryPenalty
                 if best == nil || score > best!.score {
                     best = (s, e, score)
                 }
@@ -395,17 +415,24 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             return best
         }
 
-        // First try strict pitch-black gear interior (separates gear from dark BGA-OFF background),
-        // then relax slightly for brighter gear themes or active key beams.
-        let picked = findBestSpan(darkThreshold: 12.0)
-            ?? findBestSpan(darkThreshold: 24.0)
-            ?? findBestSpan(darkThreshold: 38.0)
+        // Evaluate multiple interior darkness thresholds (12..38) and pick the highest-scoring bounded gear
+        // so a subtle key-beam glow (p15 = 13) on one lane never truncates a 4-lane gear to 3 lanes,
+        // while brighter gear skins still work cleanly.
+        let thresholds: [Double] = [12.0, 18.0, 22.0, 28.0, 38.0]
+        var picked: (start: Int, end: Int, score: Double)?
+        for th in thresholds {
+            if let cand = findBestSpan(darkThreshold: th) {
+                if picked == nil || cand.score > picked!.score {
+                    picked = cand
+                }
+            }
+        }
         guard let picked else { return nil }
         return (Double(picked.start) / Double(w), Double(picked.end) / Double(w))
     }
 
     /// Auto-detects horizontal gear boundaries (`left`, `right`) AND the vertical `judgmentLineY` center
-    /// by locating the full-width uniform horizontal judgment bar right below the dark note track.
+    /// by locating the full-width horizontal judgment bar right below the dark note track.
     public static func autoDetectGearGeometry(from image: CGImage) -> (left: Double, right: Double, judgmentLineY: Double?)? {
         guard let horiz = autoDetectGearHorizontalBounds(from: image) else { return nil }
         let w = image.width
@@ -431,10 +458,9 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         guard x1 > x0 + 16 else { return (horiz.left, horiz.right, nil) }
         let xStep = max(1, (x1 - x0) / 80)
 
-        let yMin = Int(Double(h) * 0.48)
+        let yMin = Int(Double(h) * 0.44)
         let yMax = min(h - 2, Int(Double(h) * 0.88))
         var rowMean = [Double](repeating: 0, count: h)
-        var rowStd = [Double](repeating: 255, count: h)
         var rowDarkFrac = [Double](repeating: 1, count: h)
         var rowP20 = [Double](repeating: 0, count: h)
         var rowVals: [Int] = []
@@ -454,95 +480,87 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 x += xStep
             }
             if !rowVals.isEmpty {
-                let mean = Double(sum) / Double(rowVals.count)
-                var varSum = 0.0
-                for v in rowVals {
-                    let d = Double(v) - mean
-                    varSum += d * d
-                }
-                rowMean[y] = mean
-                rowStd[y] = sqrt(varSum / Double(rowVals.count))
+                rowMean[y] = Double(sum) / Double(rowVals.count)
                 rowDarkFrac[y] = Double(dark) / Double(rowVals.count)
                 rowVals.sort()
                 rowP20[y] = Double(rowVals[min(rowVals.count - 1, Int(Double(rowVals.count) * 0.20))])
             }
         }
 
-        // Scan y = 58%..85% for full-width uniform horizontal bars (true judgment bar spans >=85% of the gear
-        // with low horizontal variance, whereas MAX 100% text / hit explosions have dark gaps or high variance).
-        let lookbackNear = max(8, Int(Double(h) * 0.035))
-        let lookbackFar = max(24, Int(Double(h) * 0.14))
-        let minBarHeight = max(3, Int(Double(h) * 0.006))
-        let maxBarHeight = max(10, Int(Double(h) * 0.045))
-        let scanStart = max(yMin + lookbackNear, Int(Double(h) * 0.58))
-        let scanEnd = min(yMax - 4, Int(Double(h) * 0.85))
+        // Score every row in y = 58%..84% using `rowP20` (horizontal 20th-percentile luminance across the entire gear).
+        // Because a single-lane or two-lane bright hit flare never covers >=80% of the gear width, `rowP20` stays
+        // rock-solid on the true full-width judgment bar (`p20 = 80..230`), drops sharply immediately below it
+        // (`y + 2%..5%` onto the key deck, `p20 = 30..45`), and stays dark in the upper note track (`y - 18%..5%`)!
+        let scanStart = max(yMin + 24, Int(Double(h) * 0.58))
+        let scanEnd = min(yMax - 12, Int(Double(h) * 0.84))
+        let belowOffLo = max(6, Int(Double(h) * 0.020))
+        let belowOffHi = max(belowOffLo + 4, Int(Double(h) * 0.055))
+        let trackOffLo = max(16, Int(Double(h) * 0.045))
+        let trackOffHi = max(trackOffLo + 12, Int(Double(h) * 0.19))
 
-        struct BarCandidate {
-            let startY: Int
-            let endY: Int
-            let score: Double
-        }
+        var bestY: Int?
+        var bestScore = -Double.greatestFiniteMagnitude
+        for y in scanStart...scanEnd {
+            let p20 = rowP20[y]
+            guard p20 >= 36.0 && rowDarkFrac[y] <= 0.18 && rowMean[y] >= 48.0 else { continue }
 
-        var candidates: [BarCandidate] = []
-        var y = scanStart
-        while y <= scanEnd {
-            let isBrightBarBelowTrack = {
-                // Only consider candidate bars whose top edge is below the dark play track (not key-deck panels below the bar!)
-                let aboveBandStart = max(yMin, y - lookbackFar)
-                let aboveBandEnd = max(aboveBandStart + 1, y - lookbackNear)
-                let farDark = (aboveBandStart..<aboveBandEnd).map { rowDarkFrac[$0] }.reduce(0, +) / Double(aboveBandEnd - aboveBandStart)
-                let nearStart = max(yMin, y - lookbackNear)
-                let nearEnd = max(nearStart + 1, y - max(2, lookbackNear / 4))
-                let nearDark = (nearStart..<nearEnd).map { rowDarkFrac[$0] }.reduce(0, +) / Double(nearEnd - nearStart)
-                return (nearDark >= 0.35) || (farDark >= 0.45 && nearDark >= 0.10)
-            }()
-            let isUniformBrightRow = rowDarkFrac[y] <= 0.15 && rowP20[y] >= 36.0 && rowMean[y] >= 48.0
-            if isUniformBrightRow && isBrightBarBelowTrack {
-                var e = y
-                while e + 1 <= scanEnd
-                    && (e - y) < maxBarHeight
-                    && rowDarkFrac[e + 1] <= 0.22
-                    && rowP20[e + 1] >= 30.0
-                    && rowMean[e + 1] >= 44.0 {
-                    e += 1
-                }
-                let barH = e - y + 1
-                if barH >= minBarHeight {
-                    let nearStart = max(yMin, y - lookbackNear)
-                    let nearEnd = max(nearStart + 1, y - max(2, lookbackNear / 4))
-                    let nearDark = (nearStart..<nearEnd).map { rowDarkFrac[$0] }.reduce(0, +) / Double(nearEnd - nearStart)
+            // Measure immediate brightness below this row (key deck below the true judgment bar is much dimmer in p20,
+            // whereas a hit flare ABOVE the judgment bar has the even brighter bar right below it -> negative drop!).
+            let bStart = min(yMax, y + belowOffLo)
+            let bEnd = min(yMax, y + belowOffHi)
+            guard bEnd > bStart else { continue }
+            var belowP20Sum = 0.0
+            for by in bStart..<bEnd { belowP20Sum += rowP20[by] }
+            let belowP20 = belowP20Sum / Double(bEnd - bStart)
+            let belowDrop = p20 - belowP20
+            guard belowDrop >= 10.0 else { continue }
 
-                    let avgMean = (y...e).map { rowMean[$0] }.reduce(0, +) / Double(barH)
-                    let avgStd = (y...e).map { rowStd[$0] }.reduce(0, +) / Double(barH)
-                    let avgDark = (y...e).map { rowDarkFrac[$0] }.reduce(0, +) / Double(barH)
-
-                    let belowStart = min(yMax, e + 2)
-                    let belowEnd = min(yMax, e + max(6, Int(Double(h) * 0.03)))
-                    let belowMean = belowEnd > belowStart
-                        ? (belowStart..<belowEnd).map { rowMean[$0] }.reduce(0, +) / Double(belowEnd - belowStart)
-                        : avgMean
-
-                    if avgStd <= 72.0 {
-                        let centerFrac = (Double(y + e) * 0.5) / Double(h)
-                        let uniformityBonus = max(0.0, 75.0 - avgStd) * 1.4
-                        let coverageBonus = (1.0 - avgDark) * 55.0
-                        let belowDropBonus = max(0.0, avgMean - belowMean) * 0.6
-                        let positionBonus = (centerFrac >= 0.68 && centerFrac <= 0.80) ? 35.0 : 0.0
-                        // Prefer the topmost full-width bar right at the bottom of the dark note track over lower key-deck bars
-                        let topmostBonus = candidates.isEmpty ? 30.0 : 0.0
-                        let nearCleanBonus = nearDark * 25.0
-                        let score = uniformityBonus + coverageBonus + belowDropBonus + positionBonus + topmostBonus + nearCleanBonus
-                        candidates.append(BarCandidate(startY: y, endY: e, score: score))
-                    }
-                }
-                y = e + 1
-                continue
+            // Verify there is genuinely darker play track above this bar (rejects lower key-deck stripes below the bar)
+            let aStart = max(yMin, y - trackOffHi)
+            let aEnd = max(aStart + 1, y - trackOffLo)
+            var trackDarkSum = 0.0
+            var trackP20Vals: [Double] = []
+            trackP20Vals.reserveCapacity(aEnd - aStart)
+            for ay in aStart..<aEnd {
+                trackDarkSum += rowDarkFrac[ay]
+                trackP20Vals.append(rowP20[ay])
             }
-            y += 1
+            trackP20Vals.sort()
+            let trackMedP20 = trackP20Vals[trackP20Vals.count / 2]
+            let trackDarkFrac = trackDarkSum / Double(aEnd - aStart)
+            // Must sit below a track whose median p20 is distinctly darker than the bar itself (unless momentary 4-lane flare)
+            guard (p20 - trackMedP20) >= 22.0 || trackDarkFrac >= 0.30 else { continue }
+
+            let fracY = Double(y) / Double(h)
+            let positionBonus = (fracY >= 0.67 && fracY <= 0.78) ? 35.0 : 0.0
+            let coverageBonus = (1.0 - rowDarkFrac[y]) * 45.0
+            // Penalize lower rows where a much brighter judgment bar already appeared above them in `y - 8%..y - 2%`
+            let priorBarLo = max(scanStart, y - Int(Double(h) * 0.08))
+            let priorBarHi = max(priorBarLo, y - max(4, Int(Double(h) * 0.018)))
+            let priorPeakP20 = (priorBarLo..<priorBarHi).map { rowP20[$0] }.max() ?? 0.0
+            let shadowPenalty = priorPeakP20 > p20 * 1.15 ? (priorPeakP20 - p20) * 1.5 : 0.0
+
+            let score = p20 * 1.35 + belowDrop * 1.45 + max(0.0, p20 - trackMedP20) * 0.55 + coverageBonus + positionBonus - shadowPenalty
+            if score > bestScore {
+                bestScore = score
+                bestY = y
+            }
         }
 
-        if let best = candidates.max(by: { $0.score < $1.score }) {
-            let centerY = (Double(best.startY + best.endY) * 0.5) / Double(h)
+        if let peakY = bestY {
+            // Refine to the geometric vertical center of the contiguous bright judgment-bar band around `peakY`
+            let peakP20 = rowP20[peakY]
+            let bandThresh = max(36.0, peakP20 * 0.72)
+            let maxHalfBand = max(3, Int(Double(h) * 0.018))
+            var topY = peakY
+            while topY > scanStart && (peakY - topY) < maxHalfBand && rowP20[topY - 1] >= bandThresh && rowDarkFrac[topY - 1] <= 0.18 {
+                topY -= 1
+            }
+            var botY = peakY
+            while botY < scanEnd && (botY - peakY) < maxHalfBand && rowP20[botY + 1] >= bandThresh && rowDarkFrac[botY + 1] <= 0.18 {
+                botY += 1
+            }
+            let centerY = (Double(topY + botY) * 0.5) / Double(h)
             return (horiz.left, horiz.right, centerY)
         }
         return (horiz.left, horiz.right, nil)

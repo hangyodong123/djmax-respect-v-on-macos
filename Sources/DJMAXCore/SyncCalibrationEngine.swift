@@ -282,6 +282,7 @@ public final class LaneNoteTracker {
     private var speedDisagreementCount: Int = 0
     private var staticHudFloor: [[Double]]
     private var staticHudPadLen: Int = 0
+    private var lastFrameTimestampSec: Double?
     private var nonGameplayFrameStreak: Int = 0
 
     /// Total arrivals emitted so far (for live UI telemetry).
@@ -360,6 +361,7 @@ public final class LaneNoteTracker {
             nonGameplayFrameStreak += 1
             isLastFrameGameplay = false
             if nonGameplayFrameStreak >= 2 {
+                lastFrameTimestampSec = nil
                 for l in 0..<activeTracks.count {
                     activeTracks[l].removeAll(keepingCapacity: true)
                 }
@@ -368,6 +370,16 @@ public final class LaneNoteTracker {
         }
         nonGameplayFrameStreak = 0
         isLastFrameGameplay = true
+
+        // Frame-rate-independent dt for static HUD floor decay (identical fast recovery after 2s+ long notes at 60/120/165Hz)
+        let frameDt: Double = {
+            defer { lastFrameTimestampSec = timestampSec }
+            guard let prev = lastFrameTimestampSec, timestampSec > prev else { return 1.0 / 60.0 }
+            return max(0.002, min(0.05, timestampSec - prev))
+        }()
+        let hudRiseAlpha = 1.0 - exp(-1.5 * frameDt)
+        let hudMaxRise = 120.0 * frameDt
+        let hudDropAlpha = 1.0 - exp(-55.0 * frameDt)
 
         // Wide local background offset strictly larger than a full tap-note height (~5.8% of gear span, 14..52px).
         // Tap notes are ~2.5%..6.5% of gearSpan (~14..30px at 720p); capping at 8.2% (~39px) rejects
@@ -433,14 +445,15 @@ public final class LaneNoteTracker {
                 }
             }
 
-            // Update slow-rise / fast-drop static HUD floor (erases stationary COMBO/RATE/REWIND digits while preserving fast notes)
+            // Update dt-normalized slow-rise / fast-drop static HUD floor (erases stationary COMBO/RATE/REWIND digits
+            // while recovering within ~50ms after 2s+ long notes identically across 60Hz, 120Hz, and 165Hz capture).
             for r in 0..<padLen {
                 let lum = rowLum[r]
                 let curFloor = staticHudFloor[lane][r]
                 if lum > curFloor {
-                    staticHudFloor[lane][r] = curFloor + min(2.0, (lum - curFloor) * 0.025)
+                    staticHudFloor[lane][r] = curFloor + min(hudMaxRise, (lum - curFloor) * hudRiseAlpha)
                 } else {
-                    staticHudFloor[lane][r] = curFloor + (lum - curFloor) * 0.35
+                    staticHudFloor[lane][r] = curFloor + (lum - curFloor) * hudDropAlpha
                 }
             }
 
@@ -803,7 +816,7 @@ public enum SyncEstimator {
         var keyDownsWithSwitchByLane: [Int: [(t: Double, switchKey: Int)]] = [:]
         var allKeyDownTimes: [Double] = []
         var shortTapKeyDownTimes: [Double] = []
-        var longHoldPresses = 0
+        var longHoldStartTimes: [Double] = []
         var chatterByLane: [Int: Int] = [:]
         var chatterCount = 0
         var totalKeyPresses = 0
@@ -838,7 +851,7 @@ public enum SyncEstimator {
                         isExplicitRelease: true
                     ))
                     if duration >= 0.160 {
-                        longHoldPresses += 1
+                        longHoldStartTimes.append(open.start)
                     } else {
                         shortTapKeyDownTimes.append(open.start)
                     }
@@ -856,6 +869,7 @@ public enum SyncEstimator {
             shortTapKeyDownTimes.append(open.start)
         }
         shortTapKeyDownTimes.sort()
+        longHoldStartTimes.sort()
 
         // Pass 1 center hint & window: supports high ±100 timings (Bluetooth/TV) without truncating fast/slow hits!
         let pass1CenterMs: Double
@@ -902,14 +916,32 @@ public enum SyncEstimator {
             }
         }
 
-        // Blind / low-detection check (long-note aware):
-        // LaneNoteTracker intentionally skips tall long-note bodies (>39px), so exclude confirmed long holds
-        // (>= 160ms explicit hold duration) from the expected tap-note denominator when enough tap presses (>= 40)
-        // exist, avoiding false FADE IN blocks on long-note-heavy charts while still catching real FADE IN!
+        // Blind / low-detection check (long-note & menu-warmup aware):
+        // - When >= 20 arrivals exist, trim leading/trailing menu & warmup key presses outside
+        //   `[firstArrival - 1.5s ... lastArrival + 1.5s]` so pre-song / post-song taps never trigger false
+        //   low-detection warnings, while mid-song FADE IN blind zones and total failures (< 20 arrivals) stay 100% caught!
+        // - Exclude confirmed long holds (>= 160ms explicit hold duration) from expected tap denominator when >= 40 taps remain.
         let detectionFlags: (low: Bool, severe: Bool) = {
-            guard totalKeyPresses >= 100 else { return (false, false) }
-            let expectedTapPresses = max(0, totalKeyPresses - longHoldPresses)
-            let overallRatio = Double(sortedArrivals.count) / Double(totalKeyPresses)
+            let activeAllKeys: [Double]
+            let activeLongHoldCount: Int
+            let activeShortTapKeys: [Double]
+            if sortedArrivals.count >= 20,
+               let firstArr = sortedArrivals.first?.arrivalTimeSec,
+               let lastArr = sortedArrivals.last?.arrivalTimeSec {
+                let winLo = firstArr - 1.5
+                let winHi = lastArr + 1.5
+                activeAllKeys = allKeyDownTimes.filter { $0 >= winLo && $0 <= winHi }
+                activeLongHoldCount = longHoldStartTimes.filter { $0 >= winLo && $0 <= winHi }.count
+                activeShortTapKeys = shortTapKeyDownTimes.filter { $0 >= winLo && $0 <= winHi }
+            } else {
+                activeAllKeys = allKeyDownTimes
+                activeLongHoldCount = longHoldStartTimes.count
+                activeShortTapKeys = shortTapKeyDownTimes
+            }
+            let denomKeys = activeAllKeys.count
+            guard denomKeys >= 100 else { return (false, false) }
+            let expectedTapPresses = max(0, denomKeys - activeLongHoldCount)
+            let overallRatio = Double(sortedArrivals.count) / Double(denomKeys)
             let effectiveRatio: Double = {
                 guard expectedTapPresses >= 40 else { return overallRatio }
                 return max(overallRatio, Double(sortedArrivals.count) / Double(expectedTapPresses))
@@ -919,7 +951,7 @@ public enum SyncEstimator {
             var consecutiveLowChunks = 0
             var blindTriggered = false
             let arrivalTimes = sortedArrivals.map(\.arrivalTimeSec)
-            let chunkKeys = (shortTapKeyDownTimes.count >= 100) ? shortTapKeyDownTimes : allKeyDownTimes
+            let chunkKeys = (activeShortTapKeys.count >= 100) ? activeShortTapKeys : activeAllKeys
             var aPtr = 0
             let chunkSize = 50
             var idx = 0
@@ -1490,12 +1522,12 @@ public enum SyncEstimator {
         if plateau.isEmpty {
             chosenTiming = max(minTiming, min(maxTiming, Int(centerTiming.rounded())))
         } else {
-            // Find the plateau value closest to `centerTiming` (preserving exact integer ties cleanly)
+            // Find the plateau value closest to `centerTiming`; on exact 0.5ms ties prefer the value closer to `clampedPlayed`
             var bestCandidate = plateau[0]
             var bestDist = abs(Double(bestCandidate) - centerTiming)
             for s in plateau {
                 let d = abs(Double(s) - centerTiming)
-                if d < bestDist - 1e-9 {
+                if d < bestDist - 1e-9 || (abs(d - bestDist) <= 1e-9 && abs(s - clampedPlayed) < abs(bestCandidate - clampedPlayed)) {
                     bestDist = d
                     bestCandidate = s
                 }

@@ -66,6 +66,10 @@ final class SyncCalibratorViewModel: ObservableObject {
                     saveLayout()
                 }
                 if let r = lastReport, r.sessionMode == .autoCenter {
+                    if let curID = currentReportSavedRoundID {
+                        autoCenterRounds.removeAll { $0.id == curID }
+                        currentReportSavedRoundID = nil
+                    }
                     lastSavedConvergedRoundNumber = nil
                     lastSavedDirectTiming = nil
                 }
@@ -273,6 +277,7 @@ final class SyncCalibratorViewModel: ObservableObject {
     func setJudgmentWindow(_ window: SyncJudgmentWindow) {
         guard !isBusyMeasuring else { return }
         layout.judgmentWindow = window
+        lastSavedConvergedRoundNumber = nil
         lastSavedDirectTiming = nil
         saveLayout()
         refreshLiveRateRecommendation()

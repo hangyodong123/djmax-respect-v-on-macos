@@ -18,10 +18,14 @@ final class LauncherViewModel: ObservableObject {
     @Published var showInGameGuidePopover: Bool = false
     @Published var showSyncCalibratorSheet: Bool = false
     @Published var syncProfiles: [DeviceSyncProfile] = []
+    /// Display hosting the running `DJMAX RESPECT V` window (resolves dual-monitor main-banner mismatch).
+    @Published var detectedGameDisplayName: String?
+    @Published var detectedGameDisplayHz: Int?
     @Published var consoleLogs: [String] = []
     private var activeActivityToken: NSObjectProtocol?
     private var powerStateObserver: NSObjectProtocol?
     private var screenParamObserver: NSObjectProtocol?
+    private var launcherActiveObserver: NSObjectProtocol?
     private var audioDeviceObserver: AudioOutputDeviceObserver?
     private var appActivationObserver: NSObjectProtocol?
 
@@ -67,6 +71,9 @@ final class LauncherViewModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.detectedGameDisplayName = nil
+                self.detectedGameDisplayHz = nil
+                self.probeRunningGameDisplay()
                 let updated = HardwareDetector.detectCurrentMac()
                 guard updated.displayName != self.hardware.displayName
                     || updated.displayMaxRefreshHz != self.hardware.displayMaxRefreshHz else {
@@ -78,6 +85,16 @@ final class LauncherViewModel: ObservableObject {
                     self.saveConfig()
                 }
                 self.appendLog("[화면 변경] 디스플레이 감지: \(updated.displayName) (\(updated.displayMaxRefreshHz)Hz)")
+            }
+        }
+
+        launcherActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.probeRunningGameDisplay()
             }
         }
 
@@ -159,6 +176,29 @@ final class LauncherViewModel: ObservableObject {
         }
     }
 
+    var activeSyncDisplayName: String {
+        detectedGameDisplayName ?? hardware.displayName
+    }
+
+    var activeSyncDisplayRefreshHz: Int {
+        detectedGameDisplayHz ?? hardware.displayMaxRefreshHz
+    }
+
+    /// Lightweight metadata-only probe of DJMAX's host monitor (zero pixel capture, never triggers OS prompts).
+    func probeRunningGameDisplay() {
+        Task { [weak self] in
+            let ctx = await LiveSyncCalibrator.probeGameWindowContext()
+            guard let self else { return }
+            if let name = ctx?.displayName, let hz = ctx?.displayRefreshHz {
+                self.detectedGameDisplayName = name
+                self.detectedGameDisplayHz = hz
+            } else if !self.isGameRunning {
+                self.detectedGameDisplayName = nil
+                self.detectedGameDisplayHz = nil
+            }
+        }
+    }
+
     var currentSyncRecommendation: DeviceSyncRecommendation {
         let audioName = audioTelemetry?.deviceName ?? "기본 오디오 장치"
         let effectiveAudioMs: Double = {
@@ -172,8 +212,8 @@ final class LauncherViewModel: ObservableObject {
             profiles: syncProfiles,
             audioDeviceName: audioName,
             currentAudioLatencyMs: effectiveAudioMs,
-            displayName: hardware.displayName,
-            displayRefreshHz: hardware.displayMaxRefreshHz
+            displayName: activeSyncDisplayName,
+            displayRefreshHz: activeSyncDisplayRefreshHz
         )
     }
 
@@ -181,6 +221,7 @@ final class LauncherViewModel: ObservableObject {
         hardware = HardwareDetector.detectCurrentMac()
         audioTelemetry = try? AudioOptimizer.probeDefaultOutputDevice()
         syncProfiles = SyncProfileStore.loadProfiles()
+        probeRunningGameDisplay()
         let steamExe = BottleManager.steamExecutableURL(bottleRootPath: config.bottleRootPath)
         isSteamInstalled = FileManager.default.fileExists(atPath: steamExe.path)
 
@@ -376,6 +417,7 @@ final class LauncherViewModel: ObservableObject {
                     boost.logs.forEach { appendLog($0) }
                     let isolator = BottleManager.SteamHelperIsolator(initialPIDs: boost.isolatedHelperPIDs)
                     await waitForMainWindow(of: directGamePID, maxWaitSeconds: 15)
+                    probeRunningGameDisplay()
                     startGameFocusIMELock(gamePID: directGamePID)
                     activateWineProcess(pid: directGamePID)
                     var hidForDirectLaunch = false
@@ -429,6 +471,7 @@ final class LauncherViewModel: ObservableObject {
                 // Wait briefly until DJMAX actually creates its main game window before activating & hiding other apps,
                 // so the game window reliably rises to the front and stays unobstructed for macOS Direct scanout.
                 await waitForMainWindow(of: pid, maxWaitSeconds: 15)
+                probeRunningGameDisplay()
                 startGameFocusIMELock(gamePID: pid)
                 activateWineProcess(pid: pid)
                 if config.hideOtherAppsOnLaunch {
@@ -720,6 +763,15 @@ struct ContentView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
+            if let gameDisp = vm.detectedGameDisplayName, gameDisp != vm.hardware.displayName {
+                Text("\(gameDisp) \(vm.activeSyncDisplayRefreshHz)Hz 기준")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.accentColor.opacity(0.14))
+                    .clipShape(Capsule())
+            }
             Spacer()
             Button(rec.suggestedJudgmentTiming == nil ? "정밀 영점 측정 · 등록" : "영점 재측정 / 프로필 관리") {
                 vm.showSyncCalibratorSheet = true

@@ -1866,5 +1866,124 @@ struct DJMAXCoreTests {
         if let j = poolRes?.robustJitterMs {
             #expect(j > 5.0 && j < 20.0)
         }
+
+        // 9. Pre-song/post-song menu warmup keys MUST NOT trigger false low-detection warnings on a clean song
+        var warmArrivals: [NoteArrivalEvent] = []
+        var warmKeys: [LaneKeyPressEvent] = []
+        for i in 0..<150 {
+            let t = 1.0 + Double(i) * 0.08
+            warmKeys.append(LaneKeyPressEvent(lane: i % 4, timestampSec: t, isDown: true, keyCode: UInt16(i % 4)))
+            warmKeys.append(LaneKeyPressEvent(lane: i % 4, timestampSec: t + 0.04, isDown: false, keyCode: UInt16(i % 4)))
+        }
+        for i in 0..<200 {
+            let t = 25.0 + Double(i) * 0.20
+            if i % 20 != 0 {
+                warmArrivals.append(NoteArrivalEvent(lane: i % 4, arrivalTimeSec: t, scrollSpeedPxPerSec: 1050, observations: 8, fitResidualPx: 0.4))
+            }
+            warmKeys.append(LaneKeyPressEvent(lane: i % 4, timestampSec: t - 0.025, isDown: true, keyCode: UInt16(i % 4)))
+            warmKeys.append(LaneKeyPressEvent(lane: i % 4, timestampSec: t + 0.025, isDown: false, keyCode: UInt16(i % 4)))
+        }
+        let warmRep = SyncEstimator.analyze(
+            arrivals: warmArrivals,
+            keyEvents: warmKeys,
+            mode: .autoCenter,
+            currentInGameTiming: 18,
+            fallbackZeroBiasAtTimingZeroMs: 7.0,
+            expectedLaneCount: 4
+        )
+        #expect(warmRep.isLowDetectionWarning == false)
+        #expect(warmRep.isSevereDetectionFailure == false)
+        #expect(warmRep.matchedNotes == 190)
+
+        // 10. 60fps 2-second long note immediately followed 60ms later by a dark-blue tap note (lum ~ 106):
+        //     dt-normalized staticHudFloor must recover fast enough to detect the tap note with 0 fake LN slices!
+        let recTracker = LaneNoteTracker(layout: layout)
+        var recBuf = [UInt8](repeating: 0, count: h * bpr)
+        var recEmitted: [NoteArrivalEvent] = []
+        for f in 0..<210 {
+            let t = Double(f) / 60.0
+            _ = recBuf.withUnsafeMutableBytes { memset($0.baseAddress!, 0, $0.count) }
+            let headY = judgeY - 1060.0 * (0.50 - t)
+            let tailY = judgeY - 1060.0 * (2.50 - t)
+            let y0 = max(0, Int(tailY.rounded()))
+            let y1 = min(h - 1, Int(headY.rounded()))
+            if y0 <= y1 {
+                for y in y0...y1 {
+                    for x in lane0X0..<lane0X1 {
+                        let off = y * bpr + x * 4
+                        recBuf[off] = 220; recBuf[off + 1] = 180; recBuf[off + 2] = 60; recBuf[off + 3] = 255
+                    }
+                }
+            }
+            let tapY = judgeY - 1060.0 * (2.56 - t)
+            let ty0 = max(0, Int((tapY - 10.0).rounded()))
+            let ty1 = min(h - 1, Int((tapY + 10.0).rounded()))
+            if ty0 <= ty1 && tapY > 10 && tapY < judgeY {
+                for y in ty0...ty1 {
+                    for x in lane0X0..<lane0X1 {
+                        let off = y * bpr + x * 4
+                        recBuf[off] = 120; recBuf[off + 1] = 70; recBuf[off + 2] = 50; recBuf[off + 3] = 255
+                    }
+                }
+            }
+            recBuf.withUnsafeBufferPointer { ptr in
+                recEmitted.append(contentsOf: recTracker.processBGRAFrame(
+                    baseAddress: ptr.baseAddress!, width: w, height: h, bytesPerRow: bpr, timestampSec: t
+                ))
+            }
+        }
+        let recTapHits = recEmitted.filter { abs($0.arrivalTimeSec - 2.56) < 0.02 }
+        let recLNFakes = recEmitted.filter { abs($0.arrivalTimeSec - 2.56) >= 0.02 }
+        #expect(recTapHits.count == 1)
+        #expect(recLNFakes.isEmpty)
+
+        // 11. autoDetectGearGeometry resists single-lane hit flares on the yellow judgment bar,
+        //     subtle key-beam glow (lum=14) on Lane 4, and bright outer side rails adjacent to dark BGA-OFF!
+        let gw = 640, gh = 360
+        let gCtx = CGContext(
+            data: nil, width: gw, height: gh, bitsPerComponent: 8, bytesPerRow: gw * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        )!
+        let gp = gCtx.data!.assumingMemoryBound(to: UInt8.self)
+        let gL = Int(Double(gw) * 0.365)
+        let gR = Int(Double(gw) * 0.635)
+        let gJudge = Int(Double(gh) * 0.71)
+        for y in 0..<gh {
+            for x in 0..<gw {
+                let off = (y * gw + x) * 4
+                var lum: UInt8 = 23 // dark BGA-OFF background
+                if (x >= gL - 6 && x < gL) || (x >= gR && x < gR + 6) {
+                    lum = 155 // bright vertical side rails
+                } else if x >= gL && x < gR {
+                    if y < gJudge - 3 {
+                        // Subtle key-beam glow (lum=14) on Lane 4
+                        lum = (x >= gL + (gR - gL) * 3 / 4) ? 14 : 0
+                        // Single-lane white hit flare above judgment bar on Lane 1
+                        if y >= gJudge - 16 && x < gL + (gR - gL) / 4 { lum = 250 }
+                    } else if y <= gJudge + 3 {
+                        // Uniform judgment bar (lum=140) with single-lane white hit flare (lum=250) on Lane 1
+                        lum = (x < gL + (gR - gL) / 4) ? 250 : 140
+                    } else if y >= Int(Double(gh) * 0.74) && y <= Int(Double(gh) * 0.80) {
+                        // Dull gray key-deck panel below the bar (must NOT beat real judgment bar!)
+                        lum = 52
+                    } else {
+                        lum = 20
+                    }
+                }
+                gp[off] = lum; gp[off + 1] = lum; gp[off + 2] = lum; gp[off + 3] = 255
+            }
+        }
+        let gImg = gCtx.makeImage()!
+        let det = LiveSyncCalibrator.autoDetectGearGeometry(from: gImg)
+        #expect(det != nil)
+        if let det {
+            #expect(abs(det.left - 0.365) < 0.015)
+            #expect(abs(det.right - 0.635) < 0.015)
+            #expect(det.judgmentLineY != nil)
+            if let jy = det.judgmentLineY {
+                #expect(abs(jy - 0.71) < 0.015)
+            }
+        }
     }
 }

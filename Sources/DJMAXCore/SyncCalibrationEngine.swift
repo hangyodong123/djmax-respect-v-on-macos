@@ -341,7 +341,7 @@ public final class LaneNoteTracker {
                 let px = rowPtr.advanced(by: gx * 4)
                 let b = Int(px[0]), g = Int(px[1]), r = Int(px[2])
                 let lum = (r * 77 + g * 150 + b * 29) >> 8
-                let isDarkTrack = lum <= 24
+                let isDarkTrack = lum <= 28
                 let isMintSideTrack = g >= 160 && r <= 105 && g >= b
                 if isDarkTrack || isMintSideTrack {
                     gatePlayPixels += 1
@@ -352,7 +352,7 @@ public final class LaneNoteTracker {
             gy += gateStepY
         }
         let gameplayFrac = gateTotal > 0 ? Double(gatePlayPixels) / Double(gateTotal) : 0.0
-        if gameplayFrac < 0.35 {
+        if gameplayFrac < 0.30 {
             nonGameplayFrameStreak += 1
             isLastFrameGameplay = false
             if nonGameplayFrameStreak >= 2 {
@@ -659,19 +659,7 @@ public final class LaneNoteTracker {
         let a = (sumY - v * sumT) / n
         guard v >= 200.0 && v <= 7000.0 else { return nil }
 
-        // Reject isolated wild speed outliers once session scroll speed is established,
-        // while preserving clean adaptation after >= 1.5s breaks between songs or 3 consecutive BPM-shifted tracks.
-        let isAfterBreak = (tr.lastSeenTime - lastFinalizedWallSec) >= 1.5
-        if !isAfterBreak, let estV = estimatedSpeedPxPerSec, speedObservationCount >= 6 {
-            if v < estV * 0.45 || v > estV * 2.15 {
-                speedDisagreementCount += 1
-                if speedDisagreementCount < 3 {
-                    return nil
-                }
-            }
-        }
-
-        // Check linear fit quality (true falling notes move at rock-solid constant speed!)
+        // Check linear fit quality FIRST so non-linear flash/HUD noise never perturbs scroll speed tracking!
         var errSum = 0.0
         for s in tr.samples {
             let pred = a + v * (s.t - t0)
@@ -693,6 +681,24 @@ public final class LaneNoteTracker {
         if recentLaneArrivals[lane].contains(where: { abs(tArrival - $0) < 0.035 }) {
             return nil
         }
+
+        // Reject isolated wild speed outliers once session scroll speed is established,
+        // while preserving clean adaptation after >= 1.5s breaks between songs or 3 consecutive valid BPM-shifted tracks.
+        let isAfterBreak = (tr.lastSeenTime - lastFinalizedWallSec) >= 1.5
+        var didResetSpeedForBPMShift = false
+        if !isAfterBreak, let estV = estimatedSpeedPxPerSec, speedObservationCount >= 6 {
+            if v < estV * 0.45 || v > estV * 2.15 {
+                speedDisagreementCount += 1
+                if speedDisagreementCount < 3 {
+                    return nil
+                }
+                estimatedSpeedPxPerSec = v
+                speedObservationCount = 1
+                speedDisagreementCount = 0
+                didResetSpeedForBPMShift = true
+            }
+        }
+
         lastEmittedArrival[lane] = tArrival
         recentLaneArrivals[lane].append(tArrival)
         if recentLaneArrivals[lane].count > 16 {
@@ -700,26 +706,28 @@ public final class LaneNoteTracker {
         }
 
         // Update scroll speed estimate cleanly across BPM/song transitions
-        if isAfterBreak {
-            estimatedSpeedPxPerSec = v
-            speedObservationCount = 1
-            speedDisagreementCount = 0
-        } else if let prevV = estimatedSpeedPxPerSec {
-            if abs(v - prevV) / prevV < 0.28 {
-                estimatedSpeedPxPerSec = prevV * 0.85 + v * 0.15
-                speedObservationCount += 1
+        if !didResetSpeedForBPMShift {
+            if isAfterBreak {
+                estimatedSpeedPxPerSec = v
+                speedObservationCount = 1
                 speedDisagreementCount = 0
-            } else {
-                speedDisagreementCount += 1
-                if speedDisagreementCount >= 3 {
-                    estimatedSpeedPxPerSec = v
-                    speedObservationCount = 1
+            } else if let prevV = estimatedSpeedPxPerSec {
+                if abs(v - prevV) / prevV < 0.28 {
+                    estimatedSpeedPxPerSec = prevV * 0.85 + v * 0.15
+                    speedObservationCount += 1
                     speedDisagreementCount = 0
+                } else {
+                    speedDisagreementCount += 1
+                    if speedDisagreementCount >= 3 {
+                        estimatedSpeedPxPerSec = v
+                        speedObservationCount = 1
+                        speedDisagreementCount = 0
+                    }
                 }
+            } else {
+                estimatedSpeedPxPerSec = v
+                speedObservationCount = 1
             }
-        } else {
-            estimatedSpeedPxPerSec = v
-            speedObservationCount = 1
         }
         lastFinalizedWallSec = max(lastFinalizedWallSec, tr.lastSeenTime)
 
@@ -762,10 +770,12 @@ public enum SyncEstimator {
         //    and record physical hold intervals (with dropped-keyUp and 5B dual-center key protection).
         var lastUpBySwitch: [Int: Double] = [:]
         var openDownBySwitch: [Int: (lane: Int, start: Double)] = [:]
-        var holdIntervalsByLane: [Int: [(start: Double, end: Double, switchKey: Int)]] = [:]
+        var holdIntervalsByLane: [Int: [(start: Double, end: Double, switchKey: Int, isExplicitRelease: Bool)]] = [:]
         var keyDownsByLane: [Int: [Double]] = [:]
         var keyDownsWithSwitchByLane: [Int: [(t: Double, switchKey: Int)]] = [:]
         var allKeyDownTimes: [Double] = []
+        var shortTapKeyDownTimes: [Double] = []
+        var longHoldPresses = 0
         var chatterByLane: [Int: Int] = [:]
         var chatterCount = 0
         var totalKeyPresses = 0
@@ -784,19 +794,40 @@ public enum SyncEstimator {
                 allKeyDownTimes.append(ev.timestampSec)
                 // Always overwrite any stale unclosed hold on a fresh keyDown so a single dropped keyUp
                 // can never merge across subsequent notes and falsely filter out a lane.
+                if let stale = openDownBySwitch[switchKey] {
+                    shortTapKeyDownTimes.append(stale.start)
+                }
                 openDownBySwitch[switchKey] = (lane: ev.lane, start: ev.timestampSec)
             } else {
                 lastUpBySwitch[switchKey] = ev.timestampSec
                 if let open = openDownBySwitch.removeValue(forKey: switchKey) {
+                    let duration = ev.timestampSec - open.start
                     let cappedEnd = min(ev.timestampSec, open.start + 10.0)
-                    holdIntervalsByLane[open.lane, default: []].append((start: open.start, end: cappedEnd, switchKey: switchKey))
+                    holdIntervalsByLane[open.lane, default: []].append((
+                        start: open.start,
+                        end: cappedEnd,
+                        switchKey: switchKey,
+                        isExplicitRelease: true
+                    ))
+                    if duration >= 0.160 {
+                        longHoldPresses += 1
+                    } else {
+                        shortTapKeyDownTimes.append(open.start)
+                    }
                 }
             }
         }
         for (switchKey, open) in openDownBySwitch {
             // Cap unclosed end-of-session hold to a realistic max long-note duration (6s) instead of infinity.
-            holdIntervalsByLane[open.lane, default: []].append((start: open.start, end: open.start + 6.0, switchKey: switchKey))
+            holdIntervalsByLane[open.lane, default: []].append((
+                start: open.start,
+                end: open.start + 6.0,
+                switchKey: switchKey,
+                isExplicitRelease: false
+            ))
+            shortTapKeyDownTimes.append(open.start)
         }
+        shortTapKeyDownTimes.sort()
 
         // Pass 1 center hint & window: supports high ±100 timings (Bluetooth/TV) without truncating fast/slow hits!
         let pass1CenterMs: Double
@@ -840,24 +871,28 @@ public enum SyncEstimator {
             }
         }
 
-        // Blind / low-detection check:
-        // - Severe failure (< 35% overall detection): blocks auto-lock / recommendation (FADE IN or wrong gear).
-        // - Advisory warning (35..55% overall or 4 consecutive low 50-key chunks): warns user non-blockingly
-        //   so long-note-heavy charts (where tall hold bodies are intentionally skipped) are never falsely locked out!
+        // Blind / low-detection check (long-note aware):
+        // LaneNoteTracker intentionally skips tall long-note bodies (>39px), so exclude confirmed long holds
+        // (>= 160ms explicit hold duration) from the expected tap-note denominator to avoid false FADE IN blocks
+        // on long-note-heavy charts while still catching real FADE IN or misaligned gear!
         let detectionFlags: (low: Bool, severe: Bool) = {
             guard totalKeyPresses >= 100 else { return (false, false) }
-            let ratio = Double(sortedArrivals.count) / Double(totalKeyPresses)
-            let severeLow = ratio < 0.35
-            let overallLow = ratio < 0.55
+            let expectedTapPresses = max(1, totalKeyPresses - longHoldPresses)
+            let overallRatio = Double(sortedArrivals.count) / Double(totalKeyPresses)
+            let tapRatio = Double(sortedArrivals.count) / Double(expectedTapPresses)
+            let effectiveRatio = max(overallRatio, tapRatio)
+            let severeLow = effectiveRatio < 0.35
+            let overallLow = effectiveRatio < 0.55
             var consecutiveLowChunks = 0
             var blindTriggered = false
             let arrivalTimes = sortedArrivals.map(\.arrivalTimeSec)
+            let chunkKeys = (shortTapKeyDownTimes.count >= 100) ? shortTapKeyDownTimes : allKeyDownTimes
             var aPtr = 0
             let chunkSize = 50
             var idx = 0
-            while idx + chunkSize <= allKeyDownTimes.count {
-                let tStart = allKeyDownTimes[idx]
-                let tEnd = allKeyDownTimes[idx + chunkSize - 1]
+            while idx + chunkSize <= chunkKeys.count {
+                let tStart = chunkKeys[idx]
+                let tEnd = chunkKeys[idx + chunkSize - 1]
                 if (tEnd - tStart) < 40.0 {
                     while aPtr < arrivalTimes.count && arrivalTimes[aPtr] < tStart - 0.15 {
                         aPtr += 1
@@ -1341,7 +1376,9 @@ public enum SyncEstimator {
             let q25 = percentile(sorted, 0.25)
             let q75 = percentile(sorted, 0.75)
             let robustSD = (q75 - q25) / 1.3489795
-            let maxDev = max(52.0, 3.5 * robustSD)
+            // Floor at 62.0ms (> Normal MAX 90% outer edge 58.33ms) so real MAX 90% skew tails are always
+            // preserved for RATE optimization & margins, while +70..+95ms ghost mismatches are still rejected!
+            let maxDev = max(62.0, 4.0 * robustSD)
             let inliers = rawShifted.filter { abs($0 - med) <= maxDev }
             return inliers.count >= Int(Double(rawShifted.count) * 0.80) ? inliers : rawShifted
         }()
@@ -1487,7 +1524,7 @@ public enum SyncEstimator {
             let q25 = percentile(sorted, 0.25)
             let q75 = percentile(sorted, 0.75)
             let robustSD = (q75 - q25) / 1.3489795
-            let maxDev = max(52.0, 3.5 * robustSD)
+            let maxDev = max(62.0, 4.0 * robustSD)
             let inliers = shifted.filter { abs($0 - med) <= maxDev }
             return inliers.count >= Int(Double(shifted.count) * 0.80) ? inliers : shifted
         }()
@@ -1575,15 +1612,19 @@ public enum SyncEstimator {
         let hi = min(180.0, bestBias + 3.0)
         var fineGrid: [(k: Double, ll: Double)] = []
         var bestFineIdx = -1
+        var bestFineLL = -Double.greatestFiniteMagnitude
         var kf = lo
         while kf <= hi + 0.0001 {
             let res = profileLogLikelihood(kf)
             fineGrid.append((kf, res.ll))
-            if res.ll > bestLL {
+            if res.ll > bestFineLL {
+                bestFineLL = res.ll
+                bestFineIdx = fineGrid.count - 1
+            }
+            if res.ll >= bestLL {
                 bestLL = res.ll
                 bestBias = kf
                 bestQ = res.bestQ
-                bestFineIdx = fineGrid.count - 1
             }
             kf += 0.25
         }
@@ -1594,7 +1635,7 @@ public enum SyncEstimator {
             let denom = a - 2.0 * b + c
             if denom < -1e-9 {
                 let offset = max(-0.25, min(0.25, 0.25 * 0.5 * (a - c) / denom))
-                bestBias += offset
+                bestBias = fineGrid[bestFineIdx].k + offset
             }
         }
 

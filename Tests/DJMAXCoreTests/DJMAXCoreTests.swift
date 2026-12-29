@@ -1638,4 +1638,98 @@ struct DJMAXCoreTests {
         #expect(rec.recommendedTiming == 18)
         #expect(rec.delta == -4)
     }
+
+    @Test("Judgment audit guards: MAX 90% skew preserved, 70% long-note chart not blocked, ML parabolic interpolation on integer peak, and gray-gear gameplay gate")
+    func testJudgmentAuditRegressionGuards() {
+        // 1. Steady player (SD ~ 10ms) with 30 real late MAX 90% hits at +54ms (above old 52ms cap, below 58.33ms MAX 90% edge):
+        //    recommendTiming MUST preserve those +54ms hits and shift timing negative to rescue them!
+        var skewErrors = (0..<270).map { Double(($0 % 11) - 5) * 3.0 } // -15 .. +15ms (SD ~ 10ms)
+        skewErrors.append(contentsOf: Array(repeating: 54.0, count: 30)) // real MAX 90% late tail!
+        let skewRec = SyncEstimator.recommendTiming(
+            alignedErrorsMs: skewErrors,
+            playedTiming: 20,
+            halfWindowMs: SyncJudgmentWindow.normal.halfWindowMs
+        )
+        // Current RATE must reflect those 30 MAX 90% notes (~99.00%, NOT 100.00%!) and shift negative to rescue them
+        #expect(skewRec.currentRatePct < 99.5)
+        #expect(skewRec.bestRatePct > 99.9)
+        #expect(skewRec.recommendedTiming < 20)
+
+        // 2. 70% Long-Note chart (700 physical holds of 400ms + 300 tap presses of 50ms, 280 tap arrivals detected):
+        //    Overall arrivals/keys = 28% (< 35%), yet tap detection = 93% -> MUST NOT trigger FADE IN failure or low-detection warning!
+        var lnArrivals: [NoteArrivalEvent] = []
+        var lnKeys: [LaneKeyPressEvent] = []
+        var tCursor = 2.0
+        for i in 0..<1000 {
+            let lane = i % 4
+            let isLongNote = (i % 10) < 7 // 70% long notes
+            if isLongNote {
+                lnKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: tCursor, isDown: true))
+                lnKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: tCursor + 0.400, isDown: false))
+                tCursor += 0.450
+            } else {
+                lnKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: tCursor, isDown: true))
+                lnKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: tCursor + 0.050, isDown: false))
+                if (i / 10) % 15 != 0 { // 280/300 (~93%) tap notes detected visually
+                    lnArrivals.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: tCursor, scrollSpeedPxPerSec: 1050, observations: 8, fitResidualPx: 0.5))
+                }
+                tCursor += 0.180
+            }
+        }
+        let lnReport = SyncEstimator.analyze(
+            arrivals: lnArrivals,
+            keyEvents: lnKeys,
+            mode: .autoCenter,
+            currentInGameTiming: 18,
+            fallbackZeroBiasAtTimingZeroMs: -18.0,
+            expectedLaneCount: 4
+        )
+        #expect(lnReport.isSevereDetectionFailure == false)
+        #expect(lnReport.isLowDetectionWarning == false)
+        #expect(lnReport.confidence == .high)
+        #expect(lnReport.matchedNotes >= 270)
+
+        // 3. Step 1 ML 3-point parabolic vertex interpolation runs even when coarse integer (15.0ms) is the exact 0.25ms grid peak!
+        let trueSubGridBias = 15.07
+        var mlHits: [MatchedNoteHit] = []
+        for idx in 0..<240 {
+            let isFastHalf = idx < 120
+            let spread = Double((idx % 25) - 12) * 1.8
+            let gameErr = (isFastHalf ? -SyncEstimator.normalMax100HalfWindowMs : SyncEstimator.normalMax100HalfWindowMs) + spread
+            let raw = gameErr - trueSubGridBias
+            let lbl: Int = gameErr < -SyncEstimator.normalMax100HalfWindowMs ? -1 : (gameErr > SyncEstimator.normalMax100HalfWindowMs ? 1 : 0)
+            mlHits.append(MatchedNoteHit(lane: idx % 4, arrivalTimeSec: Double(idx) * 0.2, pressTimeSec: Double(idx) * 0.2 + raw / 1000.0, rawErrorMs: raw, gameLabel: lbl))
+        }
+        let mlRes = SyncEstimator.solveCaptureZeroBiasMLResult(hits: mlHits)
+        #expect(mlRes != nil)
+        if let mlRes {
+            #expect(abs(mlRes.biasMs - trueSubGridBias) < 0.35)
+            // Verify sub-0.25ms parabolic interpolation actually shifted off the exact 0.25ms lattice
+            let gridRemainder = abs(mlRes.biasMs * 4.0 - (mlRes.biasMs * 4.0).rounded())
+            #expect(gridRemainder > 1e-4)
+        }
+
+        // 4. Gameplay gate accepts slightly brighter dark-gray translucent gear (lum = 26) while still blocking result screens (lum = 44)
+        let w = 640
+        let h = 480
+        let bpr = w * 4
+        let layout = GearLayoutConfig(buttonMode: .fourB, gearLeft: 0.25, gearRight: 0.75, gearTop: 0.05, judgmentLineY: 0.80)
+        let grayTracker = LaneNoteTracker(layout: layout)
+        var grayBuf = [UInt8](repeating: 0, count: h * bpr)
+        for i in stride(from: 0, to: grayBuf.count, by: 4) {
+            grayBuf[i] = 26; grayBuf[i + 1] = 26; grayBuf[i + 2] = 26; grayBuf[i + 3] = 255
+        }
+        grayBuf.withUnsafeBufferPointer { ptr in
+            _ = grayTracker.processBGRAFrame(baseAddress: ptr.baseAddress!, width: w, height: h, bytesPerRow: bpr, timestampSec: 1.0)
+        }
+        #expect(grayTracker.isLastFrameGameplay == true)
+
+        for i in stride(from: 0, to: grayBuf.count, by: 4) {
+            grayBuf[i] = 44; grayBuf[i + 1] = 44; grayBuf[i + 2] = 44; grayBuf[i + 3] = 255
+        }
+        grayBuf.withUnsafeBufferPointer { ptr in
+            _ = grayTracker.processBGRAFrame(baseAddress: ptr.baseAddress!, width: w, height: h, bytesPerRow: bpr, timestampSec: 1.02)
+        }
+        #expect(grayTracker.isLastFrameGameplay == false)
+    }
 }

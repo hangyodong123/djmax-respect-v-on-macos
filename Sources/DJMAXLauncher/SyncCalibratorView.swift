@@ -4,7 +4,7 @@ import AppKit
 import DJMAXCore
 
 struct AutoCenterRoundRecord: Identifiable {
-    let id = UUID()
+    let id: UUID
     let roundNumber: Int
     let playedTiming: Int
     let errorMs: Double
@@ -13,6 +13,26 @@ struct AutoCenterRoundRecord: Identifiable {
     let converged: Bool
     /// Per-note aligned errors normalized to `판정 타이밍 조절 = 0` (`alignedErr - Double(playedTiming)`).
     let normalizedZeroErrorsMs: [Double]
+
+    init(
+        id: UUID = UUID(),
+        roundNumber: Int,
+        playedTiming: Int,
+        errorMs: Double,
+        matchedNotes: Int,
+        suggestedTiming: Int,
+        converged: Bool,
+        normalizedZeroErrorsMs: [Double]
+    ) {
+        self.id = id
+        self.roundNumber = roundNumber
+        self.playedTiming = playedTiming
+        self.errorMs = errorMs
+        self.matchedNotes = matchedNotes
+        self.suggestedTiming = suggestedTiming
+        self.converged = converged
+        self.normalizedZeroErrorsMs = normalizedZeroErrorsMs
+    }
 
     var impliedOptimalTiming: Double {
         Double(playedTiming) - errorMs
@@ -54,7 +74,12 @@ final class SyncCalibratorViewModel: ObservableObject {
     }
     @Published var isGearSetupExpanded: Bool = true
     @Published var activeStep: SyncSessionMode = .calibrateBaseline
-    @Published var autoCenterRounds: [AutoCenterRoundRecord] = []
+    @Published var autoCenterRounds: [AutoCenterRoundRecord] = [] {
+        didSet {
+            refreshPooledAutoCenterSummary()
+        }
+    }
+    @Published private(set) var pooledAutoCenterSummary: PooledTimingSummary?
     @Published var snapshot: CapturedGameSnapshot? {
         didSet {
             if let cg = snapshot?.image {
@@ -78,6 +103,7 @@ final class SyncCalibratorViewModel: ObservableObject {
     @Published var liveRateRec: TimingRateRecommendation?
     @Published var liveHistogram: [TimingHistogramBin] = []
     @Published var lastSavedConvergedRoundNumber: Int?
+    @Published var currentReportSavedRoundID: UUID?
     @Published var lastSavedDirectTiming: Int?
     @Published var observedWindowSize: (width: Int, height: Int)?
     @Published var statusMessage: String?
@@ -181,7 +207,7 @@ final class SyncCalibratorViewModel: ObservableObject {
         (autoCenterRounds.map(\.roundNumber).max() ?? 0) + 1
     }
 
-    var pooledAutoCenterSummary: PooledTimingSummary? {
+    func refreshPooledAutoCenterSummary() {
         let samples = autoCenterRounds.map {
             PooledRoundSample(
                 playedTiming: $0.playedTiming,
@@ -190,7 +216,7 @@ final class SyncCalibratorViewModel: ObservableObject {
                 normalizedZeroErrorsMs: $0.normalizedZeroErrorsMs
             )
         }
-        return SyncEstimator.summarizePooledRounds(
+        pooledAutoCenterSummary = SyncEstimator.summarizePooledRounds(
             samples,
             halfWindowMs: layout.activeJudgmentWindow.halfWindowMs
         )
@@ -209,8 +235,10 @@ final class SyncCalibratorViewModel: ObservableObject {
     func setJudgmentWindow(_ window: SyncJudgmentWindow) {
         guard !isBusyMeasuring else { return }
         layout.judgmentWindow = window
+        lastSavedDirectTiming = nil
         saveLayout()
         refreshLiveRateRecommendation()
+        refreshPooledAutoCenterSummary()
     }
 
     func effectiveJudgmentWindow(for report: SyncAnalysisReport) -> SyncJudgmentWindow {
@@ -256,6 +284,9 @@ final class SyncCalibratorViewModel: ObservableObject {
         }
         activeStep = step
         lastReport = nil
+        lastSavedConvergedRoundNumber = nil
+        currentReportSavedRoundID = nil
+        lastSavedDirectTiming = nil
         errorMessage = nil
         statusMessage = nil
     }
@@ -268,6 +299,7 @@ final class SyncCalibratorViewModel: ObservableObject {
         layout.calibratedEnvSignature = nil
         autoCenterRounds.removeAll()
         lastSavedConvergedRoundNumber = nil
+        currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         activeStep = .calibrateBaseline
         lastReport = nil
@@ -286,7 +318,15 @@ final class SyncCalibratorViewModel: ObservableObject {
     }
 
     func adjacentBracketTarget(playedTiming: Int, errorMs: Double) -> Int? {
-        guard let prev = autoCenterRounds.last else { return nil }
+        // Exclude the round already recorded for the currently open report card so saving a bracket-converged
+        // result does not compare the report against itself and snap out of the converged state.
+        let prev: AutoCenterRoundRecord? = {
+            if let curID = currentReportSavedRoundID, autoCenterRounds.last?.id == curID {
+                return autoCenterRounds.dropLast().last
+            }
+            return autoCenterRounds.last
+        }()
+        guard let prev else { return nil }
         guard abs(prev.playedTiming - playedTiming) == 1 else { return nil }
         guard prev.errorMs * errorMs < 0 else { return nil }
         // Monotonicity guard: increasing in-game timing (+1) must shift error toward positive (+SLOW),
@@ -374,6 +414,9 @@ final class SyncCalibratorViewModel: ObservableObject {
         layout.laneKeyCodes = mode.defaultKeyCodes
         layout.secondaryCenterKeyCode = mode.defaultSecondaryCenterKeyCode
         lastReport = nil
+        lastSavedConvergedRoundNumber = nil
+        currentReportSavedRoundID = nil
+        lastSavedDirectTiming = nil
         saveLayout()
     }
 
@@ -546,6 +589,7 @@ final class SyncCalibratorViewModel: ObservableObject {
         currentInGameTiming = reportPlayedTiming
         autoCenterRounds.removeAll()
         lastSavedConvergedRoundNumber = nil
+        currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         activeStep = .autoCenter
         lastReport = nil
@@ -567,6 +611,7 @@ final class SyncCalibratorViewModel: ObservableObject {
         currentInGameTiming = reportPlayedTiming
         autoCenterRounds.removeAll()
         lastSavedConvergedRoundNumber = nil
+        currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         activeStep = .autoCenter
         lastReport = nil
@@ -585,6 +630,7 @@ final class SyncCalibratorViewModel: ObservableObject {
         activeStep = .calibrateBaseline
         autoCenterRounds.removeAll()
         lastSavedConvergedRoundNumber = nil
+        currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         lastReport = nil
         saveLayout()
@@ -610,74 +656,98 @@ final class SyncCalibratorViewModel: ObservableObject {
         statusMessage = "저장된 기준 눈금(B₀)을 초기화했습니다. 1단계에서 쉬운 곡으로 빠르게/늦게 쳐서 새로 맞춰 주세요."
     }
 
-    func applyAutoCenterAdjustment(newTiming: Int, errorMs: Double, fromReport report: SyncAnalysisReport) {
-        let nextNum = nextRoundNumber
+    @discardableResult
+    private func upsertCurrentReportRound(
+        errorMs: Double,
+        suggestedTiming: Int,
+        converged: Bool,
+        fromReport report: SyncAnalysisReport
+    ) -> AutoCenterRoundRecord {
+        if let existingID = currentReportSavedRoundID,
+           let idx = autoCenterRounds.firstIndex(where: { $0.id == existingID }) {
+            let existing = autoCenterRounds[idx]
+            let updated = AutoCenterRoundRecord(
+                id: existing.id,
+                roundNumber: existing.roundNumber,
+                playedTiming: reportPlayedTiming,
+                errorMs: errorMs,
+                matchedNotes: report.matchedNotes,
+                suggestedTiming: suggestedTiming,
+                converged: converged,
+                normalizedZeroErrorsMs: normalizedZeroErrors(from: report)
+            )
+            autoCenterRounds[idx] = updated
+            return updated
+        }
         let round = AutoCenterRoundRecord(
-            roundNumber: nextNum,
+            roundNumber: nextRoundNumber,
             playedTiming: reportPlayedTiming,
             errorMs: errorMs,
             matchedNotes: report.matchedNotes,
-            suggestedTiming: newTiming,
-            converged: abs(errorMs) <= 1.0,
+            suggestedTiming: suggestedTiming,
+            converged: converged,
             normalizedZeroErrorsMs: normalizedZeroErrors(from: report)
         )
         autoCenterRounds.append(round)
+        currentReportSavedRoundID = round.id
+        return round
+    }
+
+    func applyAutoCenterAdjustment(newTiming: Int, errorMs: Double, fromReport report: SyncAnalysisReport) {
+        let round = upsertCurrentReportRound(
+            errorMs: errorMs,
+            suggestedTiming: newTiming,
+            converged: abs(errorMs) <= 1.0,
+            fromReport: report
+        )
         lastSavedConvergedRoundNumber = nil
+        currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         currentInGameTiming = newTiming
         reportPlayedTiming = newTiming
         lastReport = nil
         errorMessage = nil
         let sign = newTiming > 0 ? "+\(newTiming)" : "\(newTiming)"
-        statusMessage = "게임 설정을 \(sign)으로 바꾼 것을 반영했습니다. 이제 '자동 중점 \(nextNum + 1)라운드 시작'을 누르고 편하게 1곡 치세요!"
+        statusMessage = "게임 설정을 \(sign)으로 바꾼 것을 반영했습니다. 이제 '자동 중점 \(round.roundNumber + 1)라운드 시작'을 누르고 편하게 1곡 치세요!"
     }
 
     func addAutoCenterSampleKeepingTiming(errorMs: Double, suggestedTiming: Int, fromReport report: SyncAnalysisReport) {
-        let nextNum = nextRoundNumber
-        let round = AutoCenterRoundRecord(
-            roundNumber: nextNum,
-            playedTiming: reportPlayedTiming,
+        let round = upsertCurrentReportRound(
             errorMs: errorMs,
-            matchedNotes: report.matchedNotes,
             suggestedTiming: suggestedTiming,
             converged: abs(errorMs) <= 1.0,
-            normalizedZeroErrorsMs: normalizedZeroErrors(from: report)
+            fromReport: report
         )
-        autoCenterRounds.append(round)
         lastSavedConvergedRoundNumber = nil
+        currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         currentInGameTiming = reportPlayedTiming
         lastReport = nil
         errorMessage = nil
         let sign = reportPlayedTiming > 0 ? "+\(reportPlayedTiming)" : "\(reportPlayedTiming)"
-        statusMessage = "\(nextNum)R 표본(\(report.matchedNotes)노트)을 누적 기록에 추가했습니다. 판정(\(sign)) 그대로 다른 곡을 1~2곡 더 측정하면 통합 영점이 자동 계산됩니다."
+        statusMessage = "\(round.roundNumber)R 표본(\(report.matchedNotes)노트)을 누적 기록에 추가했습니다. 판정(\(sign)) 그대로 다른 곡을 1~2곡 더 측정하면 통합 영점이 자동 계산됩니다."
     }
 
     func recordFinalAutoCenterConvergence(timing: Int, errorMs: Double, fromReport report: SyncAnalysisReport) {
-        let isDuplicate = autoCenterRounds.last.map {
-            $0.converged && $0.playedTiming == reportPlayedTiming && $0.matchedNotes == report.matchedNotes && abs($0.errorMs - errorMs) < 0.05
-        } ?? false
-        if !isDuplicate {
-            let nextNum = nextRoundNumber
-            let round = AutoCenterRoundRecord(
-                roundNumber: nextNum,
-                playedTiming: reportPlayedTiming,
-                errorMs: errorMs,
-                matchedNotes: report.matchedNotes,
-                suggestedTiming: timing,
-                converged: true,
-                normalizedZeroErrorsMs: normalizedZeroErrors(from: report)
-            )
-            autoCenterRounds.append(round)
+        guard saveCurrentDeviceProfile(timing: timing, fromReport: report, clearReportOnSuccess: false) else {
+            return
         }
-        lastSavedConvergedRoundNumber = autoCenterRounds.last?.roundNumber
-        saveCurrentDeviceProfile(timing: timing, fromReport: report, clearReportOnSuccess: false)
+        let round = upsertCurrentReportRound(
+            errorMs: errorMs,
+            suggestedTiming: timing,
+            converged: true,
+            fromReport: report
+        )
+        lastSavedConvergedRoundNumber = round.roundNumber
     }
 
     func removeAutoCenterRound(id: UUID) {
         guard !isBusyMeasuring else { return }
-        if let removed = autoCenterRounds.first(where: { $0.id == id }),
-           removed.roundNumber == lastSavedConvergedRoundNumber {
+        if id == currentReportSavedRoundID {
+            currentReportSavedRoundID = nil
+            lastSavedConvergedRoundNumber = nil
+        } else if let removed = autoCenterRounds.first(where: { $0.id == id }),
+                  removed.roundNumber == lastSavedConvergedRoundNumber {
             lastSavedConvergedRoundNumber = nil
         }
         autoCenterRounds.removeAll { $0.id == id }
@@ -716,6 +786,7 @@ final class SyncCalibratorViewModel: ObservableObject {
         guard !isBusyMeasuring else { return }
         autoCenterRounds.removeAll()
         lastSavedConvergedRoundNumber = nil
+        currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         lastReport = nil
     }
@@ -732,6 +803,7 @@ final class SyncCalibratorViewModel: ObservableObject {
         errorMessage = nil
         lastReport = nil
         lastSavedConvergedRoundNumber = nil
+        currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         let isBaseline = (activeStep == .calibrateBaseline)
         statusMessage = isBaseline
@@ -819,6 +891,9 @@ final class SyncCalibratorViewModel: ObservableObject {
             self.isMeasuring = false
             self.isStopping = false
             self.telemetry = nil
+            self.currentReportSavedRoundID = nil
+            self.lastSavedConvergedRoundNumber = nil
+            self.lastSavedDirectTiming = nil
             self.reportPlayedTiming = timing
             self.lastReport = report
 
@@ -838,6 +913,7 @@ final class SyncCalibratorViewModel: ObservableObject {
                 self.layout.isConfigured = true
                 self.autoCenterRounds.removeAll()
                 self.lastSavedConvergedRoundNumber = nil
+                self.currentReportSavedRoundID = nil
                 self.lastSavedDirectTiming = nil
                 self.saveLayout()
             }
@@ -851,11 +927,12 @@ final class SyncCalibratorViewModel: ObservableObject {
         }
     }
 
+    @discardableResult
     func saveCurrentDeviceProfile(
         timing: Int,
         fromReport report: SyncAnalysisReport? = nil,
         clearReportOnSuccess: Bool = false
-    ) {
+    ) -> Bool {
         let existing = existingProfileForCurrentDevice
         let resolvedBiasAtZero: Double
         let resolvedMeasuredMeanMs: Double?
@@ -903,12 +980,15 @@ final class SyncCalibratorViewModel: ObservableObject {
             onProfilesChanged(profiles)
             if clearReportOnSuccess {
                 lastReport = nil
+                currentReportSavedRoundID = nil
             }
             let sign = timing > 0 ? "+\(timing)" : "\(timing)"
             errorMessage = nil
             statusMessage = "'\(currentAudioDeviceName) + \(activeDisplayName) (\(activeDisplayRefreshHz)Hz)' 영점(\(sign))을 저장했습니다."
+            return true
         } catch {
             errorMessage = "프로필 저장 실패: \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -2126,8 +2206,9 @@ struct SyncCalibratorView: View {
                                     .controlSize(.regular)
 
                                     Button {
-                                        vm.saveCurrentDeviceProfile(timing: acTarget, fromReport: r)
-                                        vm.lastSavedDirectTiming = acTarget
+                                        if vm.saveCurrentDeviceProfile(timing: acTarget, fromReport: r) {
+                                            vm.lastSavedDirectTiming = acTarget
+                                        }
                                     } label: {
                                         Label(
                                             isDirectSaved
@@ -2152,6 +2233,7 @@ struct SyncCalibratorView: View {
                                 .buttonStyle(.link)
                                 .font(.caption2)
                             } else {
+                                let isDirectSaved = (vm.lastSavedDirectTiming == acTarget)
                                 Button {
                                     vm.applyAutoCenterAdjustment(
                                         newTiming: acTarget,
@@ -2179,12 +2261,14 @@ struct SyncCalibratorView: View {
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
 
-                                    Button("이 값(\(formatSigned(acTarget))) 바로 저장") {
-                                        vm.saveCurrentDeviceProfile(timing: acTarget, fromReport: r)
-                                        vm.lastSavedDirectTiming = acTarget
+                                    Button(isDirectSaved ? "영점 \(formatSigned(acTarget)) 저장 완료" : "이 값(\(formatSigned(acTarget))) 바로 저장") {
+                                        if vm.saveCurrentDeviceProfile(timing: acTarget, fromReport: r) {
+                                            vm.lastSavedDirectTiming = acTarget
+                                        }
                                     }
                                     .buttonStyle(.link)
                                     .font(.caption2)
+                                    .disabled(isDirectSaved)
                                 }
                             }
                         }

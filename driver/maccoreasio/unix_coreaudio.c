@@ -41,6 +41,7 @@ typedef struct {
 
     _Atomic uint32_t       actual_hw_frames;
     _Atomic uint32_t       observed_cb_frames;
+    _Atomic uint32_t       smaller_cb_streak;
     _Atomic uint32_t       hw_latency_frames;
     _Atomic uint32_t       device_fixed_latency_frames; /* devLat + streamLat + safetyOffset */
     _Atomic uint32_t       latency_epoch;
@@ -146,19 +147,42 @@ static OSStatus maccoreasio_render_cb(
         return noErr;
     }
 
-    /* Observe real CoreAudio callback slice size so ring target & latency stay in sync if HW/DAC forces a different size */
+    /* Observe real CoreAudio callback slice size with asymmetric hysteresis:
+       - Grow IMMEDIATELY when inNumberFrames > prev_obs (e.g. sudden 64 -> 256 spike) so ring headroom expands at once.
+       - Shrink ONLY after 32 consecutive smaller callbacks so intermittent larger callbacks never cause repeated underruns! */
     uint32_t prev_obs = atomic_load_explicit(&ctx->observed_cb_frames, memory_order_relaxed);
-    if (inNumberFrames > 0 && inNumberFrames != prev_obs) {
-        atomic_store_explicit(&ctx->observed_cb_frames, inNumberFrames, memory_order_relaxed);
-        atomic_store_explicit(&ctx->actual_hw_frames, inNumberFrames, memory_order_relaxed);
-        uint32_t fixed = atomic_load_explicit(&ctx->device_fixed_latency_frames, memory_order_relaxed);
-        uint32_t base_q = (ctx->period_frames < 64U) ? 64U : ctx->period_frames;
-        uint32_t eff_q = compute_effective_queue_target(ctx, base_q);
-        uint32_t new_lat = fixed + inNumberFrames + eff_q;
-        uint32_t old_lat = atomic_load_explicit(&ctx->hw_latency_frames, memory_order_relaxed);
-        if (new_lat != old_lat) {
-            atomic_store_explicit(&ctx->hw_latency_frames, new_lat, memory_order_relaxed);
-            atomic_fetch_add_explicit(&ctx->latency_epoch, 1U, memory_order_release);
+    if (inNumberFrames > 0) {
+        if (inNumberFrames > prev_obs) {
+            atomic_store_explicit(&ctx->smaller_cb_streak, 0U, memory_order_relaxed);
+            atomic_store_explicit(&ctx->observed_cb_frames, inNumberFrames, memory_order_relaxed);
+            atomic_store_explicit(&ctx->actual_hw_frames, inNumberFrames, memory_order_relaxed);
+            uint32_t fixed = atomic_load_explicit(&ctx->device_fixed_latency_frames, memory_order_relaxed);
+            uint32_t base_q = (ctx->period_frames < 64U) ? 64U : ctx->period_frames;
+            uint32_t eff_q = compute_effective_queue_target(ctx, base_q);
+            uint32_t new_lat = fixed + inNumberFrames + eff_q;
+            uint32_t old_lat = atomic_load_explicit(&ctx->hw_latency_frames, memory_order_relaxed);
+            if (new_lat != old_lat) {
+                atomic_store_explicit(&ctx->hw_latency_frames, new_lat, memory_order_relaxed);
+                atomic_fetch_add_explicit(&ctx->latency_epoch, 1U, memory_order_release);
+            }
+        } else if (inNumberFrames < prev_obs) {
+            uint32_t streak = atomic_fetch_add_explicit(&ctx->smaller_cb_streak, 1U, memory_order_relaxed) + 1U;
+            if (streak >= 32U) {
+                atomic_store_explicit(&ctx->smaller_cb_streak, 0U, memory_order_relaxed);
+                atomic_store_explicit(&ctx->observed_cb_frames, inNumberFrames, memory_order_relaxed);
+                atomic_store_explicit(&ctx->actual_hw_frames, inNumberFrames, memory_order_relaxed);
+                uint32_t fixed = atomic_load_explicit(&ctx->device_fixed_latency_frames, memory_order_relaxed);
+                uint32_t base_q = (ctx->period_frames < 64U) ? 64U : ctx->period_frames;
+                uint32_t eff_q = compute_effective_queue_target(ctx, base_q);
+                uint32_t new_lat = fixed + inNumberFrames + eff_q;
+                uint32_t old_lat = atomic_load_explicit(&ctx->hw_latency_frames, memory_order_relaxed);
+                if (new_lat != old_lat) {
+                    atomic_store_explicit(&ctx->hw_latency_frames, new_lat, memory_order_relaxed);
+                    atomic_fetch_add_explicit(&ctx->latency_epoch, 1U, memory_order_release);
+                }
+            }
+        } else {
+            atomic_store_explicit(&ctx->smaller_cb_streak, 0U, memory_order_relaxed);
         }
     }
 
@@ -276,7 +300,7 @@ static uint32_t query_device_fixed_output_latency(AudioDeviceID devID) {
     return total;
 }
 
-static AudioDeviceID apply_low_latency_to_default_device(coreaudio_asio_ctx_t *ctx) {
+static AudioDeviceID apply_low_latency_to_default_device(coreaudio_asio_ctx_t *ctx, int is_hotplug) {
     AudioDeviceID devID = kAudioObjectUnknown;
     UInt32 devSize = sizeof(devID);
     AudioObjectPropertyAddress defAddr = {
@@ -289,10 +313,14 @@ static AudioDeviceID apply_low_latency_to_default_device(coreaudio_asio_ctx_t *c
         return kAudioObjectUnknown;
     }
 
-    /* Request target sample rate (e.g. 48,000 Hz) ONLY when launcher 48kHz lock is enabled
-       (respects DJMAX_AUDIO_LOCK_48K=0 so WatchdogGuard never misses restoring a user's original rate). */
+    /* Respect explicit opt-in DJMAX_AUDIO_LOCK_48K=1 ONLY (never silently mutate sample rate when unset or 0).
+       When launched from DJMAX Launcher with Watchdog active (`DJMAX_LAUNCHER_HOTPLUG_WATCHDOG=1`),
+       defer hot-plug system-device SR/buffer mutations to WatchdogGuard so its write-ahead restore journal
+       always captures the original pre-change sample rate & buffer before applying 48kHz / low latency! */
     const char *lock_48k_env = getenv("DJMAX_AUDIO_LOCK_48K");
-    int should_lock_48k = (!lock_48k_env || strcmp(lock_48k_env, "0") != 0);
+    const char *wd_hotplug_env = getenv("DJMAX_LAUNCHER_HOTPLUG_WATCHDOG");
+    int watchdog_owns_hotplug = is_hotplug && (wd_hotplug_env && strcmp(wd_hotplug_env, "1") == 0);
+    int should_lock_48k = (!watchdog_owns_hotplug) && (lock_48k_env && strcmp(lock_48k_env, "1") == 0);
     if (should_lock_48k && ctx->sample_rate > 0.0) {
         Float64 currentRate = 0.0;
         UInt32 rateSz = sizeof(currentRate);
@@ -330,7 +358,9 @@ static AudioDeviceID apply_low_latency_to_default_device(coreaudio_asio_ctx_t *c
         kAudioDevicePropertyScopeOutput,
         kAudioObjectPropertyElementMain
     };
-    AudioObjectSetPropertyData(devID, &bufAddr, 0, NULL, sizeof(frames), &frames);
+    if (!watchdog_owns_hotplug) {
+        AudioObjectSetPropertyData(devID, &bufAddr, 0, NULL, sizeof(frames), &frames);
+    }
     if (ctx->audio_unit) {
         AudioUnitSetProperty(
             ctx->audio_unit,
@@ -349,6 +379,7 @@ static AudioDeviceID apply_low_latency_to_default_device(coreaudio_asio_ctx_t *c
         actual = frames;
     }
 
+    atomic_store_explicit(&ctx->smaller_cb_streak, 0U, memory_order_relaxed);
     atomic_store_explicit(&ctx->actual_hw_frames, (uint32_t)actual, memory_order_relaxed);
     atomic_store_explicit(&ctx->observed_cb_frames, (uint32_t)actual, memory_order_relaxed);
 
@@ -377,7 +408,7 @@ static OSStatus default_output_device_changed_cb(
     if (!ctx || !g_initialized) return noErr;
     /* Re-apply low-latency buffer size, 48kHz, clock offset, and updated stream/device latency when output changes mid-game */
     refresh_sleep_offset(ctx);
-    apply_low_latency_to_default_device(ctx);
+    apply_low_latency_to_default_device(ctx, 1);
     return noErr;
 }
 
@@ -432,7 +463,7 @@ static NTSTATUS unix_open(void *args) {
     }
 
     /* Request low-latency per-client CoreAudio HAL buffer frame size, sample rate, and stream latency */
-    (void)apply_low_latency_to_default_device(&g_ctx);
+    (void)apply_low_latency_to_default_device(&g_ctx, 0);
 
     AudioStreamBasicDescription asbd = {
         .mSampleRate = g_ctx.sample_rate,
@@ -513,6 +544,7 @@ static NTSTATUS unix_stop(void *args) {
     atomic_store_explicit(&g_ctx.running, 0, memory_order_release);
     AudioOutputUnitStop(g_ctx.audio_unit);
     /* Reset ring & counters after HAL stops so the next start() can cleanly pre-fill before AudioOutputUnitStart */
+    atomic_store_explicit(&g_ctx.smaller_cb_streak, 0U, memory_order_relaxed);
     atomic_store_explicit(&g_ctx.write_pos, 0, memory_order_relaxed);
     atomic_store_explicit(&g_ctx.read_pos, 0, memory_order_relaxed);
     atomic_store_explicit(&g_ctx.total_rendered_frames, 0, memory_order_relaxed);

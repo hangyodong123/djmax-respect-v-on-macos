@@ -104,14 +104,17 @@ final class LauncherViewModel: ObservableObject {
         audioDeviceObserver = AudioOutputDeviceObserver { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if self.isGameRunning {
+                    let effectiveCfg = self.activeSessionConfig ?? self.effectiveLaunchConfig(for: self.config)
+                    let hotplugLogs = WatchdogGuard.recordAndOptimizeHotPluggedAudioDevice(config: effectiveCfg)
+                    hotplugLogs.forEach { self.appendLog($0) }
+                }
+                // Probe AFTER Watchdog hotplug optimization so `audioTelemetry.bufferFrameSize` & `sampleRateHz`
+                // reflect the true negotiated CoreAudio HAL parameters instead of stale pre-optimization defaults!
                 self.audioTelemetry = try? AudioOptimizer.probeDefaultOutputDevice()
                 if let audio = self.audioTelemetry {
                     let suffix = audio.isBluetooth ? " (블루투스 지연 주의)" : String(format: " (%.1fms)", audio.totalEstimatedLatencyMs)
                     self.appendLog("[오디오 변경] 출력 장치 감지: \(audio.deviceName)\(suffix)")
-                }
-                if self.isGameRunning {
-                    let hotplugLogs = WatchdogGuard.recordAndOptimizeHotPluggedAudioDevice(config: self.config)
-                    hotplugLogs.forEach { self.appendLog($0) }
                 }
             }
         }
@@ -202,28 +205,49 @@ final class LauncherViewModel: ObservableObject {
         }
     }
 
+    /// Resolves the actual effective launch config (falling back to `.stockBaseline` + WASAPI if the patched
+    /// engine is not installed) so main recommendations, Watchdog, Steam env, and SyncCalibrator all agree.
+    func effectiveLaunchConfig(for rawConfig: LauncherConfig) -> LauncherConfig {
+        var effective = rawConfig
+        if let resolved = try? EngineManager.resolveActiveWineBinaryWithTrack(for: rawConfig.engineTrack),
+           resolved.actualTrack != rawConfig.engineTrack {
+            effective.engineTrack = resolved.actualTrack
+            if resolved.actualTrack == .stockBaseline {
+                effective.audioBackend = .tunedCoreAudioWASAPI
+                effective.rawKeyFastpath = false
+            }
+        }
+        return effective
+    }
+
+    var isGameSessionActive: Bool {
+        isGameRunning || detectedGameDisplayName != nil
+    }
+
     var activeSyncBufferFrames: UInt32 {
-        (activeSessionConfig ?? config).latencyPreset.audioPeriodFrames
+        (activeSessionConfig ?? effectiveLaunchConfig(for: config)).latencyPreset.audioPeriodFrames
     }
 
     var activeSyncTargetRefreshRate: Int {
-        (activeSessionConfig ?? config).targetRefreshRate
+        (activeSessionConfig ?? effectiveLaunchConfig(for: config)).targetRefreshRate
     }
 
     var activeSyncAudioBackend: AudioBackendMode {
-        (activeSessionConfig ?? config).audioBackend
+        (activeSessionConfig ?? effectiveLaunchConfig(for: config)).audioBackend
     }
 
     var currentSyncRecommendation: DeviceSyncRecommendation {
         let audioName = audioTelemetry?.deviceName ?? "기본 오디오 장치"
         let backend = activeSyncAudioBackend
         let bufferFrames = activeSyncBufferFrames
+        let useObserved = isGameSessionActive
         let effectiveAudioMs: Double = {
-            guard let audio = audioTelemetry else { return 4.0 }
+            guard let audio = audioTelemetry else { return 0.0 }
             return SyncProfileStore.effectiveAudioLatencyMs(
                 telemetry: audio,
                 targetBufferFrames: bufferFrames,
-                audioBackend: backend
+                audioBackend: backend,
+                useObservedBuffer: useObserved
             )
         }()
         let legacyAudioMs: Double? = audioTelemetry.map {
@@ -236,6 +260,7 @@ final class LauncherViewModel: ObservableObject {
             audioBackend: backend,
             currentAudioLatencyMs: effectiveAudioMs,
             currentLegacyAudioLatencyMs: legacyAudioMs,
+            isAudioLatencyKnown: audioTelemetry != nil,
             displayName: activeSyncDisplayName,
             displayRefreshHz: activeSyncDisplayRefreshHz
         )
@@ -389,10 +414,10 @@ final class LauncherViewModel: ObservableObject {
         guard !isBusy && !isGameRunning else { return }
         saveConfig()
         isGameRunning = true
-        let snapshot = config
-        if !steamOnly {
-            activeSessionConfig = snapshot
-        }
+        // Resolve the real engine track & backend ONCE up front and freeze for BOTH direct and Steam-only launches
+        // so mid-session Low Power Mode or PlayMode edits never desync the calibrator from the running Steam/DJMAX env!
+        let snapshot = effectiveLaunchConfig(for: config)
+        activeSessionConfig = snapshot
 
         // Only lock out Korean IME & engage low-latency audio guard during actual DJMAX gameplay,
         // keeping Korean/English typing free when opening Steam just for login or downloading!
@@ -411,11 +436,15 @@ final class LauncherViewModel: ObservableObject {
             }
         }
         do {
-            let proc = try BottleManager.launchDJMAX(config: snapshot, launchSteamOnly: steamOnly)
+            let proc = try BottleManager.launchDJMAX(
+                config: snapshot,
+                launchSteamOnly: steamOnly,
+                launcherManagesHotplugAudio: true
+            )
             appendLog(steamOnly ? "[Steam] Steam 클라이언트 실행됨 (PID \(proc.processIdentifier))" : "[DJMAX] 저지연 부스터 적용 및 DJMAX RESPECT V 실행됨 (PID \(proc.processIdentifier))")
 
             Task { @MainActor [weak self] in
-                await self?.monitorRunningSession(launcherProc: proc, steamOnly: steamOnly)
+                await self?.monitorRunningSession(launcherProc: proc, steamOnly: steamOnly, sessionConfig: snapshot)
             }
         } catch {
             appendLog("[실행 오류] \(error.localizedDescription)")
@@ -431,7 +460,7 @@ final class LauncherViewModel: ObservableObject {
         }
     }
 
-    private func monitorRunningSession(launcherProc: Process, steamOnly: Bool) async {
+    private func monitorRunningSession(launcherProc: Process, steamOnly: Bool, sessionConfig: LauncherConfig) async {
         // When Steam is already running, `steam.exe -applaunch 960170` hands off via IPC and exits in ~1s.
         // Wait for the actual target process (DJMAX RESPECT V.exe or steam.exe) to finish before restoring IME/QoS!
         var didHideLauncher = false
@@ -443,12 +472,13 @@ final class LauncherViewModel: ObservableObject {
                     activatedSteam = true
                 }
                 // If the user launches DJMAX directly from inside the Steam UI, automatically apply
-                // the full low-latency booster (Watchdog, ABC lock, Tier-0 P-core, E-core isolation)!
+                // the full low-latency booster using the frozen Steam session config!
                 if let directGamePID = BottleManager.matchingProcessIDs(matching: "DJMAX RESPECT V.exe").first {
                     appendLog("[DJMAX] Steam 내부 실행 감지 (PID \(directGamePID)) -> 저지연 부스터 자동 적용")
-                    let optLogs = WatchdogGuard.applySessionOptimizations(config: config)
+                    let optLogs = WatchdogGuard.applySessionOptimizations(config: sessionConfig)
                     optLogs.forEach { appendLog($0) }
-                    if config.engineTrack == .stockBaseline || !config.rawKeyFastpath {
+                    refreshTelemetry()
+                    if sessionConfig.engineTrack == .stockBaseline || !sessionConfig.rawKeyFastpath {
                         activeActivityToken = InputOptimizer.beginLatencyCriticalActivity()
                     }
                     let boost = BottleManager.boostWineGameProcessPriorityDetailed()
@@ -459,7 +489,7 @@ final class LauncherViewModel: ObservableObject {
                     startGameFocusIMELock(gamePID: directGamePID)
                     activateWineProcess(pid: directGamePID)
                     var hidForDirectLaunch = false
-                    if config.hideOtherAppsOnLaunch {
+                    if sessionConfig.hideOtherAppsOnLaunch {
                         hideBackgroundAppsForGameplay()
                         NSApp.hide(nil)
                         hidForDirectLaunch = true
@@ -549,7 +579,7 @@ final class LauncherViewModel: ObservableObject {
         // nor goes stale across macOS sleep/wake cycles.
         if !steamOnly, BottleManager.hasSilentBackgroundSteam(),
            !BottleManager.isProcessRunning(matching: "DJMAX RESPECT V.exe") {
-            let snapshot = config
+            let snapshot = sessionConfig
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             if !BottleManager.isProcessRunning(matching: "DJMAX RESPECT V.exe"),
                BottleManager.hasSilentBackgroundSteam() {
@@ -701,6 +731,7 @@ struct ContentView: View {
                 activeBufferFrames: vm.activeSyncBufferFrames,
                 activeTargetRefreshRate: vm.activeSyncTargetRefreshRate,
                 activeAudioBackend: vm.activeSyncAudioBackend,
+                isGameSessionActive: vm.isGameSessionActive,
                 onProfilesChanged: { updated in
                     vm.syncProfiles = updated
                 },

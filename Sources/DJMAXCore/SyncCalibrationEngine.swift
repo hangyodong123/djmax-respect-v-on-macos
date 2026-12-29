@@ -262,12 +262,22 @@ public struct SyncAnalysisReport: Sendable, Equatable {
 
     /// Actual ratio of matched hits to active expected tap presses (`0.0...1.0`).
     public let matchRatio: Double
+    /// Actual ratio of matched hits to detected note arrivals (`0.0...1.0`).
+    public let arrivalMatchRatio: Double
     /// True when too few detected notes/presses actually paired (`< 50%` over `>= 100` active presses/arrivals).
     public let isLowMatchRateWarning: Bool
+    /// Single source of truth for severe match failure (`< 25%` on active presses OR detected arrivals over `>= 100` samples).
+    public let isSevereMatchFailure: Bool
     /// True when a purely periodic rapid-jack stream had a competing phase shift with nearly identical match count.
     public let isPeriodicAmbiguityWarning: Bool
     /// True when chatter rate is high (`>= 5%`) or keeping vs dropping chatter shifts the recommendation by `>= 2ms`.
     public let isChatterSensitiveWarning: Bool
+    /// True when Step 2 used a legacy `B₀` without CI metadata or a manual lock (caps confidence at `.medium`).
+    public let isBaselineUnverifiedWarning: Bool
+    /// True when Step 2 ran under a display/resolution/FPS environment different from Step 1 `B₀` calibration.
+    public let isBaselineEnvMismatchWarning: Bool
+    /// True when observed capture FPS is marginal for the measured note scroll speed (`< 4.8` expected observations/note).
+    public let isHighSpeedLowFPSWarning: Bool
     /// Average screen-capture FPS observed during the session (when provided by `LiveSyncCalibrator`).
     public let captureAverageFPS: Double?
     /// Number of matched hits falling outside the `-50ms ... +50ms` histogram window.
@@ -341,8 +351,9 @@ public final class LaneNoteTracker {
         let laneWidth = Double(gearRightPx - gearLeftPx) / Double(laneCount)
 
         // Track notes strictly in the clean upper-mid window ABOVE `RATE 99.xx%`, `MAX 100%`, & bottom hit flares:
-        // yTop = judgeY - 70% of gearSpan, yBot = judgeY - 28% of gearSpan (gives 4+ clean observations even on 60fps high-speed charts).
-        let yTop = max(gearTopPx + 6, min(height - 2, Int((Double(judgeYPx) - gearSpan * 0.70).rounded())))
+        // yTop = judgeY - 84% of gearSpan, yBot = judgeY - 28% of gearSpan (56% band = ~270px at 720p, giving 4+
+        // full observations even on 60fps 3,800 px/s high-speed charts without weakening the >=4-sample noise gate!).
+        let yTop = max(gearTopPx + 6, min(height - 2, Int((Double(judgeYPx) - gearSpan * 0.84).rounded())))
         let yBot = max(yTop, min(height - 1, Int((Double(judgeYPx) - gearSpan * 0.28).rounded())))
         let scanHeight = yBot - yTop
         guard scanHeight >= 20 else { return [] }
@@ -678,7 +689,7 @@ public final class LaneNoteTracker {
     /// Flushes any tracks still in flight at the end of a recording session.
     public func flushRemaining(judgeYPx: Double, gearSpan: Double) -> [NoteArrivalEvent] {
         var out: [NoteArrivalEvent] = []
-        let minTravel = max(18.0, gearSpan * 0.42 * 0.25)
+        let minTravel = max(18.0, gearSpan * 0.56 * 0.25)
         for lane in 0..<activeTracks.count {
             for tr in activeTracks[lane] {
                 if let arrival = finalizeTrack(tr, lane: lane, judgeYPx: judgeYPx, gearSpan: gearSpan, minTravelPx: minTravel) {
@@ -827,7 +838,9 @@ public enum SyncEstimator {
         chatterThresholdMs: Double = 25.0,
         captureAverageFPS: Double? = nil,
         baselineCIHalfWidthMs: Double? = nil,
-        baselineWasManualLock: Bool = false
+        baselineWasManualLock: Bool = false,
+        baselineIsUnverifiedLegacy: Bool = false,
+        baselineEnvMismatch: Bool = false
     ) -> SyncAnalysisReport {
         // Pass 1 center hint & window: supports high ±100 timings (Bluetooth/TV) without truncating fast/slow hits!
         let pass1CenterMs: Double
@@ -896,7 +909,7 @@ public enum SyncEstimator {
                 unfilteredKeyDownsByLane[ev.lane, default: []].append(ev.timestampSec)
                 if let lastUp = lastUpBySwitch[switchKey], (ev.timestampSec - lastUp) * 1000.0 < chatterThresholdMs {
                     let downGapMs = lastDownBySwitch[switchKey].map { (ev.timestampSec - $0) * 1000.0 } ?? 999.0
-                    let isRealRapidJack = downGapMs >= 45.0
+                    let isRealRapidJack = downGapMs >= 30.0
                         && lastDownBySwitch[switchKey].map { hasDistinctSecondArrival(lane: ev.lane, prevDown: $0, curDown: ev.timestampSec) } == true
                     if !isRealRapidJack {
                         chatterCount += 1
@@ -981,14 +994,31 @@ public enum SyncEstimator {
             }
         }
 
-        // Active-song key window (trims leading/trailing menu & warmup taps when >= 20 arrivals exist,
-        // while keeping original raw keyDowns so chatter drops never distort detection/match ratios).
+        // Active-song key window: trims isolated menu/warmup taps separated by >= 1.2s breaks before/after
+        // the song, while EXPANDING continuously through unbroken gameplay presses (gap <= 1.2s) so partial
+        // lead-in/lead-out blind segments are NEVER silently discarded from the detection/match denominator!
         let activeKeyWindow: (rawKeys: [Double], filteredKeys: [Double], longHoldCount: Int, shortTapKeys: [Double]) = {
             if sortedArrivals.count >= 20,
                let firstArr = sortedArrivals.first?.arrivalTimeSec,
-               let lastArr = sortedArrivals.last?.arrivalTimeSec {
-                let winLo = firstArr - 1.5
-                let winHi = lastArr + 1.5
+               let lastArr = sortedArrivals.last?.arrivalTimeSec,
+               !rawKeyDownTimes.isEmpty {
+                var winLo = firstArr - 1.5
+                var winHi = lastArr + 1.5
+                let maxContinuousGap = 1.2
+                if let firstInIdx = rawKeyDownTimes.firstIndex(where: { $0 >= winLo && $0 <= winHi }) {
+                    var i = firstInIdx
+                    while i > 0 && (rawKeyDownTimes[i] - rawKeyDownTimes[i - 1]) <= maxContinuousGap {
+                        i -= 1
+                    }
+                    winLo = min(winLo, rawKeyDownTimes[i] - 0.05)
+                }
+                if let lastInIdx = rawKeyDownTimes.lastIndex(where: { $0 >= winLo && $0 <= winHi }) {
+                    var j = lastInIdx
+                    while j + 1 < rawKeyDownTimes.count && (rawKeyDownTimes[j + 1] - rawKeyDownTimes[j]) <= maxContinuousGap {
+                        j += 1
+                    }
+                    winHi = max(winHi, rawKeyDownTimes[j] + 0.05)
+                }
                 return (
                     rawKeys: rawKeyDownTimes.filter { $0 >= winLo && $0 <= winHi },
                     filteredKeys: allKeyDownTimes.filter { $0 >= winLo && $0 <= winHi },
@@ -1026,7 +1056,18 @@ public enum SyncEstimator {
             while idx + chunkSize <= chunkKeys.count {
                 let tStart = chunkKeys[idx]
                 let tEnd = chunkKeys[idx + chunkSize - 1]
+                var hasSongBreak = false
                 if (tEnd - tStart) < 40.0 {
+                    for k in (idx + 1)..<(idx + chunkSize) {
+                        if (chunkKeys[k] - chunkKeys[k - 1]) > 2.5 {
+                            hasSongBreak = true
+                            break
+                        }
+                    }
+                } else {
+                    hasSongBreak = true
+                }
+                if !hasSongBreak {
                     while aPtr < arrivalTimes.count && arrivalTimes[aPtr] < tStart - 0.15 {
                         aPtr += 1
                     }
@@ -1036,7 +1077,7 @@ public enum SyncEstimator {
                         cnt += 1
                         p += 1
                     }
-                    if cnt >= 3 && cnt < 22 {
+                    if cnt < 22 {
                         consecutiveLowChunks += 1
                         if consecutiveLowChunks >= 4 {
                             blindTriggered = true
@@ -1130,7 +1171,6 @@ public enum SyncEstimator {
         if mode == .autoCenter && sortedArrivals.count >= 12 {
             // Identify isolated arrivals (nearest same-lane neighbor >= 220ms away — immune to periodic aliasing!)
             var isolatedByLane: [Int: [Bool]] = [:]
-            var totalIsolatedArrivals = 0
             for (lane, laneArrs) in arrivalsByLane {
                 var flags = [Bool](repeating: false, count: laneArrs.count)
                 for i in laneArrs.indices {
@@ -1138,7 +1178,6 @@ public enum SyncEstimator {
                     let nextGap = (i + 1 < laneArrs.count) ? (laneArrs[i + 1].arrivalTimeSec - laneArrs[i].arrivalTimeSec) : 10.0
                     if prevGap >= 0.220 && nextGap >= 0.220 {
                         flags[i] = true
-                        totalIsolatedArrivals += 1
                     }
                 }
                 isolatedByLane[lane] = flags
@@ -1146,8 +1185,19 @@ public enum SyncEstimator {
 
             let radiusMs = 22.0
             let stepMs = 5.0
-            let gridMin = pass1CenterMs - max(radiusMs, pass1WindowMs - radiusMs)
-            let gridMax = pass1CenterMs + max(radiusMs, pass1WindowMs - radiusMs)
+            // Search the full physically valid DJMAX timing domain `T_opt in [-110, +110]` (`raw = -(B0 + T_opt)`)
+            // so even extreme initial mismatches (e.g. T = -90 vs optimal +55 -> 145ms away!) always see the true peak,
+            // while still excluding physically impossible >±110ms wrong-lane shifts!
+            let gridMin: Double
+            let gridMax: Double
+            if let b0 = fallbackZeroBiasAtTimingZeroMs {
+                gridMin = min(pass1CenterMs - 90.0, -(b0 + 110.0))
+                gridMax = max(pass1CenterMs + 90.0, -(b0 - 110.0))
+            } else {
+                let halfSpan = max(radiusMs, pass1WindowMs - radiusMs)
+                gridMin = pass1CenterMs - halfSpan
+                gridMax = pass1CenterMs + halfSpan
+            }
             let numBins = max(1, Int(((gridMax - gridMin) / stepMs).rounded()) + 1)
             var binCounts = [Int](repeating: 0, count: numBins)
             var binIsoCounts = [Int](repeating: 0, count: numBins)
@@ -1156,7 +1206,7 @@ public enum SyncEstimator {
                 let presses = keyDownsByLane[lane] ?? []
                 guard !presses.isEmpty else { continue }
                 let isoFlags = isolatedByLane[lane] ?? []
-                let maxRangeSec = (pass1WindowMs + abs(pass1CenterMs) + radiusMs) / 1000.0 + 0.02
+                let maxRangeSec = (max(abs(gridMin), abs(gridMax)) + radiusMs) / 1000.0 + 0.02
                 var pStart = 0
                 var hitMarks = [Int](repeating: -1, count: numBins)
                 for (ai, arr) in laneArrs.enumerated() {
@@ -1197,17 +1247,27 @@ public enum SyncEstimator {
             if bestBin >= 0 && binCounts[bestBin] >= 10 {
                 let primaryCenter = gridMin + Double(bestBin) * stepMs
                 let primaryCount = binCounts[bestBin]
+                let primaryIsoCount = binIsoCounts[bestBin]
                 effectivePass1Center = primaryCenter
 
-                // Check for competing periodic phase shift >= 45ms away (unbroken periodic jack ambiguity)
+                // Check for competing periodic phase shift >= 45ms away (unbroken periodic jack ambiguity).
+                // Require genuinely MATCHED isolated arrivals (`primaryIsoCount`, never unmatched isolated decoys!)
+                // to clear a competing near-tied phase peak.
                 var secondCount = 0
+                var secondIsoCount = 0
                 for b in 0..<numBins {
                     let c = gridMin + Double(b) * stepMs
-                    if abs(c - primaryCenter) >= 45.0 && binCounts[b] > secondCount {
-                        secondCount = binCounts[b]
+                    if abs(c - primaryCenter) >= 45.0 {
+                        if binCounts[b] > secondCount {
+                            secondCount = binCounts[b]
+                        }
+                        if binCounts[b] >= Int(Double(primaryCount) * 0.85) && binIsoCounts[b] > secondIsoCount {
+                            secondIsoCount = binIsoCounts[b]
+                        }
                     }
                 }
-                if primaryCount >= 40 && totalIsolatedArrivals < 15 && secondCount >= Int(Double(primaryCount) * 0.92) {
+                let hasUniqueIsolatedSupport = (primaryIsoCount >= 15 && primaryIsoCount >= secondIsoCount + 10)
+                if primaryCount >= 40 && !hasUniqueIsolatedSupport && secondCount >= Int(Double(primaryCount) * 0.92) {
                     isPeriodicAmbiguityWarning = true
                 }
             }
@@ -1240,12 +1300,13 @@ public enum SyncEstimator {
 
         // Pair Vision FAST/SLOW labels causally using tight post-press latency (`-10..120ms`) and recency:
         // NEVER cherry-pick the most extreme `rawErrorMs` across separate beats (which creates a ~7-8ms selection bias
-        // on dense streams!); pick the most recent rendered hit (breaking ties only within a <=25ms simultaneous chord),
-        // and drop ambiguous sustained re-emissions when multiple non-chord beats fall inside the window.
+        // on dense streams!), and drop ANY ambiguous label (rising-edge OR sustained) when >= 2 non-chord beats (>25ms apart)
+        // fall inside the causal window (prevents 95-110ms delayed OCR frames from attaching an earlier beat's FAST/SLOW
+        // flash onto a subsequent MAX 100% note — independent qFast/qSlow ML remains 100% unbiased!).
         let sortedLabels = gameLabels.sorted(by: { $0.timestampSec < $1.timestampSec })
         for lbl in sortedLabels {
             var allInWindow: [(idx: Int, dtMs: Double)] = []
-            for idx in rawHits.indices where rawHits[idx].gameLabel == 0 {
+            for idx in rawHits.indices {
                 let dtMs = (lbl.timestampSec - rawHits[idx].pressTimeSec) * 1000.0
                 if dtMs >= -10.0 && dtMs <= 120.0 {
                     allInWindow.append((idx: idx, dtMs: dtMs))
@@ -1258,15 +1319,17 @@ public enum SyncEstimator {
             guard let mostRecent = pool.min(by: { $0.dtMs < $1.dtMs }) else { continue }
             let latestPressSec = rawHits[mostRecent.idx].pressTimeSec
 
-            // If this is a sustained (non-rising-edge) re-emission and an earlier non-chord beat (>25ms earlier)
-            // also fell in the causal window, skip rather than mis-attributing to the wrong beat.
+            // Drop ANY ambiguous label when an earlier non-chord beat (>25ms earlier) is also present in the causal window
             let hasEarlierNonChordBeat = pool.contains { rawHits[$0.idx].pressTimeSec < latestPressSec - 0.025 }
-            if !lbl.isRisingEdge && hasEarlierNonChordBeat {
+            if hasEarlierNonChordBeat {
                 continue
             }
 
-            // Simultaneous chord cluster (within 25ms of the most recent triggering hit)
-            let chordCluster = pool.filter { abs(rawHits[$0.idx].pressTimeSec - latestPressSec) <= 0.025 }
+            // Simultaneous chord cluster (within 25ms of the most recent triggering hit), targeting unlabeled hits only
+            let chordCluster = pool.filter {
+                rawHits[$0.idx].gameLabel == 0 && abs(rawHits[$0.idx].pressTimeSec - latestPressSec) <= 0.025
+            }
+            guard !chordCluster.isEmpty else { continue }
             let chosenIdx: Int
             if chordCluster.count == 1 {
                 chosenIdx = chordCluster[0].idx
@@ -1302,6 +1365,15 @@ public enum SyncEstimator {
             || (sortedArrivals.count >= 100 && arrivalMatchRatio < 0.50)
         let isSevereMatchFailure = (activeRawKeyCount >= 100 && matchRatio < 0.25)
             || (sortedArrivals.count >= 100 && activeRawKeyCount >= 100 && arrivalMatchRatio < 0.25)
+        let medianScrollSpeed: Double = {
+            guard !sortedArrivals.isEmpty else { return 0.0 }
+            let speeds = sortedArrivals.map(\.scrollSpeedPxPerSec).sorted()
+            return percentile(speeds, 0.5)
+        }()
+        let isHighSpeedLowFPSWarning: Bool = {
+            guard let fps = captureAverageFPS, fps > 1.0, medianScrollSpeed > 2400.0 else { return false }
+            return (fps * 270.0 / medianScrollSpeed) < 4.8
+        }()
 
         guard !hits.isEmpty else {
             return SyncAnalysisReport(
@@ -1342,9 +1414,14 @@ public enum SyncEstimator {
                 marginEarlyMs: 0,
                 marginLateMs: 0,
                 matchRatio: 0.0,
+                arrivalMatchRatio: 0.0,
                 isLowMatchRateWarning: isLowMatchRateWarning,
+                isSevereMatchFailure: isSevereMatchFailure,
                 isPeriodicAmbiguityWarning: isPeriodicAmbiguityWarning,
                 isChatterSensitiveWarning: false,
+                isBaselineUnverifiedWarning: false,
+                isBaselineEnvMismatchWarning: false,
+                isHighSpeedLowFPSWarning: isHighSpeedLowFPSWarning,
                 captureAverageFPS: captureAverageFPS,
                 outOfRangeHistogramCount: 0,
                 isBaselineCalibrationReliable: false,
@@ -1462,7 +1539,13 @@ public enum SyncEstimator {
             && interiorBoundaryHits >= 6
 
         let isLowCaptureFPS = (captureAverageFPS ?? 60.0) < 45.0
-        let hasWideStoredBaseline = baselineWasManualLock || ((baselineCIHalfWidthMs ?? 0.0) > 3.0)
+        // Fail-closed: any stored Step-2 B₀ lacking a verified CI (`baselineCIHalfWidthMs == nil`) or marked manual/legacy
+        // is treated as unverified so pre-upgrade / unverified baselines can NEVER report `.high` confidence!
+        let isUnverifiedStoredBaseline = (!biasLocked && fallbackZeroBiasAtTimingZeroMs != nil)
+            && (baselineWasManualLock || baselineIsUnverifiedLegacy || baselineCIHalfWidthMs == nil)
+        let isBaselineUnverifiedWarning = (mode == .autoCenter && isUnverifiedStoredBaseline)
+        let isBaselineEnvMismatchWarning = (mode == .autoCenter && !biasLocked && fallbackZeroBiasAtTimingZeroMs != nil && baselineEnvMismatch)
+        let hasWideStoredBaseline = isUnverifiedStoredBaseline || baselineEnvMismatch || ((baselineCIHalfWidthMs ?? 99.0) > 3.0)
         let hasStrongZeroBias =
             (biasLocked && isBaselineCalibrationReliable)
             || (!biasLocked && fallbackZeroBiasAtTimingZeroMs != nil && !hasWideStoredBaseline)
@@ -1473,7 +1556,7 @@ public enum SyncEstimator {
             }
             if mode == .calibrateBaseline {
                 if isBaselineCalibrationReliable {
-                    return (isLowDetectionWarning || isLowMatchRateWarning || isLowCaptureFPS) ? .medium : .high
+                    return (isLowDetectionWarning || isLowMatchRateWarning || isLowCaptureFPS || isHighSpeedLowFPSWarning) ? .medium : .high
                 } else if biasLocked && labeledHits.count >= 6 && mlCI <= 6.0 {
                     return .medium
                 }
@@ -1486,6 +1569,7 @@ public enum SyncEstimator {
                 || isLowMatchRateWarning
                 || isChatterSensitiveWarning
                 || isLowCaptureFPS
+                || isHighSpeedLowFPSWarning
                 || hasWideStoredBaseline
             if hits.count >= 120 && robustJitter <= 22.0 && hasStrongZeroBias {
                 return hasAdvisoryDegrade ? .medium : .high
@@ -1504,9 +1588,10 @@ public enum SyncEstimator {
                 return "노트 감지율이 매우 낮습니다(감지 \(sortedArrivals.count)개 / 키 입력 \(totalKeyPresses)회). FADE IN 이펙터를 끄고 기어 위치와 노트 스킨을 확인한 뒤 다시 측정해 주세요."
             }
             if isSevereMatchFailure {
+                let worstRatioPct = min(matchRatio, arrivalMatchRatio) * 100.0
                 return String(
-                    format: "실제 매칭률이 매우 낮습니다(매칭 %d개 · %.0f%%). 기어 위치·레인 키 설정·초기 판정 숫자가 크게 어긋났을 수 있으니 확인 후 다시 측정해 주세요.",
-                    hits.count, matchRatio * 100.0
+                    format: "실제 매칭률이 매우 낮습니다(매칭 %d개 · 입력 %.0f%% / 감지 %.0f%% · 최저 %.0f%%). 기어 위치·레인 키 설정·초기 판정 숫자가 크게 어긋났을 수 있으니 확인 후 다시 측정해 주세요.",
+                    hits.count, matchRatio * 100.0, arrivalMatchRatio * 100.0, worstRatioPct
                 )
             }
             if mode == .calibrateBaseline {
@@ -1590,9 +1675,14 @@ public enum SyncEstimator {
             marginEarlyMs: rateRec.marginEarlyMs,
             marginLateMs: rateRec.marginLateMs,
             matchRatio: matchRatio,
+            arrivalMatchRatio: arrivalMatchRatio,
             isLowMatchRateWarning: isLowMatchRateWarning,
+            isSevereMatchFailure: isSevereMatchFailure,
             isPeriodicAmbiguityWarning: isPeriodicAmbiguityWarning,
             isChatterSensitiveWarning: isChatterSensitiveWarning,
+            isBaselineUnverifiedWarning: isBaselineUnverifiedWarning,
+            isBaselineEnvMismatchWarning: isBaselineEnvMismatchWarning,
+            isHighSpeedLowFPSWarning: isHighSpeedLowFPSWarning,
             captureAverageFPS: captureAverageFPS,
             outOfRangeHistogramCount: outOfRangeCount,
             isBaselineCalibrationReliable: isBaselineCalibrationReliable,

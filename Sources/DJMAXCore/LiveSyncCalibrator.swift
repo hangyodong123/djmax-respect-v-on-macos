@@ -932,7 +932,9 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         currentInGameTiming: Int,
         fallbackZeroBiasAtTimingZeroMs: Double? = nil,
         baselineCIHalfWidthMs: Double? = nil,
-        baselineWasManualLock: Bool = false
+        baselineWasManualLock: Bool = false,
+        baselineIsUnverifiedLegacy: Bool = false,
+        baselineEnvMismatch: Bool = false
     ) async -> SyncAnalysisReport {
         stopTelemetryTimer()
         let activeStream: SCStream? = stateLock.withLock {
@@ -984,7 +986,9 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             expectedLaneCount: laneCount,
             captureAverageFPS: avgFPS,
             baselineCIHalfWidthMs: baselineCIHalfWidthMs,
-            baselineWasManualLock: baselineWasManualLock
+            baselineWasManualLock: baselineWasManualLock,
+            baselineIsUnverifiedLegacy: baselineIsUnverifiedLegacy,
+            baselineEnvMismatch: baselineEnvMismatch
         )
     }
 

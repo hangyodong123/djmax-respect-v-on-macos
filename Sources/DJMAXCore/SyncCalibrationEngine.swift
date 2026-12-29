@@ -962,17 +962,72 @@ public enum SyncEstimator {
         rawKeyDownTimes.sort()
 
         // 1.5. Filter fake long-note body arrivals while the same lane key is already physically held down
-        //      (inspired by DmJudge `Matcher.held_since`): compare physical holds against `expectedPressSec`
-        //      (visual arrival shifted by `pass1CenterMs` into the key clock!) with a 20ms release margin
-        //      so high positive timings (+85) still catch fake bodies AND negative timings (-40) never drop
-        //      real tap notes immediately following a long-note release!
+        //      (inspired by DmJudge `Matcher.held_since`): first estimate a preliminary coarse global offset
+        //      in `.autoCenter` over the valid DJMAX timing domain (`T_opt in [-110, +110]`) so large initial
+        //      mismatches (e.g. T = -90 vs optimal +55 -> 145ms away!) align holds to the true note heads and
+        //      NEVER classify real 200ms tap notes as fake long-note bodies!
+        let holdAlignCenterMs: Double = {
+            guard mode == .autoCenter && sortedRawArrivals.count >= 12 else { return pass1CenterMs }
+            let radiusMs = 22.0
+            let stepMs = 5.0
+            let gridMin: Double
+            let gridMax: Double
+            if let b0 = fallbackZeroBiasAtTimingZeroMs {
+                gridMin = min(pass1CenterMs - 90.0, -(b0 + 110.0))
+                gridMax = max(pass1CenterMs + 90.0, -(b0 - 110.0))
+            } else {
+                let halfSpan = max(radiusMs, pass1WindowMs - radiusMs)
+                gridMin = pass1CenterMs - halfSpan
+                gridMax = pass1CenterMs + halfSpan
+            }
+            let numBins = max(1, Int(((gridMax - gridMin) / stepMs).rounded()) + 1)
+            var binCounts = [Int](repeating: 0, count: numBins)
+            let maxRangeSec = (max(abs(gridMin), abs(gridMax)) + radiusMs) / 1000.0 + 0.02
+            for (lane, laneArrs) in rawArrivalTimesByLane {
+                let presses = keyDownsByLane[lane] ?? []
+                guard !presses.isEmpty else { continue }
+                var pStart = 0
+                var hitMarks = [Int](repeating: -1, count: numBins)
+                for (ai, arrT) in laneArrs.enumerated() {
+                    while pStart < presses.count && presses[pStart] < arrT - maxRangeSec {
+                        pStart += 1
+                    }
+                    var pi = pStart
+                    while pi < presses.count && presses[pi] <= arrT + maxRangeSec {
+                        let diffMs = (presses[pi] - arrT) * 1000.0
+                        let loBin = max(0, Int(ceil((diffMs - radiusMs - gridMin) / stepMs)))
+                        let hiBin = min(numBins - 1, Int(floor((diffMs + radiusMs - gridMin) / stepMs)))
+                        if loBin <= hiBin {
+                            for b in loBin...hiBin where hitMarks[b] != ai {
+                                hitMarks[b] = ai
+                                binCounts[b] += 1
+                            }
+                        }
+                        pi += 1
+                    }
+                }
+            }
+            var bestBin = -1
+            var bestScore = -1.0
+            for b in 0..<numBins where binCounts[b] > 0 {
+                let center = gridMin + Double(b) * stepMs
+                let score = Double(binCounts[b]) - abs(center - pass1CenterMs) * 1e-4
+                if score > bestScore {
+                    bestScore = score
+                    bestBin = b
+                }
+            }
+            guard bestBin >= 0 && binCounts[bestBin] >= 10 else { return pass1CenterMs }
+            return gridMin + Double(bestBin) * stepMs
+        }()
+
         let holdPreSec = 0.120
         let holdReleaseMarginSec = 0.020
         var heldBodyDrops = 0
         var sortedArrivals: [NoteArrivalEvent] = []
         sortedArrivals.reserveCapacity(sortedRawArrivals.count)
         for a in sortedRawArrivals {
-            let expectedPressSec = a.arrivalTimeSec + pass1CenterMs / 1000.0
+            let expectedPressSec = a.arrivalTimeSec + holdAlignCenterMs / 1000.0
             let holds = holdIntervalsByLane[a.lane] ?? []
             let laneSwitchDowns = keyDownsWithSwitchByLane[a.lane] ?? []
             let isHeldBody = holds.contains { hold in
@@ -980,10 +1035,10 @@ public enum SyncEstimator {
                     return false
                 }
                 let startDiffMs = (hold.start - a.arrivalTimeSec) * 1000.0
-                guard abs(startDiffMs - pass1CenterMs) > pass1WindowMs else { return false }
+                guard abs(startDiffMs - holdAlignCenterMs) > pass1WindowMs else { return false }
                 let hasOtherSwitchFreshPress = laneSwitchDowns.contains { kd in
                     kd.switchKey != hold.switchKey
-                        && abs((kd.t - a.arrivalTimeSec) * 1000.0 - pass1CenterMs) <= pass1WindowMs
+                        && abs((kd.t - a.arrivalTimeSec) * 1000.0 - holdAlignCenterMs) <= pass1WindowMs
                 }
                 return !hasOtherSwitchFreshPress
             }
@@ -1267,7 +1322,11 @@ public enum SyncEstimator {
                     }
                 }
                 let hasUniqueIsolatedSupport = (primaryIsoCount >= 15 && primaryIsoCount >= secondIsoCount + 10)
-                if primaryCount >= 40 && !hasUniqueIsolatedSupport && secondCount >= Int(Double(primaryCount) * 0.92) {
+                let minEventCount = min(sortedArrivals.count, rawKeyDownTimes.count)
+                let hasUnexplainedEdgeEvents = minEventCount >= 40 && Double(primaryCount) < Double(minEventCount) * 0.98
+                if primaryCount >= 40 && !hasUniqueIsolatedSupport
+                    && (secondCount >= Int(Double(primaryCount) * 0.92)
+                        || (hasUnexplainedEdgeEvents && secondCount >= Int(Double(primaryCount) * 0.85))) {
                     isPeriodicAmbiguityWarning = true
                 }
             }
@@ -1299,11 +1358,12 @@ public enum SyncEstimator {
         }
 
         // Pair Vision FAST/SLOW labels causally using tight post-press latency (`-10..120ms`) and recency:
-        // NEVER cherry-pick the most extreme `rawErrorMs` across separate beats (which creates a ~7-8ms selection bias
-        // on dense streams!), and drop ANY ambiguous label (rising-edge OR sustained) when >= 2 non-chord beats (>25ms apart)
-        // fall inside the causal window (prevents 95-110ms delayed OCR frames from attaching an earlier beat's FAST/SLOW
-        // flash onto a subsequent MAX 100% note — independent qFast/qSlow ML remains 100% unbiased!).
+        // NEVER cherry-pick the most extreme `rawErrorMs` across separate beats, and drop ANY ambiguous label
+        // whenever ANY physical keyDown (matched OR visually missed!) occurred in `[lbl - 165ms .. latestPress - 25ms]`.
+        // This prevents missed first notes AND 121-140ms delayed OCR frames from attaching an earlier beat's
+        // FAST/SLOW flash onto a subsequent normal MAX 100% note! (Independent qFast/qSlow ML remains unbiased.)
         let sortedLabels = gameLabels.sorted(by: { $0.timestampSec < $1.timestampSec })
+        let ocrAmbiguityLookbackSec = 0.165
         for lbl in sortedLabels {
             var allInWindow: [(idx: Int, dtMs: Double)] = []
             for idx in rawHits.indices {
@@ -1319,8 +1379,13 @@ public enum SyncEstimator {
             guard let mostRecent = pool.min(by: { $0.dtMs < $1.dtMs }) else { continue }
             let latestPressSec = rawHits[mostRecent.idx].pressTimeSec
 
-            // Drop ANY ambiguous label when an earlier non-chord beat (>25ms earlier) is also present in the causal window
-            let hasEarlierNonChordBeat = pool.contains { rawHits[$0.idx].pressTimeSec < latestPressSec - 0.025 }
+            // Drop ANY ambiguous label when an earlier non-chord physical key press (even if its visual note was
+            // dropped or occurred 121..165ms earlier!) falls inside the extended causal lookback window.
+            let lookbackStart = lbl.timestampSec - ocrAmbiguityLookbackSec
+            let chordCutoff = latestPressSec - 0.025
+            let hasEarlierNonChordBeat = rawKeyDownTimes.contains {
+                $0 >= lookbackStart && $0 < chordCutoff
+            }
             if hasEarlierNonChordBeat {
                 continue
             }
@@ -1361,10 +1426,10 @@ public enum SyncEstimator {
         let matchDenom = activeExpectedTapPresses >= 40 ? activeExpectedTapPresses : activeRawKeyCount
         let matchRatio: Double = matchDenom > 0 ? min(1.0, Double(hits.count) / Double(matchDenom)) : 0.0
         let arrivalMatchRatio: Double = sortedArrivals.count > 0 ? min(1.0, Double(hits.count) / Double(sortedArrivals.count)) : 0.0
-        let isLowMatchRateWarning = (activeRawKeyCount >= 100 && matchRatio < 0.50)
+        let isLowMatchRateWarning = (activeRawKeyCount >= 80 && matchRatio < 0.50)
             || (sortedArrivals.count >= 100 && arrivalMatchRatio < 0.50)
-        let isSevereMatchFailure = (activeRawKeyCount >= 100 && matchRatio < 0.25)
-            || (sortedArrivals.count >= 100 && activeRawKeyCount >= 100 && arrivalMatchRatio < 0.25)
+        let isSevereMatchFailure = (activeRawKeyCount >= 80 && matchRatio < 0.25)
+            || (sortedArrivals.count >= 100 && arrivalMatchRatio < 0.25)
         let medianScrollSpeed: Double = {
             guard !sortedArrivals.isEmpty else { return 0.0 }
             let speeds = sortedArrivals.map(\.scrollSpeedPxPerSec).sorted()

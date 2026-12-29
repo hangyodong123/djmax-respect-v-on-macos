@@ -388,6 +388,7 @@ public struct BottleManager {
             engineTrack: effectiveConfig.engineTrack.rawValue,
             audioPeriodFrames: effectiveConfig.latencyPreset.audioPeriodFrames,
             lockSampleRate48k: effectiveConfig.lockSampleRate48k,
+            launcherManagesHotplugAudio: launcherManagesHotplugAudio,
             showMetalHUD: effectiveConfig.showMetalHUD,
             hardwareBGADecoding: effectiveConfig.hardwareBGADecoding,
             targetRefreshRate: effectiveConfig.targetRefreshRate,
@@ -522,6 +523,7 @@ public struct BottleManager {
         let engineTrack: String
         let audioPeriodFrames: UInt32
         let lockSampleRate48k: Bool?
+        let launcherManagesHotplugAudio: Bool?
         let showMetalHUD: Bool
         let hardwareBGADecoding: Bool
         let targetRefreshRate: Int
@@ -533,6 +535,7 @@ public struct BottleManager {
             engineTrack: String,
             audioPeriodFrames: UInt32,
             lockSampleRate48k: Bool? = nil,
+            launcherManagesHotplugAudio: Bool? = nil,
             showMetalHUD: Bool,
             hardwareBGADecoding: Bool,
             targetRefreshRate: Int,
@@ -543,6 +546,7 @@ public struct BottleManager {
             self.engineTrack = engineTrack
             self.audioPeriodFrames = audioPeriodFrames
             self.lockSampleRate48k = lockSampleRate48k
+            self.launcherManagesHotplugAudio = launcherManagesHotplugAudio
             self.showMetalHUD = showMetalHUD
             self.hardwareBGADecoding = hardwareBGADecoding
             self.targetRefreshRate = targetRefreshRate

@@ -2600,4 +2600,238 @@ struct DJMAXCoreTests {
         #expect(BottleManager.shouldRestartExistingSteam(previousStamp: stampLockOn, desiredStamp: stampLockOff, isSilentBackgroundSteam: false) == true)
         #expect(BottleManager.shouldRestartExistingSteam(previousStamp: stampLockOn, desiredStamp: stampLockOn, isSilentBackgroundSteam: false) == false)
     }
+
+    @Test("Round 3 regression suite: missed-note & 121ms OCR ambiguity, 80-99 arrival match failure, unverified profile badge, legacy v1 forced-buffer guard, T=-90 200ms hold pre-alignment, periodic edge-cut ambiguity, and hotplug SteamEnvStamp")
+    func testRound3ReviewRegressionSuite() async throws {
+        // 1.1: Missed first visual notes (10 and 60 missing at 95ms lag) and 121ms / 95..140ms delayed OCR
+        //      MUST drop ambiguous FAST flashes using raw physical keyDowns and NEVER auto-save a shifted B0!
+        for (delayMs, missingCount) in [(65, 0), (95, 10), (95, 60), (121, 0), (0, 0)] {
+            var arr: [NoteArrivalEvent] = []
+            var keys: [LaneKeyPressEvent] = []
+            var labels: [GameJudgmentLabelEvent] = []
+            for i in 0..<120 {
+                let t = 1.0 + Double(i)
+                let j = Double(i % 11 - 5)
+                let lane = (i % 2) * 2
+                let fast = i % 4 < 2
+                let e1 = fast ? (-47.0 + j) : (47.0 + j)
+                let e2 = fast ? (-32.0 + j) : (32.0 + j)
+                let p1 = t + (e1 - 35.0) / 1000.0
+                if !(fast && ((i / 4) * 2 + i % 2) < missingCount) {
+                    arr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: t, scrollSpeedPxPerSec: 1200, observations: 9, fitResidualPx: 0.2))
+                }
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: p1, isDown: true, keyCode: UInt16(lane + 1)))
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: p1 + 0.04, isDown: false, keyCode: UInt16(lane + 1)))
+                let lag = delayMs == 0 ? 95 + (i * 17) % 46 : (fast ? delayMs : 95)
+                labels.append(GameJudgmentLabelEvent(timestampSec: p1 + Double(lag) / 1000.0, isFast: fast, isRisingEdge: true))
+                let a2 = t + (fast ? 0.0625 : 0.25)
+                let p2 = a2 + (e2 - 35.0) / 1000.0
+                arr.append(NoteArrivalEvent(lane: lane + 1, arrivalTimeSec: a2, scrollSpeedPxPerSec: 1200, observations: 9, fitResidualPx: 0.2))
+                keys.append(LaneKeyPressEvent(lane: lane + 1, timestampSec: p2, isDown: true, keyCode: UInt16(lane + 2)))
+                keys.append(LaneKeyPressEvent(lane: lane + 1, timestampSec: p2 + 0.04, isDown: false, keyCode: UInt16(lane + 2)))
+            }
+            let r = SyncEstimator.analyze(
+                arrivals: arr,
+                keyEvents: keys,
+                gameLabels: labels,
+                mode: .calibrateBaseline,
+                currentInGameTiming: 20,
+                expectedLaneCount: 4
+            )
+            if delayMs == 65 && missingCount == 0 {
+                #expect(r.isBaselineCalibrationReliable == true)
+                #expect(abs(r.captureZeroBiasAtTimingZeroMs - 15.0) < 1.5)
+            } else {
+                #expect(r.matchedFastLabelHits == 0)
+                #expect(r.isBaselineCalibrationReliable == false)
+            }
+        }
+
+        // 1.3: DeviceSyncProfile.isBaselineVerified == false preserves unverified warning badge on reload
+        let unverifiedProfile = DeviceSyncProfile(
+            audioDeviceName: "DAC",
+            audioDeviceUID: "UID-A",
+            audioBackend: AudioBackendMode.macCoreASIO.rawValue,
+            latencyModelVersion: 2,
+            displayName: "Screen",
+            displayRefreshHz: 120,
+            measuredAudioLatencyMs: 19.29,
+            judgmentTiming: 7,
+            isBaselineVerified: false
+        )
+        let recUnverified = SyncProfileStore.resolveRecommendation(
+            profiles: [unverifiedProfile],
+            audioDeviceName: "DAC",
+            audioDeviceUID: "UID-A",
+            audioBackend: .macCoreASIO,
+            currentAudioLatencyMs: 19.29,
+            displayName: "Screen",
+            displayRefreshHz: 120
+        )
+        #expect(recUnverified.summaryBadgeText.contains("임시"))
+        #expect(recUnverified.summaryBadgeText.contains("재교정"))
+
+        // 1.4: 80..99 inputs matched out of 400..495 arrivals (20% arrival match rate) MUST set isSevereMatchFailure == true!
+        for n in [80, 95, 99] {
+            var arr: [NoteArrivalEvent] = []
+            var keys: [LaneKeyPressEvent] = []
+            for i in 0..<n {
+                let t = 1.0 + Double(i) * 0.4
+                let lane = i % 4
+                arr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: t, scrollSpeedPxPerSec: 1200, observations: 9, fitResidualPx: 0.2))
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: t - 0.021, isDown: true, keyCode: UInt16(lane + 1)))
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: t + 0.019, isDown: false, keyCode: UInt16(lane + 1)))
+                for e in 0..<4 {
+                    let off = 1 + e % 3
+                    arr.append(NoteArrivalEvent(lane: (lane + off) % 4, arrivalTimeSec: t + Double(e / 3) * 0.1, scrollSpeedPxPerSec: 1200, observations: 9, fitResidualPx: 0.2))
+                }
+            }
+            let r = SyncEstimator.analyze(
+                arrivals: arr,
+                keyEvents: keys,
+                mode: .autoCenter,
+                currentInGameTiming: 0,
+                fallbackZeroBiasAtTimingZeroMs: 15.0,
+                expectedLaneCount: 4,
+                baselineCIHalfWidthMs: 1.0
+            )
+            #expect(r.isSevereMatchFailure == true)
+            #expect(r.confidence == .low)
+        }
+
+        // 2.1: Legacy v1 profile (req 64, actual forced 256) with useObservedBuffer:true or observedBufferDivergesFromRequested
+        //      MUST NOT return false .exactSaved(+22); must mark temporary conversion (displayMatched == false)!
+        let forced256 = AudioDeviceTelemetry(
+            deviceID: 1,
+            deviceUID: "A",
+            deviceName: "DAC",
+            transportType: "USB",
+            isBluetooth: false,
+            sampleRateHz: 48_000.0,
+            bufferFrameSize: 256,
+            minBufferFrameSize: 16,
+            maxBufferFrameSize: 4096,
+            deviceLatencyFrames: 60,
+            streamLatencyFrames: 690,
+            safetyOffsetFrames: 48
+        )
+        let v1Profile = DeviceSyncProfile(
+            audioDeviceName: "DAC",
+            displayName: "Screen",
+            displayRefreshHz: 120,
+            measuredAudioLatencyMs: SyncProfileStore.legacyAudioLatencyMs(telemetry: forced256, targetBufferFrames: 64, useObservedBuffer: false),
+            judgmentTiming: 22
+        )
+        let recV1Forced = SyncProfileStore.resolveRecommendation(
+            profiles: [v1Profile],
+            audioDeviceName: "DAC",
+            audioDeviceUID: "A",
+            audioBackend: .macCoreASIO,
+            currentAudioLatencyMs: SyncProfileStore.effectiveAudioLatencyMs(telemetry: forced256, targetBufferFrames: 64, useObservedBuffer: true),
+            currentLegacyAudioLatencyMs: SyncProfileStore.legacyAudioLatencyMs(telemetry: forced256, targetBufferFrames: 64, useObservedBuffer: true),
+            observedBufferDivergesFromRequested: true,
+            displayName: "Screen",
+            displayRefreshHz: 120
+        )
+        if case .convertedFromReference(let timing, _, _, _, let displayMatched) = recV1Forced {
+            #expect(timing == 18)
+            #expect(displayMatched == false)
+        } else {
+            Issue.record("Expected legacy v1 profile under forced 256-frame buffer to return temporary conversion, not exactSaved")
+        }
+
+        // 2.2: LiveSyncCalibrator stale generation guard — stopAndAnalyze/cancel with wrong expectedGeneration must be a no-op!
+        let cal = LiveSyncCalibrator()
+        let curGen = cal.currentSessionGeneration
+        await cal.cancel(expectedGeneration: curGen &+ 99)
+        #expect(cal.currentSessionGeneration == curGen)
+        let staleReport = await cal.stopAndAnalyze(currentInGameTiming: 0, expectedGeneration: curGen &+ 99)
+        #expect(cal.currentSessionGeneration == curGen)
+        #expect(staleReport.matchedNotes == 0)
+
+        // 3.1A: T = -90 with 200ms/320ms tap holds (true optimal +55, raw = -70ms, 145ms away from T=-90):
+        //       held_since pre-alignment MUST preserve all 200/200 clean tap heads and recover +55!
+        for holdSec in [0.04, 0.20, 0.32] {
+            var arr: [NoteArrivalEvent] = []
+            var keys: [LaneKeyPressEvent] = []
+            for i in 0..<200 {
+                let t = 1.0 + Double(i) * 0.4
+                let lane = i % 4
+                let rawMs = -70.0 + Double(i % 5 - 2)
+                let p = t + rawMs / 1000.0
+                arr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: t, scrollSpeedPxPerSec: 1200, observations: 9, fitResidualPx: 0.2))
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: p, isDown: true, keyCode: UInt16(lane + 1)))
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: p + holdSec, isDown: false, keyCode: UInt16(lane + 1)))
+            }
+            let r = SyncEstimator.analyze(
+                arrivals: arr,
+                keyEvents: keys,
+                mode: .autoCenter,
+                currentInGameTiming: -90,
+                fallbackZeroBiasAtTimingZeroMs: 15.0,
+                expectedLaneCount: 4,
+                baselineCIHalfWidthMs: 1.0
+            )
+            #expect(r.heldBodyDrops == 0)
+            #expect(r.matchedNotes == 200)
+            #expect(r.recommendedInGameTiming == 55)
+            #expect(r.confidence == .high)
+        }
+
+        // 3.1B: Periodic 6-note 100ms jacks with 75/100 groups missing first key & last arrival MUST flag periodic ambiguity (.low)
+        var cutArr: [NoteArrivalEvent] = []
+        var cutKeys: [LaneKeyPressEvent] = []
+        for i in 0..<100 {
+            for j in 0..<6 {
+                let t = 1.0 + Double(i) * 1.5 + Double(j) * 0.1
+                let rawMs = -70.0 + Double(i % 5 - 2)
+                let lane = i % 4
+                if !(i < 75 && j == 5) {
+                    cutArr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: t, scrollSpeedPxPerSec: 1200, observations: 9, fitResidualPx: 0.2))
+                }
+                if !(i < 75 && j == 0) {
+                    cutKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: t + rawMs / 1000.0, isDown: true, keyCode: UInt16(lane + 1)))
+                    cutKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: t + rawMs / 1000.0 + 0.04, isDown: false, keyCode: UInt16(lane + 1)))
+                }
+            }
+        }
+        let cutRep = SyncEstimator.analyze(
+            arrivals: cutArr,
+            keyEvents: cutKeys,
+            mode: .autoCenter,
+            currentInGameTiming: 0,
+            fallbackZeroBiasAtTimingZeroMs: 15.0,
+            expectedLaneCount: 4,
+            baselineCIHalfWidthMs: 1.0
+        )
+        #expect(cutRep.isPeriodicAmbiguityWarning == true)
+        #expect(cutRep.confidence == .low)
+
+        // 3.3: SteamEnvStamp distinguishes launcherManagesHotplugAudio flag (GUI vs CLI Steam reuse)
+        let stampGUI = BottleManager.SteamEnvStamp(
+            engineTrack: "djmaxPatched",
+            audioPeriodFrames: 64,
+            lockSampleRate48k: true,
+            launcherManagesHotplugAudio: true,
+            showMetalHUD: false,
+            hardwareBGADecoding: true,
+            targetRefreshRate: 0,
+            forceSDR: true,
+            dllOverrides: "",
+            rawKeyFastpath: "1"
+        )
+        let stampCLI = BottleManager.SteamEnvStamp(
+            engineTrack: "djmaxPatched",
+            audioPeriodFrames: 64,
+            lockSampleRate48k: true,
+            launcherManagesHotplugAudio: false,
+            showMetalHUD: false,
+            hardwareBGADecoding: true,
+            targetRefreshRate: 0,
+            forceSDR: true,
+            dllOverrides: "",
+            rawKeyFastpath: "1"
+        )
+        #expect(BottleManager.shouldRestartExistingSteam(previousStamp: stampGUI, desiredStamp: stampCLI, isSilentBackgroundSteam: false) == true)
+    }
 }

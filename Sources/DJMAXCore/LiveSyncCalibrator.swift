@@ -635,7 +635,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         var images: [CGImage] = [first.image]
         if count > 1 {
             for _ in 1..<count {
-                try? await Task.sleep(nanoseconds: 70_000_000) // ~70ms between frames (~0.28s total burst)
+                try? await Task.sleep(nanoseconds: 100_000_000) // ~100ms between frames (~0.40s total burst)
                 if let next = try? await captureGameSnapshot() {
                     images.append(next.image)
                 }
@@ -670,6 +670,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var isGameFocused = true
     private var isKeySessionActive = false
     private var focusObserver: NSObjectProtocol?
+    private var focusObserverGeneration: UInt64 = 0
     private var keyCodeToLane: [UInt16: Int] = [:]
     private var openDownKeyCodes: Set<UInt16> = []
     private var recordedKeyDownCount = 0
@@ -708,6 +709,11 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     /// Window size `(width, height)` observed when live capture started.
     public var capturedWindowSize: (width: Int, height: Int)? {
         stateLock.withLock { lastWindowSize }
+    }
+
+    /// Monotonic session generation identifier used to guard against stale async cancel/stop calls.
+    public var currentSessionGeneration: UInt64 {
+        stateLock.withLock { sessionGeneration }
     }
 
     deinit {
@@ -905,28 +911,39 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     }
 
     /// Immediately cancels any in-flight or active capture session without running analysis.
-    public func cancel() async {
-        stopTelemetryTimer()
-        let activeStream: SCStream? = stateLock.withLock {
+    /// If `expectedGeneration` is provided, only cancels when that exact session generation is still active.
+    public func cancel(expectedGeneration: UInt64? = nil) async {
+        let cancelResult: (shouldCancel: Bool, stream: SCStream?, timer: DispatchSourceTimer?) = stateLock.withLock {
+            if let expected = expectedGeneration, self.sessionGeneration != expected {
+                return (false, nil, nil)
+            }
             self.sessionGeneration &+= 1
             self.isRunningSession = false
             self.onTelemetry = nil
             self.onStreamError = nil
             let s = self.stream
             self.stream = nil
-            return s
+            let t = self.telemetryTimer
+            self.telemetryTimer = nil
+            return (true, s, t)
         }
+        guard cancelResult.shouldCancel else { return }
+        cancelResult.timer?.cancel()
         keyLock.withLock {
-            self.isKeySessionActive = false
+            if expectedGeneration == nil || self.eventTapGeneration == expectedGeneration {
+                self.isKeySessionActive = false
+            }
         }
-        stopKeyEventTap()
-        await stopFocusObserver()
-        if let activeStream {
+        stopKeyEventTap(expectedGeneration: expectedGeneration)
+        await stopFocusObserver(expectedGeneration: expectedGeneration)
+        if let activeStream = cancelResult.stream {
             try? await activeStream.stopCapture()
         }
     }
 
     /// Stops live capture cleanly and returns the full precision `SyncAnalysisReport`.
+    /// If `expectedGeneration` is provided and no longer matches the active session, returns an empty report
+    /// without disturbing the newly started capture session!
     public func stopAndAnalyze(
         mode: SyncSessionMode = .autoCenter,
         currentInGameTiming: Int,
@@ -934,23 +951,41 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         baselineCIHalfWidthMs: Double? = nil,
         baselineWasManualLock: Bool = false,
         baselineIsUnverifiedLegacy: Bool = false,
-        baselineEnvMismatch: Bool = false
+        baselineEnvMismatch: Bool = false,
+        expectedGeneration: UInt64? = nil
     ) async -> SyncAnalysisReport {
-        stopTelemetryTimer()
-        let activeStream: SCStream? = stateLock.withLock {
+        let stopResult: (shouldProceed: Bool, stream: SCStream?, timer: DispatchSourceTimer?) = stateLock.withLock {
+            if let expected = expectedGeneration, self.sessionGeneration != expected {
+                return (false, nil, nil)
+            }
             self.sessionGeneration &+= 1
             self.isRunningSession = false
             self.onTelemetry = nil
             self.onStreamError = nil
             let s = self.stream
             self.stream = nil
-            return s
+            let t = self.telemetryTimer
+            self.telemetryTimer = nil
+            return (true, s, t)
         }
+        guard stopResult.shouldProceed else {
+            return SyncEstimator.analyze(
+                arrivals: [],
+                keyEvents: [],
+                mode: mode,
+                currentInGameTiming: currentInGameTiming,
+                fallbackZeroBiasAtTimingZeroMs: fallbackZeroBiasAtTimingZeroMs
+            )
+        }
+        stopResult.timer?.cancel()
+        let activeStream = stopResult.stream
         keyLock.withLock {
-            self.isKeySessionActive = false
+            if expectedGeneration == nil || self.eventTapGeneration == expectedGeneration {
+                self.isKeySessionActive = false
+            }
         }
-        stopKeyEventTap()
-        await stopFocusObserver()
+        stopKeyEventTap(expectedGeneration: expectedGeneration)
+        await stopFocusObserver(expectedGeneration: expectedGeneration)
 
         if let activeStream {
             try? await activeStream.stopCapture()
@@ -996,6 +1031,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private func startFocusObserver(targetPID: pid_t, generation: UInt64) {
         guard isGenerationCurrent(generation) else { return }
         stopFocusObserver()
+        focusObserverGeneration = generation
         if targetPID > 0 {
             focusObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didActivateApplicationNotification,
@@ -1022,7 +1058,10 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     }
 
     @MainActor
-    private func stopFocusObserver() {
+    private func stopFocusObserver(expectedGeneration: UInt64? = nil) {
+        if let expected = expectedGeneration, focusObserverGeneration != expected {
+            return
+        }
         if let obs = focusObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             focusObserver = nil

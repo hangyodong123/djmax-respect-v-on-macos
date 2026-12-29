@@ -171,15 +171,6 @@ static OSStatus maccoreasio_render_cb(
                 atomic_store_explicit(&ctx->smaller_cb_streak, 0U, memory_order_relaxed);
                 atomic_store_explicit(&ctx->observed_cb_frames, inNumberFrames, memory_order_relaxed);
                 atomic_store_explicit(&ctx->actual_hw_frames, inNumberFrames, memory_order_relaxed);
-                uint32_t fixed = atomic_load_explicit(&ctx->device_fixed_latency_frames, memory_order_relaxed);
-                uint32_t base_q = (ctx->period_frames < 64U) ? 64U : ctx->period_frames;
-                uint32_t eff_q = compute_effective_queue_target(ctx, base_q);
-                uint32_t new_lat = fixed + inNumberFrames + eff_q;
-                uint32_t old_lat = atomic_load_explicit(&ctx->hw_latency_frames, memory_order_relaxed);
-                if (new_lat != old_lat) {
-                    atomic_store_explicit(&ctx->hw_latency_frames, new_lat, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&ctx->latency_epoch, 1U, memory_order_release);
-                }
             }
         } else {
             atomic_store_explicit(&ctx->smaller_cb_streak, 0U, memory_order_relaxed);
@@ -195,6 +186,20 @@ static OSStatus maccoreasio_render_cb(
     uint32_t r = atomic_load_explicit(&ctx->read_pos, memory_order_relaxed);
     uint32_t w = atomic_load_explicit(&ctx->write_pos, memory_order_acquire);
     uint32_t avail = w - r;
+
+    /* Sync reported output latency once the ring drains after a callback shrink (e.g. 4096 -> 64) so
+       `hw_latency_frames` never under-reports while thousands of prefilled frames are still in the ring! */
+    uint32_t cur_obs = atomic_load_explicit(&ctx->observed_cb_frames, memory_order_relaxed);
+    uint32_t fixed_lat = atomic_load_explicit(&ctx->device_fixed_latency_frames, memory_order_relaxed);
+    uint32_t base_q_lat = (ctx->period_frames < 64U) ? 64U : ctx->period_frames;
+    uint32_t eff_q_lat = compute_effective_queue_target(ctx, base_q_lat);
+    uint32_t post_avail = (avail > inNumberFrames) ? (avail - inNumberFrames) : 0U;
+    uint32_t target_steady_lat = fixed_lat + cur_obs + eff_q_lat;
+    uint32_t old_reported_lat = atomic_load_explicit(&ctx->hw_latency_frames, memory_order_relaxed);
+    if (target_steady_lat < old_reported_lat && post_avail <= eff_q_lat + cur_obs) {
+        atomic_store_explicit(&ctx->hw_latency_frames, target_steady_lat, memory_order_relaxed);
+        atomic_fetch_add_explicit(&ctx->latency_epoch, 1U, memory_order_release);
+    }
 
     for (UInt32 i = 0; i < inNumberFrames; i++) {
         float l = 0.0f;
@@ -360,16 +365,16 @@ static AudioDeviceID apply_low_latency_to_default_device(coreaudio_asio_ctx_t *c
     };
     if (!watchdog_owns_hotplug) {
         AudioObjectSetPropertyData(devID, &bufAddr, 0, NULL, sizeof(frames), &frames);
-    }
-    if (ctx->audio_unit) {
-        AudioUnitSetProperty(
-            ctx->audio_unit,
-            kAudioDevicePropertyBufferFrameSize,
-            kAudioUnitScope_Global,
-            0,
-            &frames,
-            sizeof(frames)
-        );
+        if (ctx->audio_unit) {
+            AudioUnitSetProperty(
+                ctx->audio_unit,
+                kAudioDevicePropertyBufferFrameSize,
+                kAudioUnitScope_Global,
+                0,
+                &frames,
+                sizeof(frames)
+            );
+        }
     }
 
     /* Read back actual negotiated CoreAudio HAL buffer size instead of assuming request succeeded */

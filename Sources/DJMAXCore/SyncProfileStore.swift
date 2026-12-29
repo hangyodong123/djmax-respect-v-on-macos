@@ -303,6 +303,8 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
     public var noteOutputTimingMs: Int
     /// Learned capture-to-game zero-point bias (ms) from Vision FAST/SLOW cross-calibration.
     public var captureZeroBiasMs: Double
+    /// Whether this saved timing was measured under a verified tight-CI Step-1 `B₀` (`false` = unverified legacy/manual/env-mismatch).
+    public var isBaselineVerified: Bool?
     public var lastMeasuredMeanMs: Double?
     public var lastMeasuredJitterMs: Double?
     public var lastSampleCount: Int?
@@ -319,6 +321,7 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
         judgmentTiming: Int,
         noteOutputTimingMs: Int = 0,
         captureZeroBiasMs: Double = 0.0,
+        isBaselineVerified: Bool? = nil,
         lastMeasuredMeanMs: Double? = nil,
         lastMeasuredJitterMs: Double? = nil,
         lastSampleCount: Int? = nil,
@@ -334,6 +337,7 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
         self.judgmentTiming = judgmentTiming
         self.noteOutputTimingMs = noteOutputTimingMs
         self.captureZeroBiasMs = captureZeroBiasMs
+        self.isBaselineVerified = isBaselineVerified
         self.lastMeasuredMeanMs = lastMeasuredMeanMs
         self.lastMeasuredJitterMs = lastMeasuredJitterMs
         self.lastSampleCount = lastSampleCount
@@ -391,6 +395,9 @@ public enum DeviceSyncRecommendation: Sendable, Equatable {
         switch self {
         case .exactSaved(let p):
             let sign = p.judgmentTiming > 0 ? "+\(p.judgmentTiming)" : "\(p.judgmentTiming)"
+            if p.isBaselineVerified == false {
+                return "임시 저장된 영점: 판정 타이밍 \(sign) (미검증 B₀ · 1단계 재교정 권장)"
+            }
             return "저장된 영점: 판정 타이밍 \(sign)"
         case .convertedFromReference(let timing, let ref, let deltaMs, _, let displayMatched):
             let sign = timing > 0 ? "+\(timing)" : "\(timing)"
@@ -478,11 +485,19 @@ public struct SyncProfileStore {
         try data.write(to: url, options: .atomic)
     }
 
-    /// Legacy v1 audio output latency (`fixed + targetBufferFrames`), used strictly for apples-to-apples
-    /// comparison against pre-v2 saved profiles so existing profiles never drift on upgrade.
-    public static func legacyAudioLatencyMs(telemetry: AudioDeviceTelemetry, targetBufferFrames: UInt32) -> Double {
+    /// Legacy v1 audio output latency (`fixed + bufferFrames`), used strictly for apples-to-apples
+    /// comparison against pre-v2 saved profiles so existing profiles never drift when buffer matches,
+    /// while detecting hardware-forced buffer overrides when `useObservedBuffer == true`!
+    public static func legacyAudioLatencyMs(
+        telemetry: AudioDeviceTelemetry,
+        targetBufferFrames: UInt32,
+        useObservedBuffer: Bool = false
+    ) -> Double {
         let rate = max(telemetry.sampleRateHz, 44_100.0)
-        let totalFrames = Double(telemetry.deviceLatencyFrames + telemetry.streamLatencyFrames + telemetry.safetyOffsetFrames + targetBufferFrames)
+        let effectiveBuf: UInt32 = (useObservedBuffer && telemetry.bufferFrameSize >= 16)
+            ? telemetry.bufferFrameSize
+            : targetBufferFrames
+        let totalFrames = Double(telemetry.deviceLatencyFrames + telemetry.streamLatencyFrames + telemetry.safetyOffsetFrames + effectiveBuf)
         return (totalFrames / rate) * 1000.0
     }
 
@@ -528,6 +543,7 @@ public struct SyncProfileStore {
         currentAudioLatencyMs: Double,
         currentLegacyAudioLatencyMs: Double? = nil,
         isAudioLatencyKnown: Bool = true,
+        observedBufferDivergesFromRequested: Bool = false,
         displayName: String,
         displayRefreshHz: Int
     ) -> DeviceSyncRecommendation {
@@ -597,6 +613,17 @@ public struct SyncProfileStore {
                     audioLatencyDeltaMs: bufferDeltaMs,
                     currentAudioLatencyMs: comparableLatency,
                     displayMatched: !isLegacyModelDivergence
+                )
+            }
+            // If a legacy v1 profile is queried while the hardware forced a different actual buffer than requested,
+            // we cannot verify whether the v1 profile was measured under the forced buffer — mark temporary!
+            if (exact.latencyModelVersion ?? 1) < 2 && observedBufferDivergesFromRequested {
+                return .convertedFromReference(
+                    recommendedJudgmentTiming: exact.judgmentTiming,
+                    referenceProfile: exact,
+                    audioLatencyDeltaMs: 0.0,
+                    currentAudioLatencyMs: currentAudioLatencyMs,
+                    displayMatched: false
                 )
             }
             return .exactSaved(exact)

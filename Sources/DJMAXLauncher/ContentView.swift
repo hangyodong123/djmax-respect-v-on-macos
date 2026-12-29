@@ -12,6 +12,8 @@ final class LauncherViewModel: ObservableObject {
     @Published var isSteamInstalled: Bool = false
     @Published var isBusy: Bool = false
     @Published var isGameRunning: Bool = false
+    /// True strictly while DJMAX RESPECT V itself has active Watchdog/ASIO audio optimization (NEVER true for Steam-only idle!).
+    @Published var isDJMAXAudioActive: Bool = false
     @Published var engineInstallPhase: String?
     @Published var engineInstallFraction: Double?
     @Published var showAdvancedSettings: Bool = false
@@ -104,7 +106,7 @@ final class LauncherViewModel: ObservableObject {
         audioDeviceObserver = AudioOutputDeviceObserver { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.isGameRunning {
+                if self.isDJMAXAudioActive {
                     let effectiveCfg = self.activeSessionConfig ?? self.effectiveLaunchConfig(for: self.config)
                     let hotplugLogs = WatchdogGuard.recordAndOptimizeHotPluggedAudioDevice(config: effectiveCfg)
                     hotplugLogs.forEach { self.appendLog($0) }
@@ -221,7 +223,7 @@ final class LauncherViewModel: ObservableObject {
     }
 
     var isGameSessionActive: Bool {
-        isGameRunning || detectedGameDisplayName != nil
+        isDJMAXAudioActive || detectedGameDisplayName != nil
     }
 
     var activeSyncBufferFrames: UInt32 {
@@ -251,8 +253,19 @@ final class LauncherViewModel: ObservableObject {
             )
         }()
         let legacyAudioMs: Double? = audioTelemetry.map {
-            SyncProfileStore.legacyAudioLatencyMs(telemetry: $0, targetBufferFrames: bufferFrames)
+            SyncProfileStore.legacyAudioLatencyMs(
+                telemetry: $0,
+                targetBufferFrames: bufferFrames,
+                useObservedBuffer: useObserved
+            )
         }
+        let observedBufferDiverges: Bool = {
+            guard useObserved, let audio = audioTelemetry, audio.bufferFrameSize >= 16 else { return false }
+            let minBuf = max(UInt32(16), audio.minBufferFrameSize)
+            let maxBuf = max(minBuf, audio.maxBufferFrameSize)
+            let clampedReq = min(max(bufferFrames, minBuf), maxBuf)
+            return audio.bufferFrameSize != clampedReq
+        }()
         return SyncProfileStore.resolveRecommendation(
             profiles: syncProfiles,
             audioDeviceName: audioName,
@@ -261,6 +274,7 @@ final class LauncherViewModel: ObservableObject {
             currentAudioLatencyMs: effectiveAudioMs,
             currentLegacyAudioLatencyMs: legacyAudioMs,
             isAudioLatencyKnown: audioTelemetry != nil,
+            observedBufferDivergesFromRequested: observedBufferDiverges,
             displayName: activeSyncDisplayName,
             displayRefreshHz: activeSyncDisplayRefreshHz
         )
@@ -424,6 +438,7 @@ final class LauncherViewModel: ObservableObject {
         if !steamOnly {
             let optLogs = WatchdogGuard.applySessionOptimizations(config: snapshot)
             optLogs.forEach { appendLog($0) }
+            isDJMAXAudioActive = true
             let access = InputOptimizer.detectAccessibilityKeyInterference()
             if access.stickyKeys || access.slowKeys {
                 appendLog("[키보드 주의] macOS 손쉬운 사용 \(access.stickyKeys ? "고정 키(Shift 5회)" : "")\(access.stickyKeys && access.slowKeys ? " · " : "")\(access.slowKeys ? "느린 키" : "")가 켜져 있습니다. 사이드 트랙/동시입력 간섭 시 시스템 설정에서 해제해 주세요.")
@@ -454,6 +469,7 @@ final class LauncherViewModel: ObservableObject {
                 InputOptimizer.endLatencyCriticalActivity(token)
                 activeActivityToken = nil
             }
+            isDJMAXAudioActive = false
             isGameRunning = false
             activeSessionConfig = nil
             refreshTelemetry()
@@ -477,6 +493,7 @@ final class LauncherViewModel: ObservableObject {
                     appendLog("[DJMAX] Steam 내부 실행 감지 (PID \(directGamePID)) -> 저지연 부스터 자동 적용")
                     let optLogs = WatchdogGuard.applySessionOptimizations(config: sessionConfig)
                     optLogs.forEach { appendLog($0) }
+                    isDJMAXAudioActive = true
                     refreshTelemetry()
                     if sessionConfig.engineTrack == .stockBaseline || !sessionConfig.rawKeyFastpath {
                         activeActivityToken = InputOptimizer.beginLatencyCriticalActivity()
@@ -485,7 +502,7 @@ final class LauncherViewModel: ObservableObject {
                     boost.logs.forEach { appendLog($0) }
                     let isolator = BottleManager.SteamHelperIsolator(initialPIDs: boost.isolatedHelperPIDs)
                     await waitForMainWindow(of: directGamePID, maxWaitSeconds: 15)
-                    probeRunningGameDisplay()
+                    refreshTelemetry()
                     startGameFocusIMELock(gamePID: directGamePID)
                     activateWineProcess(pid: directGamePID)
                     var hidForDirectLaunch = false
@@ -513,6 +530,9 @@ final class LauncherViewModel: ObservableObject {
                     if hidForDirectLaunch {
                         NSApp.unhide(nil)
                     }
+                    isDJMAXAudioActive = false
+                    detectedGameDisplayName = nil
+                    detectedGameDisplayHz = nil
                     refreshTelemetry()
                     appendLog("[DJMAX 종료] Steam 실행 세션의 macOS 오디오·키보드 입력기 설정이 복구되었습니다.")
                     continue
@@ -539,10 +559,10 @@ final class LauncherViewModel: ObservableObject {
                 // Wait briefly until DJMAX actually creates its main game window before activating & hiding other apps,
                 // so the game window reliably rises to the front and stays unobstructed for macOS Direct scanout.
                 await waitForMainWindow(of: pid, maxWaitSeconds: 15)
-                probeRunningGameDisplay()
+                refreshTelemetry()
                 startGameFocusIMELock(gamePID: pid)
                 activateWineProcess(pid: pid)
-                if config.hideOtherAppsOnLaunch {
+                if sessionConfig.hideOtherAppsOnLaunch {
                     hideBackgroundAppsForGameplay()
                     NSApp.hide(nil)
                     didHideLauncher = true
@@ -591,6 +611,7 @@ final class LauncherViewModel: ObservableObject {
         } else {
             BottleManager.cleanupOrphanedWineDevices()
         }
+        isDJMAXAudioActive = false
         isGameRunning = false
         activeSessionConfig = nil
         refreshTelemetry()
@@ -735,8 +756,14 @@ struct ContentView: View {
                 onProfilesChanged: { updated in
                     vm.syncProfiles = updated
                 },
+                onAudioTelemetryUpdated: { updated in
+                    if let updated {
+                        vm.audioTelemetry = updated
+                    }
+                },
                 onClose: {
                     vm.showSyncCalibratorSheet = false
+                    vm.refreshTelemetry()
                 }
             )
         }
@@ -763,6 +790,7 @@ struct ContentView: View {
             }
             Spacer()
             Button {
+                vm.refreshTelemetry()
                 vm.showSyncCalibratorSheet = true
             } label: {
                 Label("영점 조절", systemImage: "metronome")
@@ -820,7 +848,7 @@ struct ContentView: View {
         let rec = vm.currentSyncRecommendation
         let accentColor: Color = {
             switch rec {
-            case .exactSaved: return .green
+            case .exactSaved(let p): return p.isBaselineVerified == false ? .orange : .green
             case .convertedFromReference(_, _, _, _, let displayMatched):
                 return displayMatched ? .accentColor : .orange
             case .uncalibrated: return .secondary

@@ -137,6 +137,9 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
     public var isConfigured: Bool?
     /// Selected DJMAX judgment window (`Normal ±41.7ms`, `Hard ±29.2ms`, `Max ±20.8ms`). Defaults to `.normal`.
     public var judgmentWindow: SyncJudgmentWindow?
+    /// Display/refresh/FPS/window-size signature captured when `calibratedCaptureZeroBiasMs` was locked,
+    /// used to alert the user when monitor/resolution/FPS cap changes may shift capture latency (`B_0`).
+    public var calibratedEnvSignature: String?
 
     public init(
         buttonMode: SyncButtonMode = .fourB,
@@ -151,7 +154,8 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         calibratedDisplayKey: String? = nil,
         calibratedWindowAspect: Double? = nil,
         isConfigured: Bool? = nil,
-        judgmentWindow: SyncJudgmentWindow? = nil
+        judgmentWindow: SyncJudgmentWindow? = nil,
+        calibratedEnvSignature: String? = nil
     ) {
         self.buttonMode = buttonMode
         self.gearLeft = gearLeft
@@ -173,6 +177,54 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         self.calibratedWindowAspect = calibratedWindowAspect
         self.isConfigured = isConfigured
         self.judgmentWindow = judgmentWindow
+        self.calibratedEnvSignature = calibratedEnvSignature
+    }
+
+    public static func makeCalibrationEnvSignature(
+        displayName: String,
+        displayRefreshHz: Int,
+        targetRefreshRate: Int,
+        windowSize: (width: Int, height: Int)?
+    ) -> String {
+        let sizePart = windowSize.map { "\($0.width)x\($0.height)" } ?? "unknown"
+        return "\(displayName)|\(displayRefreshHz)Hz|fps\(targetRefreshRate)|\(sizePart)"
+    }
+
+    /// Returns a human-readable mismatch reason if display, refresh rate, FPS cap, or known window size
+    /// changed since `B_0` was calibrated; returns `nil` when unchanged or no signature was recorded yet.
+    public static func calibrationEnvMismatchReason(
+        savedSignature: String?,
+        displayName: String,
+        displayRefreshHz: Int,
+        targetRefreshRate: Int,
+        windowSize: (width: Int, height: Int)?
+    ) -> String? {
+        guard let saved = savedSignature, !saved.isEmpty else { return nil }
+        let parts = saved.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 4 else { return nil }
+        let savedDisplay = parts[0]
+        let savedHz = parts[1]
+        let savedFPS = parts[2]
+        let savedSize = parts[3]
+
+        let curHz = "\(displayRefreshHz)Hz"
+        let curFPS = "fps\(targetRefreshRate)"
+        var diffs: [String] = []
+        if savedDisplay != displayName || savedHz != curHz {
+            diffs.append("모니터/주사율(\(savedDisplay) \(savedHz) → \(displayName) \(curHz))")
+        }
+        if savedFPS != curFPS {
+            let oldLabel = savedFPS == "fps0" ? "제한 없음" : savedFPS.replacingOccurrences(of: "fps", with: "") + "Hz"
+            let newLabel = targetRefreshRate == 0 ? "제한 없음" : "\(targetRefreshRate)Hz"
+            diffs.append("프레임 제한(\(oldLabel) → \(newLabel))")
+        }
+        if let ws = windowSize {
+            let curSize = "\(ws.width)x\(ws.height)"
+            if savedSize != "unknown" && savedSize != curSize {
+                diffs.append("창 해상도(\(savedSize) → \(curSize))")
+            }
+        }
+        return diffs.isEmpty ? nil : diffs.joined(separator: " · ")
     }
 
     public var activeJudgmentWindow: SyncJudgmentWindow {

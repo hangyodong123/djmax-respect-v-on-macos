@@ -617,6 +617,7 @@ struct ContentView: View {
                 hardware: vm.hardware,
                 audioTelemetry: vm.audioTelemetry,
                 activeBufferFrames: vm.config.latencyPreset.audioPeriodFrames,
+                activeTargetRefreshRate: vm.config.targetRefreshRate,
                 onProfilesChanged: { updated in
                     vm.syncProfiles = updated
                 },

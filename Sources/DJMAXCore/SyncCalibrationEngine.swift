@@ -130,6 +130,63 @@ public struct TimingRateRecommendation: Sendable, Equatable {
     }
 }
 
+/// One Auto-Center round's contribution to multi-song pooled zero-point estimation.
+public struct PooledRoundSample: Sendable, Equatable {
+    public let playedTiming: Int
+    public let errorMs: Double
+    public let matchedNotes: Int
+    /// Optional per-note aligned errors normalized to `판정 타이밍 조절 = 0` (`alignedErr - Double(playedTiming)`).
+    public let normalizedZeroErrorsMs: [Double]
+
+    /// Real-valued optimal in-game timing implied by this round (`playedTiming - errorMs`).
+    public var impliedOptimalTiming: Double {
+        Double(playedTiming) - errorMs
+    }
+
+    public init(
+        playedTiming: Int,
+        errorMs: Double,
+        matchedNotes: Int,
+        normalizedZeroErrorsMs: [Double] = []
+    ) {
+        self.playedTiming = playedTiming
+        self.errorMs = errorMs
+        self.matchedNotes = matchedNotes
+        self.normalizedZeroErrorsMs = normalizedZeroErrorsMs
+    }
+}
+
+/// Aggregated multi-round optimal timing computed across multiple songs/rounds on the same `B₀` baseline.
+public struct PooledTimingSummary: Sendable, Equatable {
+    public let roundCount: Int
+    public let totalMatchedNotes: Int
+    /// Note-weighted mean of per-round implied optimal timings (`playedTiming - errorMs`).
+    public let weightedOptimalTiming: Double
+    /// Final recommended integer in-game timing (`-100 ... +100`), RATE-verified across all pooled notes when available.
+    public let recommendedTiming: Int
+    public let minImpliedTiming: Double
+    public let maxImpliedTiming: Double
+    public let spreadMs: Double
+
+    public init(
+        roundCount: Int,
+        totalMatchedNotes: Int,
+        weightedOptimalTiming: Double,
+        recommendedTiming: Int,
+        minImpliedTiming: Double,
+        maxImpliedTiming: Double,
+        spreadMs: Double
+    ) {
+        self.roundCount = roundCount
+        self.totalMatchedNotes = totalMatchedNotes
+        self.weightedOptimalTiming = weightedOptimalTiming
+        self.recommendedTiming = recommendedTiming
+        self.minImpliedTiming = minImpliedTiming
+        self.maxImpliedTiming = maxImpliedTiming
+        self.spreadMs = spreadMs
+    }
+}
+
 public struct SyncAnalysisReport: Sendable, Equatable {
     public let sessionMode: SyncSessionMode
     public let judgmentWindow: SyncJudgmentWindow
@@ -137,6 +194,14 @@ public struct SyncAnalysisReport: Sendable, Equatable {
     public let detectedArrivals: Int
     public let totalKeyPresses: Int
     public let chatterCount: Int
+    /// Per-lane chatter count (< 25ms bounce after key-up) so defective switches can be pinpointed.
+    public let chatterByLane: [Int: Int]
+    /// Fake long-note body arrivals dropped because the same lane key was already held down (`held_since`).
+    public let heldBodyDrops: Int
+    /// True when note detection rate is noticeably low compared to key presses (advisory warning for long-note heavy charts or dark skins).
+    public let isLowDetectionWarning: Bool
+    /// True when note detection is severely broken (< 35% overall, e.g. FADE IN effector or completely misaligned gear).
+    public let isSevereDetectionFailure: Bool
     public let observedFastLabels: Int
     public let observedSlowLabels: Int
     /// Actual matched notes tagged FAST / SLOW (used to gate reliable two-sided B₀ calibration).
@@ -206,18 +271,27 @@ public final class LaneNoteTracker {
     public let layout: GearLayoutConfig
     private var activeTracks: [[ActiveTrack]]
     private var lastEmittedArrival: [Double]
+    private var recentLaneArrivals: [[Double]]
     private var lastFinalizedWallSec: Double = -10.0
     private var estimatedSpeedPxPerSec: Double?
+    private var speedObservationCount: Int = 0
     private var speedDisagreementCount: Int = 0
+    private var staticHudFloor: [[Double]]
+    private var staticHudPadLen: Int = 0
+    private var nonGameplayFrameStreak: Int = 0
 
     /// Total arrivals emitted so far (for live UI telemetry).
     public private(set) var totalArrivalsEmitted: Int = 0
+    /// Whether the most recently processed frame passed the gameplay-screen gate (dark play track).
+    public private(set) var isLastFrameGameplay: Bool = false
 
     public init(layout: GearLayoutConfig) {
         self.layout = layout
         let n = layout.buttonMode.laneCount
         self.activeTracks = Array(repeating: [], count: n)
         self.lastEmittedArrival = Array(repeating: -10.0, count: n)
+        self.recentLaneArrivals = Array(repeating: [], count: n)
+        self.staticHudFloor = Array(repeating: [], count: n)
     }
 
     /// Processes a single BGRA frame buffer (`kCVPixelFormatType_32BGRA`) and returns any newly finalized note arrivals.
@@ -242,51 +316,132 @@ public final class LaneNoteTracker {
         let gearSpan = Double(judgeYPx - gearTopPx)
         let laneWidth = Double(gearRightPx - gearLeftPx) / Double(laneCount)
 
-        // Track notes strictly in the clean upper-mid window well above `MAX 100%` text & bottom hit flares:
-        // yTop = judgeY - 58% of gearSpan, yBot = judgeY - 22% of gearSpan.
-        let yTop = max(gearTopPx + 6, min(height - 2, Int((Double(judgeYPx) - gearSpan * 0.58).rounded())))
-        let yBot = max(yTop, min(height - 1, Int((Double(judgeYPx) - gearSpan * 0.22).rounded())))
+        // Track notes strictly in the clean upper-mid window ABOVE `RATE 99.xx%`, `MAX 100%`, & bottom hit flares:
+        // yTop = judgeY - 64% of gearSpan, yBot = judgeY - 28% of gearSpan.
+        let yTop = max(gearTopPx + 6, min(height - 2, Int((Double(judgeYPx) - gearSpan * 0.64).rounded())))
+        let yBot = max(yTop, min(height - 1, Int((Double(judgeYPx) - gearSpan * 0.28).rounded())))
         let scanHeight = yBot - yTop
         guard scanHeight >= 20 else { return [] }
 
+        // 0. Gameplay Screen Gate: verify the play gear interior looks like an active DJMAX track
+        //    (dark lane background or mint-green long SIDE TRACK), rejecting Song Select / Stage Clear / Result screens!
+        let gateX0 = min(gearRightPx - 1, gearLeftPx + 4)
+        let gateX1 = max(gateX0 + 1, gearRightPx - 4)
+        let gateY0 = min(yBot - 1, gearTopPx + max(4, Int((gearSpan * 0.04).rounded())))
+        let gateY1 = yBot
+        let gateStepX = max(2, (gateX1 - gateX0) / 24)
+        let gateStepY = max(2, (gateY1 - gateY0) / 18)
+        var gateTotal = 0
+        var gatePlayPixels = 0
+        var gy = gateY0
+        while gy < gateY1 {
+            let rowPtr = baseAddress.advanced(by: gy * bytesPerRow)
+            var gx = gateX0
+            while gx < gateX1 {
+                let px = rowPtr.advanced(by: gx * 4)
+                let b = Int(px[0]), g = Int(px[1]), r = Int(px[2])
+                let lum = (r * 77 + g * 150 + b * 29) >> 8
+                let isDarkTrack = lum <= 24
+                let isMintSideTrack = g >= 160 && r <= 105 && g >= b
+                if isDarkTrack || isMintSideTrack {
+                    gatePlayPixels += 1
+                }
+                gateTotal += 1
+                gx += gateStepX
+            }
+            gy += gateStepY
+        }
+        let gameplayFrac = gateTotal > 0 ? Double(gatePlayPixels) / Double(gateTotal) : 0.0
+        if gameplayFrac < 0.35 {
+            nonGameplayFrameStreak += 1
+            isLastFrameGameplay = false
+            if nonGameplayFrameStreak >= 2 {
+                for l in 0..<activeTracks.count {
+                    activeTracks[l].removeAll(keepingCapacity: true)
+                }
+            }
+            return []
+        }
+        nonGameplayFrameStreak = 0
+        isLastFrameGameplay = true
+
         // Wide local background offset strictly larger than a full tap-note height (~5.8% of gear span, 14..52px).
-        // `maxTapHeightPx` tightened to ~6.8% (~33px at 720p) to reject short long-note bodies cleanly.
+        // Tap notes are ~2.5%..6.5% of gearSpan (~14..30px at 720p); capping at 8.2% (~39px) rejects
+        // long-note bodies & 65px SIDE TRACK boxes cleanly while never rejecting any tap note skin!
         let wideOff = max(14, min(52, Int((gearSpan * 0.058).rounded())))
         let minTapHeightPx = max(3, Int((gearSpan * 0.010).rounded()))
-        let maxTapHeightPx = max(20, Int((gearSpan * 0.068).rounded()))
+        let maxTapHeightPx = max(26, Int((gearSpan * 0.082).rounded()))
         let padTop = max(0, yTop - wideOff)
         let padBot = min(height - 1, yBot + wideOff)
         let padLen = padBot - padTop + 1
         guard padLen > 0, (yBot - 1 - padTop) < padLen else { return [] }
 
+        if staticHudPadLen != padLen {
+            staticHudPadLen = padLen
+            staticHudFloor = Array(repeating: [Double](repeating: 0.0, count: padLen), count: laneCount)
+        }
+
         var emitted: [NoteArrivalEvent] = []
         var rowLum = [Double](repeating: 0, count: padLen)
+        var rowR = [Double](repeating: 0, count: padLen)
+        var rowG = [Double](repeating: 0, count: padLen)
+        var rowB = [Double](repeating: 0, count: padLen)
+        var rowMintTint = [Bool](repeating: false, count: padLen)
 
         for lane in 0..<laneCount {
             let x0 = gearLeftPx + Int((Double(lane) + 0.25) * laneWidth)
             let x1 = max(x0 + 1, gearLeftPx + Int((Double(lane) + 0.75) * laneWidth))
             let xStep = max(1, (x1 - x0) / 8)
 
-            // 1. Compute 1D vertical luminance strip across the middle 50% of this lane.
+            // 1. Compute 1D vertical balanced-RGB luminance & color strip across the middle 50% of this lane.
             for r in 0..<padLen {
                 let y = padTop + r
                 let rowPtr = baseAddress.advanced(by: y * bytesPerRow)
-                var sum = 0
+                var sumLum = 0
+                var sumR = 0, sumG = 0, sumB = 0
                 var cnt = 0
                 var x = x0
                 while x < x1 {
                     let px = rowPtr.advanced(by: x * 4)
-                    // BGRA -> Rec.601 luma
-                    sum += (Int(px[2]) * 77 + Int(px[1]) * 150 + Int(px[0]) * 29) >> 8
+                    let pb = Int(px[0]), pg = Int(px[1]), pr = Int(px[2])
+                    let rec601 = (pr * 77 + pg * 150 + pb * 29) >> 8
+                    let maxCh = max(pr, max(pg, pb))
+                    // Balanced luminance keeps deep blue/purple/red note skins symmetric with white notes
+                    let bright = max(rec601, (maxCh * 192 + rec601 * 64) >> 8)
+                    sumLum += bright
+                    sumR += pr; sumG += pg; sumB += pb
                     cnt += 1
                     x += xStep
                 }
-                rowLum[r] = cnt > 0 ? Double(sum) / Double(cnt) : 0
+                if cnt > 0 {
+                    let inv = 1.0 / Double(cnt)
+                    rowLum[r] = Double(sumLum) * inv
+                    let mr = Double(sumR) * inv
+                    let mg = Double(sumG) * inv
+                    let mb = Double(sumB) * inv
+                    rowR[r] = mr
+                    rowG[r] = mg
+                    rowB[r] = mb
+                    // Mint-green SIDE TRACK body/box/glow signature (G strictly dominates B and R)
+                    rowMintTint[r] = (mg >= 18.0 && mg > mb + 3.5 && (mg - mr) >= 12.0 && mr < mg * 0.78)
+                } else {
+                    rowLum[r] = 0; rowR[r] = 0; rowG[r] = 0; rowB[r] = 0; rowMintTint[r] = false
+                }
+            }
+
+            // Update slow-rise / fast-drop static HUD floor (erases stationary COMBO/RATE/REWIND digits while preserving fast notes)
+            for r in 0..<padLen {
+                let lum = rowLum[r]
+                let curFloor = staticHudFloor[lane][r]
+                if lum > curFloor {
+                    staticHudFloor[lane][r] = curFloor + min(2.0, (lum - curFloor) * 0.025)
+                } else {
+                    staticHudFloor[lane][r] = curFloor + (lum - curFloor) * 0.35
+                }
             }
 
             // 2. Detect contiguous note bodies above local background and compute their UNWEIGHTED geometric
-            //    midpoint with sub-pixel edge interpolation. This yields identical 0.0px-bias centers for
-            //    solid white notes, multi-stripe blue notes, and gradient skins alike!
+            //    midpoint with sub-pixel edge interpolation.
             var peaks: [Double] = []
             let minExcess = 42.0
             let minAbsoluteLum = 65.0
@@ -296,12 +451,16 @@ public final class LaneNoteTracker {
             var runStartThresh = 0.0
             var lastThresh = 0.0
 
+            func effLum(_ idx: Int) -> Double {
+                max(0.0, rowLum[idx] - staticHudFloor[lane][idx])
+            }
+
             for y in yTop..<yBot {
                 let idx = y - padTop
                 let upIdx = max(0, idx - wideOff)
                 let dnIdx = min(padLen - 1, idx + wideOff)
-                let lum = rowLum[idx]
-                let localBg = min(rowLum[upIdx], rowLum[dnIdx])
+                let lum = effLum(idx)
+                let localBg = min(effLum(upIdx), effLum(dnIdx))
                 let thresh = max(minAbsoluteLum, localBg + minExcess)
 
                 if lum >= thresh {
@@ -313,32 +472,52 @@ public final class LaneNoteTracker {
                 } else if runStartY >= 0 {
                     let runEndY = y - 1
                     let runH = runEndY - runStartY + 1
-                    // Ignore bars clipped by top edge (`yTop`) or overly tall long-note bodies (`> maxTapHeightPx`)
+                    // Ignore bars clipped by top edge (`yTop`) or overly tall long-note / SIDE TRACK bodies
                     if runStartY > yTop && runH >= minTapHeightPx && runH <= maxTapHeightPx {
-                        // Sub-pixel edge interpolation on top and bottom crossings
-                        var topEdge = Double(runStartY)
                         let sIdx = runStartY - padTop
-                        if sIdx > 0 {
-                            let lIn = rowLum[sIdx]
-                            let lOut = rowLum[sIdx - 1]
-                            if lIn > lOut {
-                                let frac = max(0.0, min(1.0, (lIn - runStartThresh) / (lIn - lOut)))
-                                topEdge = Double(runStartY) - frac
-                            }
-                        }
-                        var botEdge = Double(runEndY)
                         let eIdx = runEndY - padTop
-                        if eIdx + 1 < padLen {
-                            let lIn = rowLum[eIdx]
-                            let lOut = rowLum[eIdx + 1]
-                            if lIn > lOut {
-                                let frac = max(0.0, min(1.0, (lIn - lastThresh) / (lIn - lOut)))
-                                botEdge = Double(runEndY) + frac
-                            }
+                        var sumR = 0.0, sumG = 0.0, sumB = 0.0
+                        for ri in sIdx...eIdx {
+                            sumR += rowR[ri]; sumG += rowG[ri]; sumB += rowB[ri]
                         }
-                        let midY = 0.5 * (topEdge + botEdge)
-                        if peaks.last.map({ midY - $0 >= minPeakSpacing }) ?? true {
-                            peaks.append(midY)
+                        let invH = 1.0 / Double(runH)
+                        let avgR = sumR * invH, avgG = sumG * invH, avgB = sumB * invH
+                        let isMintLongSideTrack = (avgG >= 175.0 && avgR <= 95.0 && avgG > avgB + 8.0)
+
+                        let haloLo = max(0, sIdx - wideOff)
+                        let haloHi = min(padLen - 1, eIdx + wideOff)
+                        var haloMintCount = 0
+                        var haloTotal = 0
+                        for ri in haloLo...haloHi {
+                            if rowMintTint[ri] { haloMintCount += 1 }
+                            haloTotal += 1
+                        }
+                        let isSideTrackBox = haloTotal > 0 && (Double(haloMintCount) / Double(haloTotal)) >= 0.55
+
+                        if !isMintLongSideTrack && !isSideTrackBox {
+                            // Sub-pixel edge interpolation on top and bottom crossings
+                            var topEdge = Double(runStartY)
+                            if sIdx > 0 {
+                                let lIn = effLum(sIdx)
+                                let lOut = effLum(sIdx - 1)
+                                if lIn > lOut {
+                                    let frac = max(0.0, min(1.0, (lIn - runStartThresh) / (lIn - lOut)))
+                                    topEdge = Double(runStartY) - frac
+                                }
+                            }
+                            var botEdge = Double(runEndY)
+                            if eIdx + 1 < padLen {
+                                let lIn = effLum(eIdx)
+                                let lOut = effLum(eIdx + 1)
+                                if lIn > lOut {
+                                    let frac = max(0.0, min(1.0, (lIn - lastThresh) / (lIn - lOut)))
+                                    botEdge = Double(runEndY) + frac
+                                }
+                            }
+                            let midY = 0.5 * (topEdge + botEdge)
+                            if peaks.last.map({ midY - $0 >= minPeakSpacing }) ?? true {
+                                peaks.append(midY)
+                            }
                         }
                     }
                     runStartY = -1
@@ -356,14 +535,20 @@ public final class LaneNoteTracker {
                     let dt = timestampSec - tr.lastSeenTime
                     guard dt > 0.002 && dt <= maxDt else { continue }
                     let dy = peakY - tr.lastY
-                    // Must move downward (`dy > 0`) within plausible scroll speed (120 .. 7000 px/sec)
-                    let minDy = max(1.0, 120.0 * dt)
+                    // Must move downward (`dy > 0`) within plausible scroll speed (150 .. 7000 px/sec)
+                    let minDy = max(1.0, 150.0 * dt)
                     let maxDy = max(35.0, 7000.0 * dt)
                     guard dy >= minDy && dy <= maxDy else { continue }
 
                     let expectedY: Double = {
-                        // Prefer the track's own measured velocity first so multi-song sessions with BPM changes
-                        // never stay stuck on Song 1's scroll speed!
+                        // Use rock-solid smoothed session scroll speed during active steady-BPM play
+                        // (eliminates 2-frame finite-difference noise on dense streams), and switch to the
+                        // track's own measured velocity after a >= 1.5s song break or during BPM shifts!
+                        if let estV = estimatedSpeedPxPerSec,
+                           (timestampSec - lastFinalizedWallSec) < 1.5,
+                           speedDisagreementCount == 0 {
+                            return tr.lastY + estV * dt
+                        }
                         if tr.samples.count >= 2 {
                             let prev = tr.samples[tr.samples.count - 2]
                             let prevDt = tr.lastSeenTime - prev.t
@@ -378,7 +563,7 @@ public final class LaneNoteTracker {
                         return peakY
                     }()
                     let dist = abs(peakY - expectedY)
-                    let tol = max(28.0, 0.12 * gearSpan)
+                    let tol = max(24.0, 0.10 * gearSpan)
                     if dist < tol && dist < matchedDist {
                         matchedDist = dist
                         matchedIdx = ti
@@ -407,7 +592,13 @@ public final class LaneNoteTracker {
                 let stale = (timestampSec - tr.lastSeenTime) > 0.055
                 let nearExit = tr.lastY >= Double(yBot) - Double(wideOff) * 0.7
                 if stale || (nearExit && tr.samples.count >= 4) {
-                    if let arrival = finalizeTrack(tr, lane: lane, judgeYPx: Double(judgeYPx), gearSpan: gearSpan) {
+                    if let arrival = finalizeTrack(
+                        tr,
+                        lane: lane,
+                        judgeYPx: Double(judgeYPx),
+                        gearSpan: gearSpan,
+                        minTravelPx: max(18.0, Double(scanHeight) * 0.25)
+                    ) {
                         emitted.append(arrival)
                     }
                 } else {
@@ -417,16 +608,20 @@ public final class LaneNoteTracker {
             activeTracks[lane] = remaining
         }
 
-        // Drop simultaneous flash bursts (>= 4 tracks across same lane within 100ms, e.g., scene wipe)
+        // Drop simultaneous flash / scene-wipe bursts (>= laneCount + 2 arrivals emitted on a single frame)
+        if emitted.count >= laneCount + 2 {
+            return []
+        }
         return emitted
     }
 
     /// Flushes any tracks still in flight at the end of a recording session.
     public func flushRemaining(judgeYPx: Double, gearSpan: Double) -> [NoteArrivalEvent] {
         var out: [NoteArrivalEvent] = []
+        let minTravel = max(18.0, gearSpan * 0.36 * 0.25)
         for lane in 0..<activeTracks.count {
             for tr in activeTracks[lane] {
-                if let arrival = finalizeTrack(tr, lane: lane, judgeYPx: judgeYPx, gearSpan: gearSpan) {
+                if let arrival = finalizeTrack(tr, lane: lane, judgeYPx: judgeYPx, gearSpan: gearSpan, minTravelPx: minTravel) {
                     out.append(arrival)
                 }
             }
@@ -435,8 +630,17 @@ public final class LaneNoteTracker {
         return out
     }
 
-    private func finalizeTrack(_ tr: ActiveTrack, lane: Int, judgeYPx: Double, gearSpan: Double) -> NoteArrivalEvent? {
-        guard tr.samples.count >= 3 else { return nil }
+    private func finalizeTrack(
+        _ tr: ActiveTrack,
+        lane: Int,
+        judgeYPx: Double,
+        gearSpan: Double,
+        minTravelPx: Double
+    ) -> NoteArrivalEvent? {
+        guard tr.samples.count >= 4 else { return nil }
+        let dyTotal = tr.samples.last!.y - tr.samples.first!.y
+        guard dyTotal >= minTravelPx else { return nil }
+
         let t0 = tr.samples[0].t
         let n = Double(tr.samples.count)
 
@@ -453,7 +657,19 @@ public final class LaneNoteTracker {
 
         let v = (n * sumTY - sumT * sumY) / denom // px/sec
         let a = (sumY - v * sumT) / n
-        guard v >= 150.0 && v <= 7000.0 else { return nil }
+        guard v >= 200.0 && v <= 7000.0 else { return nil }
+
+        // Reject isolated wild speed outliers once session scroll speed is established,
+        // while preserving clean adaptation after >= 1.5s breaks between songs or 3 consecutive BPM-shifted tracks.
+        let isAfterBreak = (tr.lastSeenTime - lastFinalizedWallSec) >= 1.5
+        if !isAfterBreak, let estV = estimatedSpeedPxPerSec, speedObservationCount >= 6 {
+            if v < estV * 0.45 || v > estV * 2.15 {
+                speedDisagreementCount += 1
+                if speedDisagreementCount < 3 {
+                    return nil
+                }
+            }
+        }
 
         // Check linear fit quality (true falling notes move at rock-solid constant speed!)
         var errSum = 0.0
@@ -462,40 +678,48 @@ public final class LaneNoteTracker {
             errSum += abs(s.y - pred)
         }
         let meanResidual = errSum / n
-        let maxAllowedResidual = max(5.0, gearSpan * 0.012)
+        let maxAllowedResidual = max(4.5, gearSpan * 0.011)
         guard meanResidual <= maxAllowedResidual else { return nil }
 
         // Extrapolate exact sub-millisecond arrival time at `judgeYPx`
         let dtArrival = (judgeYPx - a) / v
         let tArrival = t0 + dtArrival
-        // Reject impossible extrapolations (too far in past or > 1.2s in future)
-        guard dtArrival > 0 && (tArrival - tr.lastSeenTime) >= -0.05 && (tArrival - tr.lastSeenTime) <= 1.2 else {
+        // Reject impossible extrapolations (too far in past or > 0.65s in future)
+        guard dtArrival > 0 && (tArrival - tr.lastSeenTime) >= -0.05 && (tArrival - tr.lastSeenTime) <= 0.65 else {
             return nil
         }
 
-        // Minimum 35ms gap between distinct notes on the same lane (blocks long-note tail duplicates)
-        if abs(tArrival - lastEmittedArrival[lane]) < 0.035 {
+        // Deduplicate against ALL recent arrivals on this lane within 35ms (prevents split-track triple emission!)
+        if recentLaneArrivals[lane].contains(where: { abs(tArrival - $0) < 0.035 }) {
             return nil
         }
         lastEmittedArrival[lane] = tArrival
+        recentLaneArrivals[lane].append(tArrival)
+        if recentLaneArrivals[lane].count > 16 {
+            recentLaneArrivals[lane].removeFirst(recentLaneArrivals[lane].count - 16)
+        }
 
-        // Update scroll speed estimate cleanly across BPM/song transitions (reset after >= 1.5s break or 3 consistent shifts)
-        if (tr.lastSeenTime - lastFinalizedWallSec) >= 1.5 {
+        // Update scroll speed estimate cleanly across BPM/song transitions
+        if isAfterBreak {
             estimatedSpeedPxPerSec = v
+            speedObservationCount = 1
             speedDisagreementCount = 0
         } else if let prevV = estimatedSpeedPxPerSec {
             if abs(v - prevV) / prevV < 0.28 {
                 estimatedSpeedPxPerSec = prevV * 0.85 + v * 0.15
+                speedObservationCount += 1
                 speedDisagreementCount = 0
             } else {
                 speedDisagreementCount += 1
                 if speedDisagreementCount >= 3 {
                     estimatedSpeedPxPerSec = v
+                    speedObservationCount = 1
                     speedDisagreementCount = 0
                 }
             }
         } else {
             estimatedSpeedPxPerSec = v
+            speedObservationCount = 1
         }
         lastFinalizedWallSec = max(lastFinalizedWallSec, tr.lastSeenTime)
 
@@ -534,11 +758,15 @@ public enum SyncEstimator {
         matchWindowMs: Double = 135.0,
         chatterThresholdMs: Double = 25.0
     ) -> SyncAnalysisReport {
-        // 1. Filter key-downs & count chatter (< 25ms bounce after key-up on the SAME physical switch).
-        //    Using `keyCode` when available ensures 5B dual-center alternating hits (`F` -> `J` on Lane 3)
-        //    are never mistaken for single-switch bounce!
+        // 1. Filter key-downs, count per-lane chatter (< 25ms bounce after key-up on the SAME physical switch),
+        //    and record physical hold intervals (with dropped-keyUp and 5B dual-center key protection).
         var lastUpBySwitch: [Int: Double] = [:]
+        var openDownBySwitch: [Int: (lane: Int, start: Double)] = [:]
+        var holdIntervalsByLane: [Int: [(start: Double, end: Double, switchKey: Int)]] = [:]
         var keyDownsByLane: [Int: [Double]] = [:]
+        var keyDownsWithSwitchByLane: [Int: [(t: Double, switchKey: Int)]] = [:]
+        var allKeyDownTimes: [Double] = []
+        var chatterByLane: [Int: Int] = [:]
         var chatterCount = 0
         var totalKeyPresses = 0
 
@@ -547,60 +775,27 @@ public enum SyncEstimator {
             if ev.isDown {
                 if let lastUp = lastUpBySwitch[switchKey], (ev.timestampSec - lastUp) * 1000.0 < chatterThresholdMs {
                     chatterCount += 1
+                    chatterByLane[ev.lane, default: 0] += 1
                     continue
                 }
                 totalKeyPresses += 1
                 keyDownsByLane[ev.lane, default: []].append(ev.timestampSec)
+                keyDownsWithSwitchByLane[ev.lane, default: []].append((t: ev.timestampSec, switchKey: switchKey))
+                allKeyDownTimes.append(ev.timestampSec)
+                // Always overwrite any stale unclosed hold on a fresh keyDown so a single dropped keyUp
+                // can never merge across subsequent notes and falsely filter out a lane.
+                openDownBySwitch[switchKey] = (lane: ev.lane, start: ev.timestampSec)
             } else {
                 lastUpBySwitch[switchKey] = ev.timestampSec
-            }
-        }
-
-        // 2. Two-pass centered pairing per lane:
-        //    Pass 1 locates the coarse capture-shifted raw median (e.g. -33ms), then Pass 2 matches
-        //    every note symmetrically around that center (±90ms) so fast 16th-note jacks never steal adjacent presses!
-        let sortedArrivals = arrivals.sorted(by: { $0.arrivalTimeSec < $1.arrivalTimeSec })
-        var arrivalsByLane: [Int: [NoteArrivalEvent]] = [:]
-        for a in sortedArrivals {
-            arrivalsByLane[a.lane, default: []].append(a)
-        }
-
-        func pairHits(centerMs: Double, windowMs: Double) -> [(lane: Int, arrivalTimeSec: Double, pressTimeSec: Double, rawErrorMs: Double, gameLabel: Int)] {
-            var out: [(lane: Int, arrivalTimeSec: Double, pressTimeSec: Double, rawErrorMs: Double, gameLabel: Int)] = []
-            for lane in arrivalsByLane.keys.sorted() {
-                let laneArrivals = arrivalsByLane[lane] ?? []
-                let presses = keyDownsByLane[lane] ?? []
-                var usedPressIndices = Set<Int>()
-                for (ai, arr) in laneArrivals.enumerated() {
-                    var bestIdx: Int?
-                    var bestDist = Double.greatestFiniteMagnitude
-                    for (pi, tPress) in presses.enumerated() where !usedPressIndices.contains(pi) {
-                        let diffMs = (tPress - arr.arrivalTimeSec) * 1000.0
-                        let dist = abs(diffMs - centerMs)
-                        guard dist <= windowMs && dist < bestDist else { continue }
-                        // Guard against missed notes stealing the next note's keypress in dense streams!
-                        var closerToFutureArrival = false
-                        let upper = min(laneArrivals.count, ai + 3)
-                        for futureIdx in (ai + 1)..<upper {
-                            let futureDiffMs = (tPress - laneArrivals[futureIdx].arrivalTimeSec) * 1000.0
-                            if abs(futureDiffMs - centerMs) < dist {
-                                closerToFutureArrival = true
-                                break
-                            }
-                        }
-                        if closerToFutureArrival { continue }
-                        bestDist = dist
-                        bestIdx = pi
-                    }
-                    if let pi = bestIdx {
-                        usedPressIndices.insert(pi)
-                        let tPress = presses[pi]
-                        let rawMs = (tPress - arr.arrivalTimeSec) * 1000.0
-                        out.append((lane: lane, arrivalTimeSec: arr.arrivalTimeSec, pressTimeSec: tPress, rawErrorMs: rawMs, gameLabel: 0))
-                    }
+                if let open = openDownBySwitch.removeValue(forKey: switchKey) {
+                    let cappedEnd = min(ev.timestampSec, open.start + 10.0)
+                    holdIntervalsByLane[open.lane, default: []].append((start: open.start, end: cappedEnd, switchKey: switchKey))
                 }
             }
-            return out
+        }
+        for (switchKey, open) in openDownBySwitch {
+            // Cap unclosed end-of-session hold to a realistic max long-note duration (6s) instead of infinity.
+            holdIntervalsByLane[open.lane, default: []].append((start: open.start, end: open.start + 6.0, switchKey: switchKey))
         }
 
         // Pass 1 center hint & window: supports high ±100 timings (Bluetooth/TV) without truncating fast/slow hits!
@@ -613,6 +808,150 @@ public enum SyncEstimator {
             pass1CenterMs = -(Double(currentInGameTiming) + 20.0)
             pass1WindowMs = max(matchWindowMs, 155.0 + Double(abs(currentInGameTiming)))
         }
+
+        // 1.5. Filter fake long-note body arrivals while the same lane key is already physically held down
+        //      (inspired by DmJudge `Matcher.held_since`): if the key was pressed >= 120ms earlier (outside match window)
+        //      and remained held through `arrivalTimeSec` (with no alternate 5B switch freshly pressed on that lane),
+        //      it is physically impossible to be a fresh tap note.
+        let holdPreSec = 0.120
+        let sortedRawArrivals = arrivals.sorted(by: { $0.arrivalTimeSec < $1.arrivalTimeSec })
+        var heldBodyDrops = 0
+        var sortedArrivals: [NoteArrivalEvent] = []
+        sortedArrivals.reserveCapacity(sortedRawArrivals.count)
+        for a in sortedRawArrivals {
+            let holds = holdIntervalsByLane[a.lane] ?? []
+            let laneSwitchDowns = keyDownsWithSwitchByLane[a.lane] ?? []
+            let isHeldBody = holds.contains { hold in
+                guard hold.start <= a.arrivalTimeSec - holdPreSec && hold.end >= a.arrivalTimeSec else {
+                    return false
+                }
+                let startDiffMs = (hold.start - a.arrivalTimeSec) * 1000.0
+                guard abs(startDiffMs - pass1CenterMs) > pass1WindowMs else { return false }
+                let hasOtherSwitchFreshPress = laneSwitchDowns.contains { kd in
+                    kd.switchKey != hold.switchKey
+                        && abs((kd.t - a.arrivalTimeSec) * 1000.0 - pass1CenterMs) <= pass1WindowMs
+                }
+                return !hasOtherSwitchFreshPress
+            }
+            if isHeldBody {
+                heldBodyDrops += 1
+            } else {
+                sortedArrivals.append(a)
+            }
+        }
+
+        // Blind / low-detection check:
+        // - Severe failure (< 35% overall detection): blocks auto-lock / recommendation (FADE IN or wrong gear).
+        // - Advisory warning (35..55% overall or 4 consecutive low 50-key chunks): warns user non-blockingly
+        //   so long-note-heavy charts (where tall hold bodies are intentionally skipped) are never falsely locked out!
+        let detectionFlags: (low: Bool, severe: Bool) = {
+            guard totalKeyPresses >= 100 else { return (false, false) }
+            let ratio = Double(sortedArrivals.count) / Double(totalKeyPresses)
+            let severeLow = ratio < 0.35
+            let overallLow = ratio < 0.55
+            var consecutiveLowChunks = 0
+            var blindTriggered = false
+            let arrivalTimes = sortedArrivals.map(\.arrivalTimeSec)
+            var aPtr = 0
+            let chunkSize = 50
+            var idx = 0
+            while idx + chunkSize <= allKeyDownTimes.count {
+                let tStart = allKeyDownTimes[idx]
+                let tEnd = allKeyDownTimes[idx + chunkSize - 1]
+                if (tEnd - tStart) < 40.0 {
+                    while aPtr < arrivalTimes.count && arrivalTimes[aPtr] < tStart - 0.15 {
+                        aPtr += 1
+                    }
+                    var cnt = 0
+                    var p = aPtr
+                    while p < arrivalTimes.count && arrivalTimes[p] <= tEnd + 0.15 {
+                        cnt += 1
+                        p += 1
+                    }
+                    if cnt >= 3 && cnt < 22 {
+                        consecutiveLowChunks += 1
+                        if consecutiveLowChunks >= 4 {
+                            blindTriggered = true
+                            break
+                        }
+                    } else {
+                        consecutiveLowChunks = 0
+                    }
+                } else {
+                    consecutiveLowChunks = 0
+                }
+                idx += chunkSize
+            }
+            return (overallLow || blindTriggered, severeLow)
+        }()
+        let isLowDetectionWarning = detectionFlags.low
+        let isSevereDetectionFailure = detectionFlags.severe
+
+        // 2. Two-pass centered pairing per lane:
+        //    Pass 1 locates the coarse capture-shifted raw median (e.g. -33ms), then Pass 2 matches
+        //    every note symmetrically around that center using closest-distance-first 1:1 pairing so
+        //    ghost arrivals and missed notes never steal adjacent keypresses!
+        var arrivalsByLane: [Int: [NoteArrivalEvent]] = [:]
+        for a in sortedArrivals {
+            arrivalsByLane[a.lane, default: []].append(a)
+        }
+
+        func pairHits(centerMs: Double, windowMs: Double) -> [(lane: Int, arrivalTimeSec: Double, pressTimeSec: Double, rawErrorMs: Double, gameLabel: Int)] {
+            var out: [(lane: Int, arrivalTimeSec: Double, pressTimeSec: Double, rawErrorMs: Double, gameLabel: Int)] = []
+            for lane in arrivalsByLane.keys.sorted() {
+                let laneArrivals = arrivalsByLane[lane] ?? []
+                let presses = keyDownsByLane[lane] ?? []
+                guard !laneArrivals.isEmpty && !presses.isEmpty else { continue }
+
+                struct CandidatePair {
+                    let ai: Int
+                    let pi: Int
+                    let dist: Double
+                    let diffMs: Double
+                }
+                var candidates: [CandidatePair] = []
+                candidates.reserveCapacity(laneArrivals.count * 2)
+                var pStart = 0
+                let windowSec = (windowMs + abs(centerMs)) / 1000.0 + 0.02
+                for (ai, arr) in laneArrivals.enumerated() {
+                    while pStart < presses.count && presses[pStart] < arr.arrivalTimeSec - windowSec {
+                        pStart += 1
+                    }
+                    var pi = pStart
+                    while pi < presses.count && presses[pi] <= arr.arrivalTimeSec + windowSec {
+                        let diffMs = (presses[pi] - arr.arrivalTimeSec) * 1000.0
+                        let dist = abs(diffMs - centerMs)
+                        if dist <= windowMs {
+                            candidates.append(CandidatePair(ai: ai, pi: pi, dist: dist, diffMs: diffMs))
+                        }
+                        pi += 1
+                    }
+                }
+                candidates.sort { a, b in
+                    if a.dist != b.dist { return a.dist < b.dist }
+                    return a.ai < b.ai
+                }
+
+                var usedArr = [Bool](repeating: false, count: laneArrivals.count)
+                var usedPress = [Bool](repeating: false, count: presses.count)
+                for c in candidates {
+                    if !usedArr[c.ai] && !usedPress[c.pi] {
+                        usedArr[c.ai] = true
+                        usedPress[c.pi] = true
+                        out.append((
+                            lane: lane,
+                            arrivalTimeSec: laneArrivals[c.ai].arrivalTimeSec,
+                            pressTimeSec: presses[c.pi],
+                            rawErrorMs: c.diffMs,
+                            gameLabel: 0
+                        ))
+                    }
+                }
+            }
+            out.sort { $0.pressTimeSec < $1.pressTimeSec }
+            return out
+        }
+
         var rawHits = pairHits(centerMs: pass1CenterMs, windowMs: pass1WindowMs)
         if rawHits.count >= 10 {
             let coarseSorted = rawHits.map(\.rawErrorMs).sorted()
@@ -621,9 +960,9 @@ public enum SyncEstimator {
             let coarseCenter = (mode == .calibrateBaseline)
                 ? 0.5 * (percentile(coarseSorted, 0.10) + percentile(coarseSorted, 0.90))
                 : percentile(coarseSorted, 0.5)
-            // In baseline calibration mode, players intentionally play early (-45..-75ms) and late (+45..+75ms),
-            // so keep a wide ±135ms centered window to preserve every intentional FAST/SLOW boundary hit.
-            let centeredWindow = (mode == .calibrateBaseline) ? min(pass1WindowMs, 135.0) : min(matchWindowMs, 90.0)
+            // In baseline calibration mode, keep a wide ±135ms centered window to preserve every intentional FAST/SLOW hit.
+            // In auto-center mode, tighten to ±65ms around the player's true median so stray ghost arrivals never create 70..95ms tails!
+            let centeredWindow = (mode == .calibrateBaseline) ? min(pass1WindowMs, 135.0) : min(matchWindowMs, 65.0)
             let refined = pairHits(centerMs: coarseCenter, windowMs: centeredWindow)
             if refined.count >= Int(Double(rawHits.count) * 0.7) {
                 rawHits = refined
@@ -677,9 +1016,13 @@ public enum SyncEstimator {
                 sessionMode: mode,
                 judgmentWindow: judgmentWindow,
                 matchedNotes: 0,
-                detectedArrivals: arrivals.count,
+                detectedArrivals: sortedArrivals.count,
                 totalKeyPresses: totalKeyPresses,
                 chatterCount: chatterCount,
+                chatterByLane: chatterByLane,
+                heldBodyDrops: heldBodyDrops,
+                isLowDetectionWarning: isLowDetectionWarning,
+                isSevereDetectionFailure: isSevereDetectionFailure,
                 observedFastLabels: fastLabels,
                 observedSlowLabels: slowLabels,
                 matchedFastLabelHits: 0,
@@ -795,7 +1138,7 @@ public enum SyncEstimator {
             || (!biasLocked && fallbackZeroBiasAtTimingZeroMs != nil)
 
         let confidence: SyncConfidenceLevel = {
-            if !silentLanes.isEmpty {
+            if !silentLanes.isEmpty || isSevereDetectionFailure {
                 return .low
             }
             if !hasCalibratedBias {
@@ -803,14 +1146,14 @@ public enum SyncEstimator {
             }
             if mode == .calibrateBaseline {
                 if hasTwoSidedCalibration && (mlResult?.ciHalfWidthMs ?? 99.0) <= 3.0 {
-                    return .high
+                    return isLowDetectionWarning ? .medium : .high
                 } else if labeledHits.count >= 6 {
                     return .medium
                 }
                 return .low
             }
             if hits.count >= 120 && robustJitter <= 22.0 && hasStrongZeroBias {
-                return .high
+                return isLowDetectionWarning ? .medium : .high
             } else if hits.count >= 40 && robustJitter <= 30.0 {
                 return .medium
             }
@@ -821,6 +1164,9 @@ public enum SyncEstimator {
             if !silentLanes.isEmpty {
                 let laneStr = silentLanes.map { "L\($0 + 1)" }.joined(separator: ", ")
                 return "키 설정 불일치 감지: \(laneStr) 레인에서 키 입력이 0회였습니다. 인게임 키 배열(예: D F K L)과 아래 '레인 키' 설정을 똑같이 맞춘 뒤 다시 측정해 주세요."
+            }
+            if isSevereDetectionFailure {
+                return "노트 감지율이 매우 낮습니다(감지 \(sortedArrivals.count)개 / 키 입력 \(totalKeyPresses)회). FADE IN 이펙터를 끄고 기어 위치와 노트 스킨을 확인한 뒤 다시 측정해 주세요."
             }
             if mode == .calibrateBaseline {
                 if hasTwoSidedCalibration, let ml = mlResult {
@@ -858,9 +1204,13 @@ public enum SyncEstimator {
             sessionMode: mode,
             judgmentWindow: judgmentWindow,
             matchedNotes: hits.count,
-            detectedArrivals: arrivals.count,
+            detectedArrivals: sortedArrivals.count,
             totalKeyPresses: totalKeyPresses,
             chatterCount: chatterCount,
+            chatterByLane: chatterByLane,
+            heldBodyDrops: heldBodyDrops,
+            isLowDetectionWarning: isLowDetectionWarning,
+            isSevereDetectionFailure: isSevereDetectionFailure,
             observedFastLabels: fastLabels,
             observedSlowLabels: slowLabels,
             matchedFastLabelHits: matchedFastHits,
@@ -889,6 +1239,54 @@ public enum SyncEstimator {
             marginLateMs: rateRec.marginLateMs,
             confidence: confidence,
             diagnosisText: diagnosis
+        )
+    }
+
+    /// Aggregates multiple Auto-Center rounds (even played at different in-game timings!) into a single
+    /// universal recommended timing by normalizing each round onto the shared `판정 타이밍 조절 = 0` axis.
+    public static func summarizePooledRounds(
+        _ samples: [PooledRoundSample],
+        halfWindowMs: Double = normalMax100HalfWindowMs,
+        minTiming: Int = minInGameTiming,
+        maxTiming: Int = maxInGameTiming
+    ) -> PooledTimingSummary? {
+        let valid = samples.filter { $0.matchedNotes > 0 }
+        guard valid.count >= 2 else { return nil }
+
+        let totalNotes = valid.reduce(0) { $0 + $1.matchedNotes }
+        guard totalNotes > 0 else { return nil }
+
+        let weightedSum = valid.reduce(0.0) { $0 + Double($1.matchedNotes) * $1.impliedOptimalTiming }
+        let weightedMean = weightedSum / Double(totalNotes)
+        let impliedValues = valid.map(\.impliedOptimalTiming)
+        let minImplied = impliedValues.min() ?? weightedMean
+        let maxImplied = impliedValues.max() ?? weightedMean
+        let roundedBase = max(minTiming, min(maxTiming, Int(weightedMean.rounded())))
+
+        let allNormalizedZeroErrors = valid.flatMap(\.normalizedZeroErrorsMs)
+        let finalTiming: Int
+        if allNormalizedZeroErrors.count >= 40 {
+            let rec = recommendTiming(
+                alignedErrorsMs: allNormalizedZeroErrors,
+                timingShiftMs: Double(roundedBase),
+                playedTiming: roundedBase,
+                halfWindowMs: halfWindowMs,
+                minTiming: minTiming,
+                maxTiming: maxTiming
+            )
+            finalTiming = rec.recommendedTiming
+        } else {
+            finalTiming = roundedBase
+        }
+
+        return PooledTimingSummary(
+            roundCount: valid.count,
+            totalMatchedNotes: totalNotes,
+            weightedOptimalTiming: weightedMean,
+            recommendedTiming: finalTiming,
+            minImpliedTiming: minImplied,
+            maxImpliedTiming: maxImplied,
+            spreadMs: max(0.0, maxImplied - minImplied)
         )
     }
 
@@ -933,8 +1331,21 @@ public enum SyncEstimator {
             )
         }
 
-        let n = alignedErrorsMs.count
-        let errors = (abs(timingShiftMs) < 1e-9) ? alignedErrorsMs : alignedErrorsMs.map { $0 + timingShiftMs }
+        let rawShifted = (abs(timingShiftMs) < 1e-9) ? alignedErrorsMs : alignedErrorsMs.map { $0 + timingShiftMs }
+        // Guard RATE simulation against extreme ghost-mismatch outliers (e.g. +65..+95ms) that would
+        // otherwise yank the recommended timing 10+ ms away from the player's true trimmed center!
+        let errors: [Double] = {
+            guard rawShifted.count >= 20 else { return rawShifted }
+            let sorted = rawShifted.sorted()
+            let med = percentile(sorted, 0.5)
+            let q25 = percentile(sorted, 0.25)
+            let q75 = percentile(sorted, 0.75)
+            let robustSD = (q75 - q25) / 1.3489795
+            let maxDev = max(52.0, 3.5 * robustSD)
+            let inliers = rawShifted.filter { abs($0 - med) <= maxDev }
+            return inliers.count >= Int(Double(rawShifted.count) * 0.80) ? inliers : rawShifted
+        }()
+        let n = errors.count
         let step = halfWindowMs * 0.4
         let countS = maxTiming - minTiming + 1
 
@@ -1016,14 +1427,35 @@ public enum SyncEstimator {
             chosenTiming = bestCandidate
         }
 
-        let chosenShift = Double(chosenTiming - clampedPlayed)
         let currentRatePct = rates[clampedPlayed - minTiming] * 100.0
-        let chosenRatePct = rates[chosenTiming - minTiming] * 100.0
+        var finalTiming = chosenTiming
+        var finalRatePct = rates[chosenTiming - minTiming] * 100.0
+        // Statistically significant RATE non-regression guard: only revert to `clampedPlayed` if the
+        // current timing beats `chosenTiming` by > 2 SE (prevents a 0.01% single-note edge fluke from
+        // falsely locking a +4ms off-center play to delta == 0!).
+        if finalRatePct < currentRatePct - 1e-9 {
+            let chosenShift = Double(chosenTiming - clampedPlayed)
+            var sumCurMinusChosen = 0.0
+            var sumSqCurMinusChosen = 0.0
+            for i in 0..<n {
+                let d = scoreNote(errors[i]) - scoreNote(errors[i] + chosenShift)
+                sumCurMinusChosen += d
+                sumSqCurMinusChosen += d * d
+            }
+            let meanDiff = sumCurMinusChosen * invN
+            let varDiff = max(0.0, sumSqCurMinusChosen * invN - meanDiff * meanDiff)
+            let seDiff = sqrt(varDiff) / sqrtN
+            if meanDiff > 2.0 * seDiff + 1e-12 {
+                finalTiming = clampedPlayed
+                finalRatePct = currentRatePct
+            }
+        }
+        let finalShift = Double(finalTiming - clampedPlayed)
 
         var minErr = Double.greatestFiniteMagnitude
         var maxErr = -Double.greatestFiniteMagnitude
         for e in errors {
-            let adj = e + chosenShift
+            let adj = e + finalShift
             if adj < minErr { minErr = adj }
             if adj > maxErr { maxErr = adj }
         }
@@ -1031,13 +1463,41 @@ public enum SyncEstimator {
         let marginLate = halfWindowMs - maxErr
 
         return TimingRateRecommendation(
-            recommendedTiming: chosenTiming,
-            delta: chosenTiming - clampedPlayed,
+            recommendedTiming: finalTiming,
+            delta: finalTiming - clampedPlayed,
             currentRatePct: currentRatePct,
-            bestRatePct: chosenRatePct,
+            bestRatePct: finalRatePct,
             marginEarlyMs: marginEarly,
             marginLateMs: marginLate
         )
+    }
+
+    /// Computes inlier early/late MAX 100% margins (ms) at a specific shift from `alignedErrorsMs`.
+    public static func computeMargins(
+        alignedErrorsMs: [Double],
+        timingShiftMs: Double,
+        halfWindowMs: Double = normalMax100HalfWindowMs
+    ) -> (earlyMs: Double, lateMs: Double) {
+        guard !alignedErrorsMs.isEmpty else { return (0, 0) }
+        let shifted = alignedErrorsMs.map { $0 + timingShiftMs }
+        let errors: [Double] = {
+            guard shifted.count >= 20 else { return shifted }
+            let sorted = shifted.sorted()
+            let med = percentile(sorted, 0.5)
+            let q25 = percentile(sorted, 0.25)
+            let q75 = percentile(sorted, 0.75)
+            let robustSD = (q75 - q25) / 1.3489795
+            let maxDev = max(52.0, 3.5 * robustSD)
+            let inliers = shifted.filter { abs($0 - med) <= maxDev }
+            return inliers.count >= Int(Double(shifted.count) * 0.80) ? inliers : shifted
+        }()
+        var minErr = Double.greatestFiniteMagnitude
+        var maxErr = -Double.greatestFiniteMagnitude
+        for e in errors {
+            if e < minErr { minErr = e }
+            if e > maxErr { maxErr = e }
+        }
+        return (earlyMs: halfWindowMs - (-minErr), lateMs: halfWindowMs - maxErr)
     }
 
     /// Solves the capture-to-game clock offset `bias` (in `-120.0 ... +180.0` ms, `0.25ms` steps)
@@ -1110,10 +1570,11 @@ public enum SyncEstimator {
             k += 1.0
         }
 
-        // Fine pass (0.25ms) around coarse optimum
+        // Fine pass (0.25ms) around coarse optimum + 3-point parabolic vertex interpolation (inspired by DmJudge `fit_zero`)
         let lo = max(-120.0, bestBias - 3.0)
         let hi = min(180.0, bestBias + 3.0)
         var fineGrid: [(k: Double, ll: Double)] = []
+        var bestFineIdx = -1
         var kf = lo
         while kf <= hi + 0.0001 {
             let res = profileLogLikelihood(kf)
@@ -1122,8 +1583,19 @@ public enum SyncEstimator {
                 bestLL = res.ll
                 bestBias = kf
                 bestQ = res.bestQ
+                bestFineIdx = fineGrid.count - 1
             }
             kf += 0.25
+        }
+        if bestFineIdx > 0 && bestFineIdx < fineGrid.count - 1 {
+            let a = fineGrid[bestFineIdx - 1].ll
+            let b = fineGrid[bestFineIdx].ll
+            let c = fineGrid[bestFineIdx + 1].ll
+            let denom = a - 2.0 * b + c
+            if denom < -1e-9 {
+                let offset = max(-0.25, min(0.25, 0.25 * 0.5 * (a - c) / denom))
+                bestBias += offset
+            }
         }
 
         // 95% confidence interval (`LL >= LL_max - 1.92`, chi-squared 1-df threshold)

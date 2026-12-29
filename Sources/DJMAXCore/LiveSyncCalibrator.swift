@@ -274,11 +274,11 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         guard let data = ctx.data else { return nil }
         let bytes = data.assumingMemoryBound(to: UInt8.self)
 
-        // Compute median-like vertical luminance (trimmed lower half to ignore falling bright notes!)
-        // across y = 18%..60% of window height so active notes don't break the dark lane span.
-        let y0 = Int(Double(h) * 0.18)
-        let y1 = Int(Double(h) * 0.60)
-        let sampleCount = 32
+        // Compute low-percentile vertical luminance across y = 8%..65% of window height so long notes,
+        // COMBO digits, and bright key beams don't break the dark lane span while preserving gear side rails.
+        let y0 = Int(Double(h) * 0.08)
+        let y1 = Int(Double(h) * 0.65)
+        let sampleCount = 48
         let yStep = max(1, (y1 - y0) / sampleCount)
         var colLum = [Double](repeating: 255, count: w)
         var colMean = [Double](repeating: 255, count: w)
@@ -298,34 +298,58 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             }
             if !samples.isEmpty {
                 samples.sort()
-                // 35th percentile rejects falling bright notes while preserving bright gear side rails!
-                let p35 = samples[min(samples.count - 1, Int(Double(samples.count) * 0.35))]
-                colLum[x] = Double(p35)
+                // 15th percentile rejects tall long notes & COMBO digits while preserving bright gear side rails!
+                let p15 = samples[min(samples.count - 1, Int(Double(samples.count) * 0.15))]
+                colLum[x] = Double(p15)
                 colMean[x] = Double(sum) / Double(samples.count)
             }
         }
 
         let edgeMargin = max(4, Int(Double(w) * 0.02))
         let railProbe = max(6, Int(Double(w) * 0.015))
+        // Bridge single-lane bright obstructions (full-height long notes, key beams, HUD digits) up to ~8.5% of window width.
+        let maxInteriorGap = max(12, Int(Double(w) * 0.085))
 
         func findBestSpan(darkThreshold: Double) -> (start: Int, end: Int, score: Double)? {
-            var spans: [(Int, Int)] = []
+            var rawSpans: [(Int, Int)] = []
             var curStart = -1
             for x in 0..<w {
                 if colLum[x] < darkThreshold {
                     if curStart < 0 { curStart = x }
                 } else if curStart >= 0 {
-                    spans.append((curStart, x))
+                    rawSpans.append((curStart, x))
                     curStart = -1
                 }
             }
             if curStart >= 0 {
-                spans.append((curStart, w))
+                rawSpans.append((curStart, w))
+            }
+
+            // Reject outer window borders/letterboxes before bridging so dark outer backgrounds never merge into the gear!
+            let innerSpans = rawSpans.filter { s, e in
+                s > edgeMargin && e < (w - edgeMargin) && (e - s) >= max(8, Int(Double(w) * 0.025))
+            }
+
+            // Build candidate spans: raw inner spans plus gap-bridged contiguous runs (ignoring bright side rails).
+            var candidates: [(Int, Int)] = innerSpans
+            if innerSpans.count >= 2 {
+                var mergedStart = innerSpans[0].0
+                var mergedEnd = innerSpans[0].1
+                for i in 1..<innerSpans.count {
+                    let (ns, ne) = innerSpans[i]
+                    let gap = ns - mergedEnd
+                    if gap <= maxInteriorGap {
+                        mergedEnd = ne
+                        candidates.append((mergedStart, mergedEnd))
+                    } else {
+                        mergedStart = ns
+                        mergedEnd = ne
+                    }
+                }
             }
 
             var best: (start: Int, end: Int, score: Double)?
-            for (s, e) in spans {
-                // Reject outer window borders/letterboxes touching left or right edge
+            for (s, e) in candidates {
                 if s <= edgeMargin || e >= (w - edgeMargin) { continue }
                 let len = e - s
                 let frac = Double(len) / Double(w)
@@ -338,9 +362,11 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 let rightRailPeak = (e..<rightRailEnd).map { colMean[$0] }.max() ?? 0
                 let railBonus = min(leftRailPeak, rightRailPeak)
 
-                // Prefer centered/standard gear spans with strong side rails
+                // Prefer centered/standard gear spans with strong symmetric side rails (avoid bridging into outer dark BGA)
                 let centerDist = abs((Double(s + e) * 0.5 / Double(w)) - 0.5)
-                let score = railBonus * 2.0 + frac * 100.0 - centerDist * 25.0
+                let symmetryPenalty = abs(leftRailPeak - rightRailPeak) * 0.4
+                let railFloorBonus = railBonus >= 45.0 ? 80.0 : 0.0
+                let score = railBonus * 2.5 + railFloorBonus + frac * 110.0 - centerDist * 45.0 - symmetryPenalty
                 if best == nil || score > best!.score {
                     best = (s, e, score)
                 }
@@ -349,14 +375,16 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         }
 
         // First try strict pitch-black gear interior (separates gear from dark BGA-OFF background),
-        // then relax slightly for brighter gear themes.
-        let picked = findBestSpan(darkThreshold: 12.0) ?? findBestSpan(darkThreshold: 22.0)
+        // then relax slightly for brighter gear themes or active key beams.
+        let picked = findBestSpan(darkThreshold: 12.0)
+            ?? findBestSpan(darkThreshold: 24.0)
+            ?? findBestSpan(darkThreshold: 38.0)
         guard let picked else { return nil }
         return (Double(picked.start) / Double(w), Double(picked.end) / Double(w))
     }
 
     /// Auto-detects horizontal gear boundaries (`left`, `right`) AND the vertical `judgmentLineY` center
-    /// by locating the full-width horizontal judgment bar right below the dark note track.
+    /// by locating the full-width uniform horizontal judgment bar right below the dark note track.
     public static func autoDetectGearGeometry(from image: CGImage) -> (left: Double, right: Double, judgmentLineY: Double?)? {
         guard let horiz = autoDetectGearHorizontalBounds(from: image) else { return nil }
         let w = image.width
@@ -377,82 +405,123 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         let bytes = data.assumingMemoryBound(to: UInt8.self)
 
         let gearW = horiz.right - horiz.left
-        let x0 = max(0, Int((horiz.left + gearW * 0.06) * Double(w)))
-        let x1 = min(w, Int((horiz.right - gearW * 0.06) * Double(w)))
+        let x0 = max(0, Int((horiz.left + gearW * 0.05) * Double(w)))
+        let x1 = min(w, Int((horiz.right - gearW * 0.05) * Double(w)))
         guard x1 > x0 + 16 else { return (horiz.left, horiz.right, nil) }
         let xStep = max(1, (x1 - x0) / 80)
 
         let yMin = Int(Double(h) * 0.48)
         let yMax = min(h - 2, Int(Double(h) * 0.88))
         var rowMean = [Double](repeating: 0, count: h)
+        var rowStd = [Double](repeating: 255, count: h)
         var rowDarkFrac = [Double](repeating: 1, count: h)
+        var rowP20 = [Double](repeating: 0, count: h)
+        var rowVals: [Int] = []
+        rowVals.reserveCapacity(90)
 
         for y in yMin...yMax {
+            rowVals.removeAll(keepingCapacity: true)
             var sum = 0
             var dark = 0
-            var cnt = 0
             var x = x0
             while x < x1 {
                 let off = (y * w + x) * 4
                 let lum = (Int(bytes[off + 2]) * 77 + Int(bytes[off + 1]) * 150 + Int(bytes[off]) * 29) >> 8
+                rowVals.append(lum)
                 sum += lum
                 if lum < 26 { dark += 1 }
-                cnt += 1
                 x += xStep
             }
-            if cnt > 0 {
-                rowMean[y] = Double(sum) / Double(cnt)
-                rowDarkFrac[y] = Double(dark) / Double(cnt)
+            if !rowVals.isEmpty {
+                let mean = Double(sum) / Double(rowVals.count)
+                var varSum = 0.0
+                for v in rowVals {
+                    let d = Double(v) - mean
+                    varSum += d * d
+                }
+                rowMean[y] = mean
+                rowStd[y] = sqrt(varSum / Double(rowVals.count))
+                rowDarkFrac[y] = Double(dark) / Double(rowVals.count)
+                rowVals.sort()
+                rowP20[y] = Double(rowVals[min(rowVals.count - 1, Int(Double(rowVals.count) * 0.20))])
             }
         }
 
-        // Walk downward from y = 55%..85% looking for the first full-width bright bar (`darkFrac <= 0.25`)
-        // at least ~0.8% tall (ignores thin 1-2px horizontal beat lines above the bar!)
-        // immediately below a predominantly dark lane track (`aboveDarkFrac >= 0.50`, `meanLum` jump >= +25).
-        let lookbackPx = max(8, Int(Double(h) * 0.035))
-        let minBarHeight = max(4, Int(Double(h) * 0.008))
-        let maxBarHeight = max(8, Int(Double(h) * 0.045))
-        let scanStart = max(yMin + lookbackPx, Int(Double(h) * 0.55))
+        // Scan y = 58%..85% for full-width uniform horizontal bars (true judgment bar spans >=85% of the gear
+        // with low horizontal variance, whereas MAX 100% text / hit explosions have dark gaps or high variance).
+        let lookbackNear = max(8, Int(Double(h) * 0.035))
+        let lookbackFar = max(24, Int(Double(h) * 0.14))
+        let minBarHeight = max(3, Int(Double(h) * 0.006))
+        let maxBarHeight = max(10, Int(Double(h) * 0.045))
+        let scanStart = max(yMin + lookbackNear, Int(Double(h) * 0.58))
         let scanEnd = min(yMax - 4, Int(Double(h) * 0.85))
-        var barStartY: Int?
-        var barEndY: Int?
 
+        struct BarCandidate {
+            let startY: Int
+            let endY: Int
+            let score: Double
+        }
+
+        var candidates: [BarCandidate] = []
         var y = scanStart
         while y <= scanEnd {
-            let aboveStart = max(yMin, y - lookbackPx)
-            let aboveEnd = max(aboveStart + 1, y - max(2, lookbackPx / 4))
-            var aboveLumSum = 0.0
-            var aboveDarkSum = 0.0
-            var aboveCnt = 0
-            for ay in aboveStart..<aboveEnd {
-                aboveLumSum += rowMean[ay]
-                aboveDarkSum += rowDarkFrac[ay]
-                aboveCnt += 1
-            }
-            let aboveLum = aboveCnt > 0 ? aboveLumSum / Double(aboveCnt) : 255
-            let aboveDark = aboveCnt > 0 ? aboveDarkSum / Double(aboveCnt) : 0
-
-            let isFullWidthBar = rowDarkFrac[y] <= 0.25 && rowMean[y] >= max(42.0, aboveLum + 25.0)
-            if isFullWidthBar && aboveDark >= 0.48 && aboveLum <= 30.0 {
+            let isBrightBarBelowTrack = {
+                // Only consider candidate bars whose top edge is below the dark play track (not key-deck panels below the bar!)
+                let aboveBandStart = max(yMin, y - lookbackFar)
+                let aboveBandEnd = max(aboveBandStart + 1, y - lookbackNear)
+                let farDark = (aboveBandStart..<aboveBandEnd).map { rowDarkFrac[$0] }.reduce(0, +) / Double(aboveBandEnd - aboveBandStart)
+                let nearStart = max(yMin, y - lookbackNear)
+                let nearEnd = max(nearStart + 1, y - max(2, lookbackNear / 4))
+                let nearDark = (nearStart..<nearEnd).map { rowDarkFrac[$0] }.reduce(0, +) / Double(nearEnd - nearStart)
+                return (nearDark >= 0.35) || (farDark >= 0.45 && nearDark >= 0.10)
+            }()
+            let isUniformBrightRow = rowDarkFrac[y] <= 0.15 && rowP20[y] >= 36.0 && rowMean[y] >= 48.0
+            if isUniformBrightRow && isBrightBarBelowTrack {
                 var e = y
-                while e + 1 <= scanEnd && (e - y) < maxBarHeight && rowDarkFrac[e + 1] <= 0.30 && rowMean[e + 1] >= 40.0 {
+                while e + 1 <= scanEnd
+                    && (e - y) < maxBarHeight
+                    && rowDarkFrac[e + 1] <= 0.22
+                    && rowP20[e + 1] >= 30.0
+                    && rowMean[e + 1] >= 44.0 {
                     e += 1
                 }
-                if (e - y + 1) >= minBarHeight {
-                    barStartY = y
-                    barEndY = e
-                    break
-                } else {
-                    // Thin beat line / transient flash — skip and keep scanning down to the real judgment bar
-                    y = e + 1
-                    continue
+                let barH = e - y + 1
+                if barH >= minBarHeight {
+                    let nearStart = max(yMin, y - lookbackNear)
+                    let nearEnd = max(nearStart + 1, y - max(2, lookbackNear / 4))
+                    let nearDark = (nearStart..<nearEnd).map { rowDarkFrac[$0] }.reduce(0, +) / Double(nearEnd - nearStart)
+
+                    let avgMean = (y...e).map { rowMean[$0] }.reduce(0, +) / Double(barH)
+                    let avgStd = (y...e).map { rowStd[$0] }.reduce(0, +) / Double(barH)
+                    let avgDark = (y...e).map { rowDarkFrac[$0] }.reduce(0, +) / Double(barH)
+
+                    let belowStart = min(yMax, e + 2)
+                    let belowEnd = min(yMax, e + max(6, Int(Double(h) * 0.03)))
+                    let belowMean = belowEnd > belowStart
+                        ? (belowStart..<belowEnd).map { rowMean[$0] }.reduce(0, +) / Double(belowEnd - belowStart)
+                        : avgMean
+
+                    if avgStd <= 72.0 {
+                        let centerFrac = (Double(y + e) * 0.5) / Double(h)
+                        let uniformityBonus = max(0.0, 75.0 - avgStd) * 1.4
+                        let coverageBonus = (1.0 - avgDark) * 55.0
+                        let belowDropBonus = max(0.0, avgMean - belowMean) * 0.6
+                        let positionBonus = (centerFrac >= 0.68 && centerFrac <= 0.80) ? 35.0 : 0.0
+                        // Prefer the topmost full-width bar right at the bottom of the dark note track over lower key-deck bars
+                        let topmostBonus = candidates.isEmpty ? 30.0 : 0.0
+                        let nearCleanBonus = nearDark * 25.0
+                        let score = uniformityBonus + coverageBonus + belowDropBonus + positionBonus + topmostBonus + nearCleanBonus
+                        candidates.append(BarCandidate(startY: y, endY: e, score: score))
+                    }
                 }
+                y = e + 1
+                continue
             }
             y += 1
         }
 
-        if let s = barStartY, let e = barEndY {
-            let centerY = (Double(s + e) * 0.5) / Double(h)
+        if let best = candidates.max(by: { $0.score < $1.score }) {
+            let centerY = (Double(best.startY + best.endY) * 0.5) / Double(h)
             return (horiz.left, horiz.right, centerY)
         }
         return (horiz.left, horiz.right, nil)
@@ -484,6 +553,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var isKeySessionActive = false
     private var focusObserver: NSObjectProtocol?
     private var keyCodeToLane: [UInt16: Int] = [:]
+    private var openDownKeyCodes: Set<UInt16> = []
     private var recordedKeyDownCount = 0
     private var lastKeyActivitySec: Double = -10
 
@@ -493,6 +563,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var sessionStartHostSec: Double = 0
     private var framesProcessed = 0
     private var lastCapturedHeight: Int = 720
+    private var lastWindowSize: (width: Int, height: Int)?
     private var initialContentWidth: Int = 0
     private var initialContentHeight: Int = 0
     private var initialBufferWidth: Int = 0
@@ -513,6 +584,11 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var telemetryTimer: DispatchSourceTimer?
     private var onTelemetry: (@Sendable (LiveSyncTelemetry) -> Void)?
     private var onStreamError: (@Sendable (String) -> Void)?
+
+    /// Window size `(width, height)` observed when live capture started.
+    public var capturedWindowSize: (width: Int, height: Int)? {
+        stateLock.withLock { lastWindowSize }
+    }
 
     deinit {
         stopTelemetryTimer()
@@ -576,6 +652,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         keyLock.withLock {
             self.targetPID = ownerPID
             self.keyCodeToLane = keyMap
+            self.openDownKeyCodes.removeAll()
             self.keyEvents.removeAll()
             self.recordedKeyDownCount = 0
             self.lastKeyActivitySec = -10
@@ -591,6 +668,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             self.observedFastCount = 0
             self.observedSlowCount = 0
             self.framesProcessed = 0
+            self.lastWindowSize = (width: Int(window.frame.width), height: Int(window.frame.height))
             self.initialContentWidth = 0
             self.initialContentHeight = 0
             self.initialBufferWidth = 0
@@ -988,12 +1066,19 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         let tsSec = Double(event.timestamp) / 1_000_000_000.0
 
         keyLock.withLock {
-            guard isKeySessionActive, isGameFocused, let lane = keyCodeToLane[keyCode] else {
+            guard isKeySessionActive, let lane = keyCodeToLane[keyCode] else {
                 return
             }
             if isDown {
+                guard isGameFocused else { return }
+                openDownKeyCodes.insert(keyCode)
                 recordedKeyDownCount += 1
                 lastKeyActivitySec = max(lastKeyActivitySec, tsSec)
+            } else {
+                // Allow keyUp even right after focus leaves DJMAX so an already-pressed lane key
+                // closes its physical hold interval cleanly without leaking unfocused typing from other apps.
+                let wasHeld = openDownKeyCodes.remove(keyCode) != nil
+                guard isGameFocused || wasHeld else { return }
             }
             keyEvents.append(LaneKeyPressEvent(lane: lane, timestampSec: tsSec, isDown: isDown, keyCode: keyCode))
         }
@@ -1009,10 +1094,12 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             stateLock.unlock()
             return
         }
-        // Only run Vision OCR while actively playing (recent note arrival or lane key press within 1.2s)
+        // Only run Vision OCR while actively playing on a verified gameplay frame with recent key press
         // so song-select menus, pause overlays, and result screens between songs never emit fake FAST/SLOW labels!
+        let inGameplayFrame = tracker?.isLastFrameGameplay ?? true
+        let hasRecentKey = (timestampSec - lastKeyAct) <= 1.2
         let lastGameplayAct = max(lastArrivalActivitySec, lastKeyAct)
-        let isActivelyPlaying = (timestampSec - lastGameplayAct) <= 1.2
+        let isActivelyPlaying = inGameplayFrame && hasRecentKey && (timestampSec - lastGameplayAct) <= 1.2
         let shouldRun = isActivelyPlaying && !isVisionBusy && (timestampSec - lastVisionScanSec >= 0.065)
         if shouldRun {
             isVisionBusy = true
@@ -1070,6 +1157,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 if text.contains("SLOW") { sawSlow = true }
             }
             guard let self else { return }
+            let latestKeyAct = self.keyLock.withLock { self.lastKeyActivitySec }
             self.stateLock.lock()
             guard self.sessionGeneration == generation, self.isRunningSession else {
                 self.stateLock.unlock()
@@ -1081,10 +1169,12 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             self.lastVisionSawSlow = sawSlow
             if sawFast != sawSlow {
                 // Pure rising-edge trigger (`dt >= 0.12s`) prevents a single ~300ms DJMAX flash from double-counting
-                // onto an adjacent MAX 100% note, while allowing sustained intentional FAST/SLOW streams (`dt >= 0.55s`).
+                // onto an adjacent MAX 100% note, while allowing sustained intentional FAST/SLOW streams (`dt >= 0.55s`)
+                // ONLY when a fresh key press happened after the previous label.
                 let isRisingEdge = sawFast ? !prevFast : !prevSlow
                 let dt = timestampSec - self.lastVisionLabelSec
-                if (isRisingEdge && dt >= 0.12) || dt >= 0.55 {
+                let hasNewKeySinceLastLabel = latestKeyAct > (self.lastVisionLabelSec + 0.02)
+                if (isRisingEdge && dt >= 0.12) || (dt >= 0.55 && hasNewKeySinceLastLabel) {
                     self.lastVisionLabelSec = timestampSec
                     self.gameLabels.append(GameJudgmentLabelEvent(timestampSec: timestampSec, isFast: sawFast))
                     if sawFast {

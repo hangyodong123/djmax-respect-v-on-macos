@@ -1232,4 +1232,410 @@ struct DJMAXCoreTests {
         let rateBreak = SyncEstimator.djmaxRatePct(errorsMs: [win + 11.0 * (win * 0.4)], halfWindowMs: win)
         #expect(abs(rateBreak - 0.0) < 0.001)
     }
+
+    @Test("Gameplay gate blocks menu/result screens, rejects SIDE TRACK boxes, prevents greedy press stealing, and guards RATE outliers")
+    func testSyncCalibratorRegressionGuards() {
+        let w = 640
+        let h = 480
+        let bpr = w * 4
+        let layout = GearLayoutConfig(
+            buttonMode: .fourB,
+            gearLeft: 0.25,
+            gearRight: 0.75,
+            gearTop: 0.05,
+            judgmentLineY: 0.80
+        )
+
+        // 1. Non-gameplay screen (bright gray result/song-select background with moving bright bar) -> 0 arrivals!
+        let menuTracker = LaneNoteTracker(layout: layout)
+        var buffer = [UInt8](repeating: 0, count: h * bpr)
+        var menuEmitted: [NoteArrivalEvent] = []
+        for f in 0..<30 {
+            let t = Double(f) / 60.0
+            for i in stride(from: 0, to: buffer.count, by: 4) {
+                buffer[i] = 60; buffer[i + 1] = 58; buffer[i + 2] = 55; buffer[i + 3] = 255
+            }
+            // Moving bright UI banner inside lane 0
+            let barY = 120 + f * 8
+            for y in max(0, barY - 8)...min(h - 1, barY + 8) {
+                for x in 170..<230 {
+                    let off = y * bpr + x * 4
+                    buffer[off] = 240; buffer[off + 1] = 240; buffer[off + 2] = 240; buffer[off + 3] = 255
+                }
+            }
+            buffer.withUnsafeBufferPointer { ptr in
+                menuEmitted.append(contentsOf: menuTracker.processBGRAFrame(
+                    baseAddress: ptr.baseAddress!,
+                    width: w,
+                    height: h,
+                    bytesPerRow: bpr,
+                    timestampSec: t
+                ))
+            }
+        }
+        #expect(menuEmitted.isEmpty)
+        #expect(!menuTracker.isLastFrameGameplay)
+
+        // 2. Mint-green SIDE TRACK box descending across Lanes 0+1 -> 0 false tap arrivals!
+        let sideTracker = LaneNoteTracker(layout: layout)
+        var sideEmitted: [NoteArrivalEvent] = []
+        for f in 0..<40 {
+            let t = Double(f) / 60.0
+            _ = buffer.withUnsafeMutableBytes { memset($0.baseAddress!, 0, $0.count) }
+            let boxTop = 60 + f * 10
+            let boxBot = boxTop + 56
+            let x0 = Int(Double(w) * 0.25)
+            let x1 = Int(Double(w) * 0.50)
+            for y in max(0, boxTop - 16)...min(h - 1, boxBot + 16) {
+                for x in x0..<x1 {
+                    let off = y * bpr + x * 4
+                    if y >= boxBot - 12 && y <= boxBot {
+                        // Bright mint-cyan bottom bar of SIDE TRACK
+                        buffer[off] = 225; buffer[off + 1] = 250; buffer[off + 2] = 80; buffer[off + 3] = 255
+                    } else if y >= boxTop && y < boxBot - 12 {
+                        // Mint-green SIDE TRACK interior
+                        buffer[off] = 100; buffer[off + 1] = 140; buffer[off + 2] = 50; buffer[off + 3] = 255
+                    } else {
+                        // Surrounding green glow
+                        buffer[off] = 24; buffer[off + 1] = 36; buffer[off + 2] = 5; buffer[off + 3] = 255
+                    }
+                }
+            }
+            buffer.withUnsafeBufferPointer { ptr in
+                sideEmitted.append(contentsOf: sideTracker.processBGRAFrame(
+                    baseAddress: ptr.baseAddress!,
+                    width: w,
+                    height: h,
+                    bytesPerRow: bpr,
+                    timestampSec: t
+                ))
+            }
+        }
+        #expect(sideEmitted.isEmpty)
+
+        // 3. Closest-distance-first matching prevents an earlier ghost arrival (55ms early) from stealing the real key press!
+        var arrivals: [NoteArrivalEvent] = []
+        var keys: [LaneKeyPressEvent] = []
+        for i in 0..<120 {
+            let lane = i % 4
+            let tReal = 2.0 + Double(i) * 0.30
+            arrivals.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: tReal - 0.055, scrollSpeedPxPerSec: 1050, observations: 5, fitResidualPx: 1.5))
+            arrivals.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: tReal, scrollSpeedPxPerSec: 1050, observations: 8, fitResidualPx: 0.5))
+            let tPress = tReal - 0.0325
+            keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tPress, isDown: true))
+            keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tPress + 0.04, isDown: false))
+        }
+        let report = SyncEstimator.analyze(
+            arrivals: arrivals,
+            keyEvents: keys,
+            mode: .autoCenter,
+            currentInGameTiming: 22,
+            fallbackZeroBiasAtTimingZeroMs: 10.5,
+            expectedLaneCount: 4
+        )
+        #expect(report.matchedNotes == 120)
+        #expect(abs(report.effectiveMeanErrorMs) < 0.5)
+        #expect(report.recommendedInGameTiming == 22)
+        #expect(report.timingDelta == 0)
+
+        // 4. Outlier-resistant recommendTiming: 5% extreme +70..+95ms ghost outliers must NOT drag +18 down to +6!
+        var contaminated: [Double] = []
+        for i in 0..<900 {
+            contaminated.append(4.0 + Double((i % 9) - 4) * 3.0) // centered at +4.0ms, ±12ms spread
+        }
+        for i in 0..<50 {
+            contaminated.append(70.0 + Double(i % 25)) // extreme late ghost mismatches
+        }
+        let rec = SyncEstimator.recommendTiming(
+            alignedErrorsMs: contaminated,
+            playedTiming: 22,
+            halfWindowMs: SyncJudgmentWindow.normal.halfWindowMs
+        )
+        #expect(rec.recommendedTiming == 18)
+        #expect(rec.delta == -4)
+        #expect(rec.currentRatePct >= 99.5)
+
+        // 5. Auto-detect gear geometry survives a tall blue long note covering 70% of Lane 3!
+        let gw = 640
+        let gh = 376
+        var imgBytes = [UInt8](repeating: 0, count: gw * gh * 4)
+        for i in stride(from: 0, to: imgBytes.count, by: 4) {
+            imgBytes[i] = 35; imgBytes[i + 1] = 35; imgBytes[i + 2] = 35; imgBytes[i + 3] = 255
+        }
+        let gL = Int(Double(gw) * 0.365)
+        let gR = Int(Double(gw) * 0.635)
+        let jY = Int(Double(gh) * 0.713)
+        for y in 20..<jY {
+            for x in gL..<gR {
+                let off = (y * gw + x) * 4
+                imgBytes[off] = 0; imgBytes[off + 1] = 0; imgBytes[off + 2] = 0; imgBytes[off + 3] = 255
+            }
+            for x in (gL - 5)..<gL {
+                let off = (y * gw + x) * 4
+                imgBytes[off] = 90; imgBytes[off + 1] = 70; imgBytes[off + 2] = 230; imgBytes[off + 3] = 255
+            }
+            for x in gR..<(gR + 5) {
+                let off = (y * gw + x) * 4
+                imgBytes[off] = 50; imgBytes[off + 1] = 220; imgBytes[off + 2] = 240; imgBytes[off + 3] = 255
+            }
+        }
+        let lane3X0 = gL + (gR - gL) / 2 + 2
+        let lane3X1 = gL + (gR - gL) * 3 / 4 - 2
+        for y in 20..<220 {
+            for x in lane3X0..<lane3X1 {
+                let off = (y * gw + x) * 4
+                imgBytes[off] = 240; imgBytes[off + 1] = 160; imgBytes[off + 2] = 60; imgBytes[off + 3] = 255
+            }
+        }
+        for y in (jY - 3)...(jY + 3) {
+            for x in gL..<gR {
+                let off = (y * gw + x) * 4
+                imgBytes[off] = 80; imgBytes[off + 1] = 210; imgBytes[off + 2] = 240; imgBytes[off + 3] = 255
+            }
+        }
+        let imgData = Data(imgBytes) as CFData
+        let provider = CGDataProvider(data: imgData)!
+        let cgImg = CGImage(
+            width: gw,
+            height: gh,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: gw * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )!
+        let geom = LiveSyncCalibrator.autoDetectGearGeometry(from: cgImg)
+        #expect(geom != nil)
+        if let geom {
+            #expect(abs(geom.left - 0.365) < 0.015)
+            #expect(abs(geom.right - 0.635) < 0.015)
+            #expect(geom.judgmentLineY != nil)
+            if let jy = geom.judgmentLineY {
+                #expect(abs(jy - 0.713) < 0.015)
+            }
+        }
+    }
+
+    @Test("Held long-note body drops, blind low-detection warning, per-lane chatter, RATE non-regression, and env signature mismatch")
+    func testPragmaticDmJudgeInspiredGuards() {
+        // 1. `held_since` drops fake long-note body arrivals while key is physically held down (>120ms & outside match window),
+        //    yet preserves an early-pressed tap note that the player keeps holding!
+        var arrivals: [NoteArrivalEvent] = []
+        var keys: [LaneKeyPressEvent] = []
+        for i in 0..<80 {
+            let lane = i % 4
+            let tHead = 2.0 + Double(i) * 0.60
+            arrivals.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: tHead, scrollSpeedPxPerSec: 1050, observations: 8, fitResidualPx: 0.5))
+            arrivals.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: tHead + 0.220, scrollSpeedPxPerSec: 1050, observations: 5, fitResidualPx: 1.0))
+            let tDown = tHead - 0.030
+            keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tDown, isDown: true))
+            keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tHead + 0.350, isDown: false))
+            if lane == 1 && i < 16 {
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tHead + 0.362, isDown: true))
+                keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tHead + 0.380, isDown: false))
+            }
+        }
+        let holdReport = SyncEstimator.analyze(
+            arrivals: arrivals,
+            keyEvents: keys,
+            mode: .autoCenter,
+            currentInGameTiming: 20,
+            fallbackZeroBiasAtTimingZeroMs: 10.0,
+            expectedLaneCount: 4
+        )
+        #expect(holdReport.heldBodyDrops == 80)
+        #expect(holdReport.detectedArrivals == 80)
+        #expect(holdReport.matchedNotes == 80)
+        #expect(holdReport.chatterByLane[1] == 4)
+        #expect(holdReport.isLowDetectionWarning == false)
+        #expect(abs(holdReport.effectiveMeanErrorMs) < 0.5)
+
+        // 2. Blind / low-detection warning triggers when >65% of notes are missed (e.g. FADE IN effector)
+        var blindArrivals: [NoteArrivalEvent] = []
+        var blindKeys: [LaneKeyPressEvent] = []
+        for i in 0..<240 {
+            let lane = i % 4
+            let t = 2.0 + Double(i) * 0.15
+            blindKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: t, isDown: true))
+            blindKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: t + 0.04, isDown: false))
+            if i % 4 == 0 {
+                blindArrivals.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: t, scrollSpeedPxPerSec: 1050, observations: 7, fitResidualPx: 0.6))
+            }
+        }
+        let blindReport = SyncEstimator.analyze(
+            arrivals: blindArrivals,
+            keyEvents: blindKeys,
+            mode: .autoCenter,
+            currentInGameTiming: 0,
+            fallbackZeroBiasAtTimingZeroMs: 0.0,
+            expectedLaneCount: 4
+        )
+        #expect(blindReport.isLowDetectionWarning == true)
+        #expect(blindReport.isSevereDetectionFailure == true)
+        #expect(blindReport.confidence == .low)
+
+        // 3. RATE non-regression guard: recommendTiming never recommends a setting with significantly lower expected RATE
+        let asymmetric = Array(repeating: 0.0, count: 100) + Array(repeating: -41.5, count: 20) + Array(repeating: 38.0, count: 5)
+        let rec = SyncEstimator.recommendTiming(
+            alignedErrorsMs: asymmetric,
+            playedTiming: 20,
+            halfWindowMs: SyncJudgmentWindow.normal.halfWindowMs
+        )
+        #expect(rec.bestRatePct >= rec.currentRatePct - 1e-9)
+
+        // 4. Calibration environment mismatch detection (display / Hz / FPS cap / window size)
+        let savedSig = GearLayoutConfig.makeCalibrationEnvSignature(
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165,
+            targetRefreshRate: 0,
+            windowSize: (1280, 752)
+        )
+        #expect(GearLayoutConfig.calibrationEnvMismatchReason(
+            savedSignature: savedSig,
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165,
+            targetRefreshRate: 0,
+            windowSize: nil
+        ) == nil)
+        let monDiff = GearLayoutConfig.calibrationEnvMismatchReason(
+            savedSignature: savedSig,
+            displayName: "내장 Retina 디스플레이",
+            displayRefreshHz: 120,
+            targetRefreshRate: 0,
+            windowSize: nil
+        )
+        #expect(monDiff != nil && monDiff!.contains("모니터/주사율"))
+        let resDiff = GearLayoutConfig.calibrationEnvMismatchReason(
+            savedSignature: savedSig,
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165,
+            targetRefreshRate: 120,
+            windowSize: (1600, 932)
+        )
+        #expect(resDiff != nil && resDiff!.contains("프레임 제한") && resDiff!.contains("창 해상도"))
+    }
+
+    @Test("Multi-round pooled timing summary combines rounds across different played timings onto one zero-axis")
+    func testMultiRoundPooledTimingSummary() {
+        let single = [PooledRoundSample(playedTiming: 22, errorMs: 0.8, matchedNotes: 902)]
+        #expect(SyncEstimator.summarizePooledRounds(single) == nil)
+
+        let r1Zero = (0..<902).map { -21.2 + Double(($0 % 9) - 4) * 2.5 }
+        let r2Zero = (0..<1261).map { -18.2 + Double(($0 % 9) - 4) * 2.5 }
+        let r3Zero = (0..<1265).map { -17.8 + Double(($0 % 9) - 4) * 2.5 }
+        let allThree = [
+            PooledRoundSample(playedTiming: 22, errorMs: 0.8, matchedNotes: 902, normalizedZeroErrorsMs: r1Zero),
+            PooledRoundSample(playedTiming: 22, errorMs: 3.8, matchedNotes: 1261, normalizedZeroErrorsMs: r2Zero),
+            PooledRoundSample(playedTiming: 18, errorMs: 0.2, matchedNotes: 1265, normalizedZeroErrorsMs: r3Zero)
+        ]
+        let pooled3 = SyncEstimator.summarizePooledRounds(allThree)
+        #expect(pooled3 != nil)
+        if let p = pooled3 {
+            #expect(p.roundCount == 3)
+            #expect(p.totalMatchedNotes == 3428)
+            #expect(abs(p.weightedOptimalTiming - 18.84) < 0.05)
+            #expect(p.recommendedTiming == 19)
+            #expect(abs(p.minImpliedTiming - 17.8) < 0.01)
+            #expect(abs(p.maxImpliedTiming - 21.2) < 0.01)
+            #expect(abs(p.spreadMs - 3.4) < 0.05)
+        }
+
+        let distinctTwo = [allThree[0], allThree[2]]
+        let pooled2 = SyncEstimator.summarizePooledRounds(distinctTwo)
+        #expect(pooled2 != nil)
+        if let p2 = pooled2 {
+            #expect(p2.roundCount == 2)
+            #expect(p2.totalMatchedNotes == 2167)
+            #expect(abs(p2.weightedOptimalTiming - 19.22) < 0.05)
+            #expect(p2.recommendedTiming == 19)
+        }
+    }
+
+    @Test("Edge-case guards: dropped keyUp does not wipe lane, 5B dual-center overlap preserved, moderate low-detection is non-blocking, and 1-note 0.01% RATE noise does not hijack +4ms recommendation")
+    func testCrossReviewedEdgeCaseGuards() {
+        // 1. A single dropped keyUp on Lane 0 before 60 normal notes must NEVER wipe out subsequent notes!
+        var arrivals: [NoteArrivalEvent] = []
+        var keys: [LaneKeyPressEvent] = []
+        keys.append(LaneKeyPressEvent(lane: 0, timestampSec: 1.0, isDown: true))
+        for i in 0..<60 {
+            let lane = i % 4
+            let tArr = 5.0 + Double(i) * 0.25
+            arrivals.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: tArr, scrollSpeedPxPerSec: 1050, observations: 8, fitResidualPx: 0.4))
+            keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tArr - 0.020, isDown: true))
+            keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tArr + 0.030, isDown: false))
+        }
+        let dropReport = SyncEstimator.analyze(
+            arrivals: arrivals,
+            keyEvents: keys,
+            mode: .autoCenter,
+            currentInGameTiming: 20,
+            fallbackZeroBiasAtTimingZeroMs: 0.0,
+            expectedLaneCount: 4
+        )
+        #expect(dropReport.heldBodyDrops == 0)
+        #expect(dropReport.matchedNotes == 60)
+
+        // 1b. 5B dual center key (F=3 held while J=38 freshly tapped on Lane 2): fresh J hit must NOT be dropped by held_since!
+        let fiveBArr = [
+            NoteArrivalEvent(lane: 2, arrivalTimeSec: 1.000, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.3),
+            NoteArrivalEvent(lane: 2, arrivalTimeSec: 1.250, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.3)
+        ]
+        let fiveBKeys = [
+            LaneKeyPressEvent(lane: 2, timestampSec: 1.000, isDown: true, keyCode: 3),   // F pressed and held across 1.250s
+            LaneKeyPressEvent(lane: 2, timestampSec: 1.250, isDown: true, keyCode: 38),  // J freshly pressed for second note!
+            LaneKeyPressEvent(lane: 2, timestampSec: 1.300, isDown: false, keyCode: 38),
+            LaneKeyPressEvent(lane: 2, timestampSec: 1.400, isDown: false, keyCode: 3)
+        ]
+        let fiveBOverlapReport = SyncEstimator.analyze(
+            arrivals: fiveBArr,
+            keyEvents: fiveBKeys,
+            mode: .autoCenter,
+            currentInGameTiming: 0,
+            fallbackZeroBiasAtTimingZeroMs: 0.0,
+            expectedLaneCount: 5
+        )
+        #expect(fiveBOverlapReport.heldBodyDrops == 0)
+        #expect(fiveBOverlapReport.matchedNotes == 2)
+
+        // 2. Moderate low detection (~50%, e.g. long-note-heavy chart) -> advisory warning ONLY, NOT severe hard-block!
+        var modArrivals: [NoteArrivalEvent] = []
+        var modKeys: [LaneKeyPressEvent] = []
+        for i in 0..<200 {
+            let lane = i % 4
+            let t = 2.0 + Double(i) * 0.20
+            modKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: t, isDown: true))
+            modKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: t + 0.04, isDown: false))
+            if i % 10 < 5 {
+                modArrivals.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: t, scrollSpeedPxPerSec: 1050, observations: 7, fitResidualPx: 0.5))
+            }
+        }
+        let modReport = SyncEstimator.analyze(
+            arrivals: modArrivals,
+            keyEvents: modKeys,
+            mode: .autoCenter,
+            currentInGameTiming: 0,
+            fallbackZeroBiasAtTimingZeroMs: 0.0,
+            expectedLaneCount: 4
+        )
+        #expect(modReport.isLowDetectionWarning == true)
+        #expect(modReport.isSevereDetectionFailure == false)
+        #expect(modReport.confidence != .low)
+
+        // 3. 2-SE RATE non-regression guard: a single lucky edge note (-40ms) making current +22 0.01% higher than +18
+        //    on a genuine +4.0ms SLOW 1000-note play must STILL recommend +18 (delta = -4), never falsely lock to +22!
+        var errors = Array(repeating: 4.0, count: 998)
+        errors.append(-40.0)
+        errors.append(4.0)
+        let rec = SyncEstimator.recommendTiming(
+            alignedErrorsMs: errors,
+            playedTiming: 22,
+            halfWindowMs: SyncJudgmentWindow.normal.halfWindowMs
+        )
+        #expect(rec.recommendedTiming == 18)
+        #expect(rec.delta == -4)
+    }
 }

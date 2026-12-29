@@ -222,6 +222,27 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Lightweight metadata-only probe of the running `DJMAX RESPECT V` window's host display and dimensions
+    /// (zero pixel capture, never triggers a macOS permission dialog). Resolves dual-monitor mismatches as soon
+    /// as the Sync Calibrator sheet opens.
+    public static func probeGameWindowContext() async -> (
+        displayName: String?,
+        displayRefreshHz: Int?,
+        windowSize: (width: Int, height: Int),
+        windowAspect: Double
+    )? {
+        guard hasScreenRecordingPermission() else { return nil }
+        guard let window = try? await findDJMAXWindow() else { return nil }
+        let w = Int(window.frame.width)
+        let h = Int(window.frame.height)
+        guard w > 0, h > 0 else { return nil }
+        let aspect = Double(w) / Double(h)
+        let hostDisplay = await MainActor.run {
+            HardwareDetector.displayInfo(forWindowFrameCG: window.frame)
+        }
+        return (hostDisplay?.name, hostDisplay?.maxRefreshHz, (w, h), aspect)
+    }
+
     /// Captures a single clean screenshot of the running `DJMAX RESPECT V` window for visual gear setup.
     public static func captureGameSnapshot() async throws -> CapturedGameSnapshot {
         guard hasScreenRecordingPermission() else {

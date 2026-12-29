@@ -167,6 +167,8 @@ public struct PooledTimingSummary: Sendable, Equatable {
     public let minImpliedTiming: Double
     public let maxImpliedTiming: Double
     public let spreadMs: Double
+    /// Pooled IQR-based timing jitter (`IQR / 1.349`, ms) across all normalized round notes when available.
+    public let robustJitterMs: Double?
 
     public init(
         roundCount: Int,
@@ -175,7 +177,8 @@ public struct PooledTimingSummary: Sendable, Equatable {
         recommendedTiming: Int,
         minImpliedTiming: Double,
         maxImpliedTiming: Double,
-        spreadMs: Double
+        spreadMs: Double,
+        robustJitterMs: Double? = nil
     ) {
         self.roundCount = roundCount
         self.totalMatchedNotes = totalMatchedNotes
@@ -184,6 +187,7 @@ public struct PooledTimingSummary: Sendable, Equatable {
         self.minImpliedTiming = minImpliedTiming
         self.maxImpliedTiming = maxImpliedTiming
         self.spreadMs = spreadMs
+        self.robustJitterMs = robustJitterMs
     }
 }
 
@@ -450,6 +454,7 @@ public final class LaneNoteTracker {
             var runStartY = -1
             var runStartThresh = 0.0
             var lastThresh = 0.0
+            var runPeakLum = 0.0
 
             func effLum(_ idx: Int) -> Double {
                 max(0.0, rowLum[idx] - staticHudFloor[lane][idx])
@@ -467,6 +472,9 @@ public final class LaneNoteTracker {
                     if runStartY < 0 {
                         runStartY = y
                         runStartThresh = thresh
+                        runPeakLum = lum
+                    } else if lum > runPeakLum {
+                        runPeakLum = lum
                     }
                     lastThresh = thresh
                 } else if runStartY >= 0 {
@@ -476,51 +484,71 @@ public final class LaneNoteTracker {
                     if runStartY > yTop && runH >= minTapHeightPx && runH <= maxTapHeightPx {
                         let sIdx = runStartY - padTop
                         let eIdx = runEndY - padTop
-                        var sumR = 0.0, sumG = 0.0, sumB = 0.0
-                        for ri in sIdx...eIdx {
-                            sumR += rowR[ri]; sumG += rowG[ri]; sumB += rowB[ri]
-                        }
-                        let invH = 1.0 / Double(runH)
-                        let avgR = sumR * invH, avgG = sumG * invH, avgB = sumB * invH
-                        let isMintLongSideTrack = (avgG >= 175.0 && avgR <= 95.0 && avgG > avgB + 8.0)
 
-                        let haloLo = max(0, sIdx - wideOff)
-                        let haloHi = min(padLen - 1, eIdx + wideOff)
-                        var haloMintCount = 0
-                        var haloTotal = 0
-                        for ri in haloLo...haloHi {
-                            if rowMintTint[ri] { haloMintCount += 1 }
-                            haloTotal += 1
-                        }
-                        let isSideTrackBox = haloTotal > 0 && (Double(haloMintCount) / Double(haloTotal)) >= 0.55
+                        // Verify BOTH top and bottom edges drop genuinely below the note body (fixes long-note
+                        // head/tail slicing caused by `localBg = min(upIdx, dnIdx)` jumping inside long bodies,
+                        // while preserving real tap notes even on bright key beams!).
+                        let topOut1 = sIdx >= 1 ? effLum(sIdx - 1) : 0.0
+                        let topOut2 = sIdx >= 2 ? effLum(sIdx - 2) : topOut1
+                        let topOut3 = sIdx >= 3 ? effLum(sIdx - 3) : topOut2
+                        let topOutMin = min(topOut1, min(topOut2, topOut3))
 
-                        if !isMintLongSideTrack && !isSideTrackBox {
-                            // Sub-pixel edge interpolation on top and bottom crossings
-                            var topEdge = Double(runStartY)
-                            if sIdx > 0 {
-                                let lIn = effLum(sIdx)
-                                let lOut = effLum(sIdx - 1)
-                                if lIn > lOut {
-                                    let frac = max(0.0, min(1.0, (lIn - runStartThresh) / (lIn - lOut)))
-                                    topEdge = Double(runStartY) - frac
-                                }
+                        let botOut1 = eIdx + 1 < padLen ? effLum(eIdx + 1) : 0.0
+                        let botOut2 = eIdx + 2 < padLen ? effLum(eIdx + 2) : botOut1
+                        let botOut3 = eIdx + 3 < padLen ? effLum(eIdx + 3) : botOut2
+                        let botOutMin = min(botOut1, min(botOut2, botOut3))
+
+                        let hasRealTopBoundary = topOutMin < runStartThresh && (runPeakLum - topOutMin) >= 30.0
+                        let hasRealBotBoundary = botOutMin < lastThresh && (runPeakLum - botOutMin) >= 30.0
+
+                        if hasRealTopBoundary && hasRealBotBoundary {
+                            var sumR = 0.0, sumG = 0.0, sumB = 0.0
+                            for ri in sIdx...eIdx {
+                                sumR += rowR[ri]; sumG += rowG[ri]; sumB += rowB[ri]
                             }
-                            var botEdge = Double(runEndY)
-                            if eIdx + 1 < padLen {
-                                let lIn = effLum(eIdx)
-                                let lOut = effLum(eIdx + 1)
-                                if lIn > lOut {
-                                    let frac = max(0.0, min(1.0, (lIn - lastThresh) / (lIn - lOut)))
-                                    botEdge = Double(runEndY) + frac
-                                }
+                            let invH = 1.0 / Double(runH)
+                            let avgR = sumR * invH, avgG = sumG * invH, avgB = sumB * invH
+                            let isMintLongSideTrack = (avgG >= 175.0 && avgR <= 95.0 && avgG > avgB + 8.0)
+
+                            let haloLo = max(0, sIdx - wideOff)
+                            let haloHi = min(padLen - 1, eIdx + wideOff)
+                            var haloMintCount = 0
+                            var haloTotal = 0
+                            for ri in haloLo...haloHi {
+                                if rowMintTint[ri] { haloMintCount += 1 }
+                                haloTotal += 1
                             }
-                            let midY = 0.5 * (topEdge + botEdge)
-                            if peaks.last.map({ midY - $0 >= minPeakSpacing }) ?? true {
-                                peaks.append(midY)
+                            let isSideTrackBox = haloTotal > 0 && (Double(haloMintCount) / Double(haloTotal)) >= 0.55
+
+                            if !isMintLongSideTrack && !isSideTrackBox {
+                                // Sub-pixel edge interpolation on top and bottom crossings
+                                var topEdge = Double(runStartY)
+                                if sIdx > 0 {
+                                    let lIn = effLum(sIdx)
+                                    let lOut = effLum(sIdx - 1)
+                                    if lIn > lOut {
+                                        let frac = max(0.0, min(1.0, (lIn - runStartThresh) / (lIn - lOut)))
+                                        topEdge = Double(runStartY) - frac
+                                    }
+                                }
+                                var botEdge = Double(runEndY)
+                                if eIdx + 1 < padLen {
+                                    let lIn = effLum(eIdx)
+                                    let lOut = effLum(eIdx + 1)
+                                    if lIn > lOut {
+                                        let frac = max(0.0, min(1.0, (lIn - lastThresh) / (lIn - lOut)))
+                                        botEdge = Double(runEndY) + frac
+                                    }
+                                }
+                                let midY = 0.5 * (topEdge + botEdge)
+                                if peaks.last.map({ midY - $0 >= minPeakSpacing }) ?? true {
+                                    peaks.append(midY)
+                                }
                             }
                         }
                     }
                     runStartY = -1
+                    runPeakLum = 0.0
                 }
             }
             // Note: runs still active at `yBot - 1` are clipped by the bottom edge, so omit intentionally.
@@ -1304,6 +1332,11 @@ public enum SyncEstimator {
         let roundedBase = max(minTiming, min(maxTiming, Int(weightedMean.rounded())))
 
         let allNormalizedZeroErrors = valid.flatMap(\.normalizedZeroErrorsMs)
+        let pooledJitter: Double? = {
+            guard allNormalizedZeroErrors.count >= 20 else { return nil }
+            let sorted = allNormalizedZeroErrors.sorted()
+            return (percentile(sorted, 0.75) - percentile(sorted, 0.25)) / 1.3489795
+        }()
         let finalTiming: Int
         if allNormalizedZeroErrors.count >= 40 {
             let rec = recommendTiming(
@@ -1326,7 +1359,8 @@ public enum SyncEstimator {
             recommendedTiming: finalTiming,
             minImpliedTiming: minImplied,
             maxImpliedTiming: maxImplied,
-            spreadMs: max(0.0, maxImplied - minImplied)
+            spreadMs: max(0.0, maxImplied - minImplied),
+            robustJitterMs: pooledJitter
         )
     }
 
@@ -1555,9 +1589,97 @@ public enum SyncEstimator {
         let sigma = 3.5
         let r = 0.015
         let scale = 1.0 - 2.0 * r
-        let qGrid: [Double] = [0.15, 0.30, 0.50, 0.70, 0.90]
+        let logR = log(r)
+        let logOneMinus2R = log(max(1e-9, 1.0 - 2.0 * r))
+        // Fine 0.05-step recall grid (19 points: 0.05..0.95). Because FAST (-halfWin) and SLOW (+halfWin)
+        // tails are >= 12 sigma apart for all DJMAX modes (halfWindowMs >= 20.8ms), optimizing (qFast, qSlow)
+        // independently decomposes cleanly into two 1D maximizations (faster than a 5x5 nested loop AND
+        // eliminates coarse-grid quantization bias & profile-LL jaggedness).
+        // Keep tied q for one-sided sessions so the missing side stays properly constrained.
+        let qFine: [Double] = stride(from: 0.05, through: 0.9501, by: 0.05).map { $0 }
+        let hasFastLabels = hits.contains { $0.gameLabel < 0 }
+        let hasSlowLabels = hits.contains { $0.gameLabel > 0 }
+        let useIndependentQ = hasFastLabels && hasSlowLabels
+        let separable = halfWindowMs >= 15.0
 
         func profileLogLikelihood(_ k: Double) -> (ll: Double, bestQ: Double) {
+            if useIndependentQ && separable {
+                var constLL = 0.0
+                var fastProbs = [Double]()
+                var fastLabels = [Int]()
+                var slowProbs = [Double]()
+                var slowLabels = [Int]()
+                fastProbs.reserveCapacity(hits.count / 2)
+                fastLabels.reserveCapacity(hits.count / 2)
+                slowProbs.reserveCapacity(hits.count / 2)
+                slowLabels.reserveCapacity(hits.count / 2)
+
+                for h in hits {
+                    let g = h.rawErrorMs + k
+                    let pf = normalCDF((-halfWindowMs - g) / sigma)
+                    let ps = 1.0 - normalCDF((halfWindowMs - g) / sigma)
+                    if pf >= 1e-7 {
+                        fastProbs.append(pf)
+                        fastLabels.append(h.gameLabel)
+                    } else if ps >= 1e-7 {
+                        slowProbs.append(ps)
+                        slowLabels.append(h.gameLabel)
+                    } else {
+                        constLL += (h.gameLabel == 0) ? logOneMinus2R : logR
+                    }
+                }
+
+                var bestFastLL = fastProbs.isEmpty ? 0.0 : -Double.greatestFiniteMagnitude
+                var bestQF = 0.50
+                if !fastProbs.isEmpty {
+                    for qF in qFine {
+                        let sQF = scale * qF
+                        var ll = 0.0
+                        for i in fastProbs.indices {
+                            let pF = sQF * fastProbs[i] + r
+                            let lbl = fastLabels[i]
+                            if lbl < 0 {
+                                ll += log(max(1e-9, pF))
+                            } else if lbl > 0 {
+                                ll += logR
+                            } else {
+                                ll += log(max(1e-9, 1.0 - pF - r))
+                            }
+                        }
+                        if ll > bestFastLL {
+                            bestFastLL = ll
+                            bestQF = qF
+                        }
+                    }
+                }
+
+                var bestSlowLL = slowProbs.isEmpty ? 0.0 : -Double.greatestFiniteMagnitude
+                var bestQS = 0.50
+                if !slowProbs.isEmpty {
+                    for qS in qFine {
+                        let sQS = scale * qS
+                        var ll = 0.0
+                        for i in slowProbs.indices {
+                            let pS = sQS * slowProbs[i] + r
+                            let lbl = slowLabels[i]
+                            if lbl > 0 {
+                                ll += log(max(1e-9, pS))
+                            } else if lbl < 0 {
+                                ll += logR
+                            } else {
+                                ll += log(max(1e-9, 1.0 - r - pS))
+                            }
+                        }
+                        if ll > bestSlowLL {
+                            bestSlowLL = ll
+                            bestQS = qS
+                        }
+                    }
+                }
+
+                return (constLL + bestFastLL + bestSlowLL, 0.5 * (bestQF + bestQS))
+            }
+
             var pFasts = [Double]()
             var pSlows = [Double]()
             pFasts.reserveCapacity(hits.count)
@@ -1572,23 +1694,48 @@ public enum SyncEstimator {
 
             var bestLL = -Double.greatestFiniteMagnitude
             var bestQ = 0.50
-            for q in qGrid {
-                var ll = 0.0
-                for i in hits.indices {
-                    let pF = scale * q * pFasts[i] + r
-                    let pS = scale * q * pSlows[i] + r
-                    let lbl = hits[i].gameLabel
-                    if lbl < 0 {
-                        ll += log(max(1e-9, pF))
-                    } else if lbl > 0 {
-                        ll += log(max(1e-9, pS))
-                    } else {
-                        ll += log(max(1e-9, 1.0 - pF - pS))
+            if useIndependentQ {
+                let qCoarse: [Double] = [0.10, 0.25, 0.45, 0.68, 0.90]
+                for qF in qCoarse {
+                    for qS in qCoarse {
+                        var ll = 0.0
+                        for i in hits.indices {
+                            let pF = scale * qF * pFasts[i] + r
+                            let pS = scale * qS * pSlows[i] + r
+                            let lbl = hits[i].gameLabel
+                            if lbl < 0 {
+                                ll += log(max(1e-9, pF))
+                            } else if lbl > 0 {
+                                ll += log(max(1e-9, pS))
+                            } else {
+                                ll += log(max(1e-9, 1.0 - pF - pS))
+                            }
+                        }
+                        if ll > bestLL {
+                            bestLL = ll
+                            bestQ = 0.5 * (qF + qS)
+                        }
                     }
                 }
-                if ll > bestLL {
-                    bestLL = ll
-                    bestQ = q
+            } else {
+                for q in qFine {
+                    var ll = 0.0
+                    for i in hits.indices {
+                        let pF = scale * q * pFasts[i] + r
+                        let pS = scale * q * pSlows[i] + r
+                        let lbl = hits[i].gameLabel
+                        if lbl < 0 {
+                            ll += log(max(1e-9, pF))
+                        } else if lbl > 0 {
+                            ll += log(max(1e-9, pS))
+                        } else {
+                            ll += log(max(1e-9, 1.0 - pF - pS))
+                        }
+                    }
+                    if ll > bestLL {
+                        bestLL = ll
+                        bestQ = q
+                    }
                 }
             }
             return (bestLL, bestQ)

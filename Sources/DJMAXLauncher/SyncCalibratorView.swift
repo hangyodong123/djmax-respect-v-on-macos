@@ -125,6 +125,7 @@ final class SyncCalibratorViewModel: ObservableObject {
 
     private let calibrator = LiveSyncCalibrator()
     private var measurementToken: UInt64 = 0
+    private var initialAutoSuggestedTiming: Int?
     nonisolated(unsafe) private var keyCaptureMonitor: Any?
     let onProfilesChanged: ([DeviceSyncProfile]) -> Void
 
@@ -156,7 +157,37 @@ final class SyncCalibratorViewModel: ObservableObject {
             self.currentInGameTiming = rec
             self.reportPlayedTiming = rec
         }
+        self.initialAutoSuggestedTiming = self.currentInGameTiming
         self.activeStep = hasLockedZeroBaseline ? .autoCenter : .calibrateBaseline
+    }
+
+    /// Probes the running DJMAX window's host monitor & size on sheet open / screen change (zero pixel capture)
+    /// so dual-monitor setups immediately load the game monitor's profile and avoid false env-mismatch banners.
+    func probeRunningGameWindowContext() {
+        guard hasScreenPermission, !isBusyMeasuring else { return }
+        Task { [weak self] in
+            guard let ctx = await LiveSyncCalibrator.probeGameWindowContext() else { return }
+            guard let self, !self.isBusyMeasuring else { return }
+            let prevDisp = self.detectedGameDisplayName
+            let prevHz = self.detectedGameDisplayHz
+            if let name = ctx.displayName, let hz = ctx.displayRefreshHz {
+                self.detectedGameDisplayName = name
+                self.detectedGameDisplayHz = hz
+            }
+            self.observedWindowSize = ctx.windowSize
+            self.lastCapturedWindowAspect = ctx.windowAspect
+
+            // If display resolved to a different monitor (e.g. MacBook 120Hz -> BenQ 165Hz) before the user
+            // manually touched the timing stepper, sync `currentInGameTiming` to that monitor's saved profile!
+            let displayChanged = (self.detectedGameDisplayName != prevDisp || self.detectedGameDisplayHz != prevHz)
+            let userHasNotEdited = (self.currentInGameTiming == (self.initialAutoSuggestedTiming ?? 0))
+            if displayChanged && userHasNotEdited && self.lastReport == nil && self.autoCenterRounds.isEmpty,
+               let newRec = self.currentRecommendation.suggestedJudgmentTiming {
+                self.currentInGameTiming = newRec
+                self.reportPlayedTiming = newRec
+                self.initialAutoSuggestedTiming = newRec
+            }
+        }
     }
 
     deinit {
@@ -171,8 +202,9 @@ final class SyncCalibratorViewModel: ObservableObject {
         activeBufferFrames: UInt32,
         activeTargetRefreshRate: Int
     ) {
-        if hardware.displayName != self.hardware.displayName
-            || hardware.displayMaxRefreshHz != self.hardware.displayMaxRefreshHz {
+        let displayTopologyChanged = hardware.displayName != self.hardware.displayName
+            || hardware.displayMaxRefreshHz != self.hardware.displayMaxRefreshHz
+        if displayTopologyChanged {
             // Reset stale cached game display when connected display topology changes
             self.detectedGameDisplayName = nil
             self.detectedGameDisplayHz = nil
@@ -181,6 +213,9 @@ final class SyncCalibratorViewModel: ObservableObject {
         self.audioTelemetry = audioTelemetry
         self.activeBufferFrames = activeBufferFrames
         self.activeTargetRefreshRate = activeTargetRefreshRate
+        if displayTopologyChanged {
+            probeRunningGameWindowContext()
+        }
     }
 
     var hasLockedZeroBaseline: Bool {
@@ -541,19 +576,28 @@ final class SyncCalibratorViewModel: ObservableObject {
             return
         }
         if let geom = LiveSyncCalibrator.autoDetectGearGeometry(from: img) {
+            let hadBaselineBefore = hasLockedZeroBaseline
             layout.gearLeft = geom.left
             layout.gearRight = geom.right
             if let jy = geom.judgmentLineY {
                 handleJudgmentLineChanged(jy)
             }
+            let didResetBaseline = hadBaselineBefore && !hasLockedZeroBaseline
             layout.isConfigured = true
             saveLayout()
             errorMessage = nil
             if let jy = geom.judgmentLineY {
-                statusMessage = String(
-                    format: "기어(%.1f%% ~ %.1f%%) + 노란 판정선(%.1f%%) 자동 감지 완료!",
-                    geom.left * 100, geom.right * 100, jy * 100
-                )
+                if didResetBaseline {
+                    statusMessage = String(
+                        format: "기어(%.1f%% ~ %.1f%%) + 노란 판정선(%.1f%%) 자동 감지 완료! 판정선 높이가 달라져 기존 기준 눈금(B₀)이 초기화되었으니 1단계를 다시 진행해 주세요.",
+                        geom.left * 100, geom.right * 100, jy * 100
+                    )
+                } else {
+                    statusMessage = String(
+                        format: "기어(%.1f%% ~ %.1f%%) + 노란 판정선(%.1f%%) 자동 감지 완료!",
+                        geom.left * 100, geom.right * 100, jy * 100
+                    )
+                }
             } else {
                 statusMessage = String(
                     format: "기어 좌우 영역 자동 감지 완료 (%.1f%% ~ %.1f%%). 노란 판정선 높이만 맞춰 주세요.",
@@ -769,7 +813,7 @@ final class SyncCalibratorViewModel: ObservableObject {
             noteOutputTimingMs: 0,
             captureZeroBiasMs: biasAtZero,
             lastMeasuredMeanMs: residualMean,
-            lastMeasuredJitterMs: lastReport?.robustJitterMs ?? existing?.lastMeasuredJitterMs,
+            lastMeasuredJitterMs: summary.robustJitterMs ?? lastReport?.robustJitterMs ?? existing?.lastMeasuredJitterMs,
             lastSampleCount: summary.totalMatchedNotes,
             updatedAt: Date()
         )
@@ -779,7 +823,7 @@ final class SyncCalibratorViewModel: ObservableObject {
             onProfilesChanged(profiles)
             let sign = summary.recommendedTiming > 0 ? "+\(summary.recommendedTiming)" : "\(summary.recommendedTiming)"
             errorMessage = nil
-            statusMessage = "누적 \(summary.roundCount)판(총 \(summary.totalMatchedNotes)노트) 통합 영점(\(sign))을 '\(currentAudioDeviceName) + \(activeDisplayName) (\(activeDisplayRefreshHz)Hz)'에 저장했습니다."
+            statusMessage = "누적 \(summary.roundCount)판(총 \(summary.totalMatchedNotes)노트) 통합 영점(\(sign))을 '\(currentAudioDeviceName) + \(activeDisplayName) (\(activeDisplayRefreshHz)Hz)'에 저장했습니다. 인게임 F10 판정 타이밍도 \(sign)으로 맞춰 주세요!"
         } catch {
             errorMessage = "통합 영점 저장 실패: \(error.localizedDescription)"
         }
@@ -991,7 +1035,11 @@ final class SyncCalibratorViewModel: ObservableObject {
             }
             let sign = timing > 0 ? "+\(timing)" : "\(timing)"
             errorMessage = nil
-            statusMessage = "'\(currentAudioDeviceName) + \(activeDisplayName) (\(activeDisplayRefreshHz)Hz)' 영점(\(sign))을 저장했습니다."
+            if report != nil && timing != reportPlayedTiming {
+                statusMessage = "'\(currentAudioDeviceName) + \(activeDisplayName) (\(activeDisplayRefreshHz)Hz)' 영점(\(sign))을 저장했습니다. 인게임 F10 판정 타이밍도 \(sign)으로 바꿔 주세요!"
+            } else {
+                statusMessage = "'\(currentAudioDeviceName) + \(activeDisplayName) (\(activeDisplayRefreshHz)Hz)' 영점(\(sign))을 저장했습니다."
+            }
             return true
         } catch {
             errorMessage = "프로필 저장 실패: \(error.localizedDescription)"
@@ -1127,14 +1175,19 @@ struct SyncCalibratorView: View {
             }
         }
         .frame(width: 820, height: 700)
+        .task {
+            vm.probeRunningGameWindowContext()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             vm.refreshPermissions()
+            vm.probeRunningGameWindowContext()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
             // Always clear cached game-window display on any display topology / refresh-rate change
             // (even when the launcher's own NSScreen.main did not change in a dual-monitor setup).
             vm.detectedGameDisplayName = nil
             vm.detectedGameDisplayHz = nil
+            vm.probeRunningGameWindowContext()
         }
         .onChange(of: envSyncKey) { _, _ in
             vm.updateEnvironment(

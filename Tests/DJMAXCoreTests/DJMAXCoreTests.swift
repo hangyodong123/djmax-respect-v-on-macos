@@ -1779,5 +1779,92 @@ struct DJMAXCoreTests {
         )
         #expect(negHoldRep.heldBodyDrops == 0)
         #expect(negHoldRep.matchedNotes == 80)
+
+        // 6. Long-note head/tail slice suppression: a 0.6s long note on Lane 0 MUST emit 0 fake head/tail slices,
+        //    while a real 16px tap note on a bright lum=85 vertical key beam on Lane 1 MUST still emit 1 exact arrival!
+        let lnTracker = LaneNoteTracker(layout: layout)
+        let judgeY = Double(h) * layout.judgmentLineY
+        var lnBuf = [UInt8](repeating: 0, count: h * bpr)
+        var lnEmitted: [NoteArrivalEvent] = []
+        let lane0X0 = Int(Double(w) * 0.25) + 4, lane0X1 = Int(Double(w) * 0.375) - 4
+        let lane1X0 = Int(Double(w) * 0.375) + 4, lane1X1 = Int(Double(w) * 0.500) - 4
+        for f in 0..<90 {
+            let t = Double(f) / 60.0
+            _ = lnBuf.withUnsafeMutableBytes { memset($0.baseAddress!, 0, $0.count) }
+            // Bright key beam (lum = 85) on Lane 1
+            for y in 0..<h {
+                for x in lane1X0..<lane1X1 {
+                    let off = y * bpr + x * 4
+                    lnBuf[off] = 100; lnBuf[off + 1] = 85; lnBuf[off + 2] = 70; lnBuf[off + 3] = 255
+                }
+            }
+            // Long note on Lane 0 (0.6s tall = 540px at 900 px/s)
+            let headY = judgeY - 900.0 * (0.500 - t)
+            let tailY = judgeY - 900.0 * (1.100 - t)
+            let y0 = max(0, Int(tailY.rounded()))
+            let y1 = min(h - 1, Int(headY.rounded()))
+            if y0 <= y1 {
+                for y in y0...y1 {
+                    for x in lane0X0..<lane0X1 {
+                        let off = y * bpr + x * 4
+                        lnBuf[off] = 240; lnBuf[off + 1] = 160; lnBuf[off + 2] = 60; lnBuf[off + 3] = 255
+                    }
+                }
+            }
+            // Real 16px tap note on Lane 1 (arriving at exact t = 0.500s)
+            let tapY = judgeY - 900.0 * (0.500 - t)
+            let ty0 = max(0, Int((tapY - 8.0).rounded()))
+            let ty1 = min(h - 1, Int((tapY + 8.0).rounded()))
+            if ty0 <= ty1 && tapY > 10 && tapY < judgeY {
+                for y in ty0...ty1 {
+                    for x in lane1X0..<lane1X1 {
+                        let off = y * bpr + x * 4
+                        lnBuf[off] = 250; lnBuf[off + 1] = 250; lnBuf[off + 2] = 250; lnBuf[off + 3] = 255
+                    }
+                }
+            }
+            lnBuf.withUnsafeBufferPointer { ptr in
+                lnEmitted.append(contentsOf: lnTracker.processBGRAFrame(
+                    baseAddress: ptr.baseAddress!, width: w, height: h, bytesPerRow: bpr, timestampSec: t
+                ))
+            }
+        }
+        #expect(lnEmitted.filter { $0.lane == 0 }.isEmpty)
+        let lane1Tap = lnEmitted.filter { $0.lane == 1 }
+        #expect(lane1Tap.count == 1)
+        if let tap = lane1Tap.first {
+            #expect(abs(tap.arrivalTimeSec - 0.500) * 1000.0 < 1.0)
+        }
+
+        // 7. Step 1 ML independent (qFast, qSlow) profiling eliminates bias when FAST vs SLOW OCR recall differs sharply (55% vs 18%)!
+        let trueAsymK = 34.3
+        let winN = SyncEstimator.normalMax100HalfWindowMs
+        var asymHits: [MatchedNoteHit] = []
+        for i in 0..<240 {
+            let isFast = i < 120
+            let spread = Double((i % 25) - 12) * 2.0
+            let g = (isFast ? -48.0 : 48.0) + spread
+            let raw = g - trueAsymK
+            // Deterministic 55% capture on FAST vs 18% capture on SLOW
+            let caught = isFast ? ((i % 20) < 11) : ((i % 20) < 4)
+            let lbl = (g < -winN && caught) ? -1 : ((g > winN && caught) ? 1 : 0)
+            asymHits.append(MatchedNoteHit(lane: i % 4, arrivalTimeSec: Double(i) * 0.25, pressTimeSec: Double(i) * 0.25 + raw / 1000.0, rawErrorMs: raw, gameLabel: lbl))
+        }
+        let asymML = SyncEstimator.solveCaptureZeroBiasMLResult(hits: asymHits)
+        #expect(asymML != nil)
+        if let asymML {
+            #expect(abs(asymML.biasMs - trueAsymK) < 1.0)
+        }
+
+        // 8. PooledTimingSummary computes pooled robustJitterMs from normalized zero errors
+        let poolSamples = [
+            PooledRoundSample(playedTiming: 20, errorMs: 0.5, matchedNotes: 100, normalizedZeroErrorsMs: (0..<100).map { -19.5 + Double(($0 % 11) - 5) * 3.0 }),
+            PooledRoundSample(playedTiming: 18, errorMs: -0.5, matchedNotes: 100, normalizedZeroErrorsMs: (0..<100).map { -18.5 + Double(($0 % 11) - 5) * 3.0 })
+        ]
+        let poolRes = SyncEstimator.summarizePooledRounds(poolSamples)
+        #expect(poolRes?.robustJitterMs != nil)
+        if let j = poolRes?.robustJitterMs {
+            #expect(j > 5.0 && j < 20.0)
+        }
     }
 }

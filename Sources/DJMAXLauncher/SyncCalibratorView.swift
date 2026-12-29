@@ -39,6 +39,21 @@ struct AutoCenterRoundRecord: Identifiable {
     }
 }
 
+struct SessionEnvironmentSnapshot: Equatable {
+    let audioDeviceName: String
+    let audioDeviceUID: String?
+    let audioBackend: AudioBackendMode
+    let bufferFrames: UInt32
+    let effectiveAudioLatencyMs: Double
+    let displayName: String
+    let displayRefreshHz: Int
+
+    /// Unique environment key separating rounds & reports across audio device, backend, buffer, or monitor switches.
+    var environmentKey: String {
+        "\(audioDeviceUID ?? audioDeviceName)|\(audioBackend.rawValue)|\(bufferFrames)|\(displayName)|\(displayRefreshHz)Hz"
+    }
+}
+
 @MainActor
 final class SyncCalibratorViewModel: ObservableObject {
     @Published var profiles: [DeviceSyncProfile]
@@ -49,13 +64,10 @@ final class SyncCalibratorViewModel: ObservableObject {
             if reportPlayedTiming != oldValue {
                 refreshLiveRateRecommendation()
                 if let r = lastReport,
-                   r.sessionMode == .calibrateBaseline,
-                   r.zeroBiasLockedFromLabels,
-                   r.silentLaneIndices.isEmpty,
-                   !r.isSevereDetectionFailure,
-                   r.matchedFastLabelHits >= 8,
-                   r.matchedSlowLabelHits >= 8 {
+                   r.isBaselineCalibrationReliable {
                     layout.calibratedCaptureZeroBiasMs = r.captureZeroBiasMs - Double(reportPlayedTiming)
+                    layout.calibratedCaptureZeroBiasCIHalfWidthMs = r.zeroBiasCIHalfWidthMs
+                    layout.calibratedZeroBiasManualLock = false
                     layout.calibratedJudgmentLineY = layout.judgmentLineY
                     layout.calibratedDisplayKey = currentDisplayKey
                     if let aspect = lastCapturedWindowAspect {
@@ -98,14 +110,20 @@ final class SyncCalibratorViewModel: ObservableObject {
     @Published var snapshotImage: NSImage?
     @Published var hasScreenPermission: Bool = false
     @Published var hasInputPermission: Bool = false
+    @Published var isPreparing: Bool = false
     @Published var isMeasuring: Bool = false
     @Published var isStopping: Bool = false
+    @Published var isAutoDetecting: Bool = false
     @Published var telemetry: LiveSyncTelemetry?
     @Published var lastReport: SyncAnalysisReport? {
         didSet {
             refreshLiveRateRecommendation()
         }
     }
+    /// Exact audio+display environment frozen when the active measurement or `lastReport` was captured.
+    @Published var activeMeasurementEnvironment: SessionEnvironmentSnapshot?
+    @Published var lastReportEnvironment: SessionEnvironmentSnapshot?
+    @Published var roundsEnvironment: SessionEnvironmentSnapshot?
     @Published var liveRateRec: TimingRateRecommendation?
     @Published var liveHistogram: [TimingHistogramBin] = []
     @Published var lastSavedConvergedRoundNumber: Int?
@@ -121,6 +139,7 @@ final class SyncCalibratorViewModel: ObservableObject {
     @Published var audioTelemetry: AudioDeviceTelemetry?
     @Published var activeBufferFrames: UInt32
     @Published var activeTargetRefreshRate: Int
+    @Published var activeAudioBackend: AudioBackendMode
     /// Exact display hosting the running `DJMAX RESPECT V` window (resolves dual-monitor mismatches where
     /// the launcher sits on the MacBook screen while DJMAX runs on an external 165Hz monitor).
     @Published var detectedGameDisplayName: String?
@@ -134,7 +153,7 @@ final class SyncCalibratorViewModel: ObservableObject {
     let onProfilesChanged: ([DeviceSyncProfile]) -> Void
 
     var isBusyMeasuring: Bool {
-        isMeasuring || isStopping
+        isPreparing || isMeasuring || isStopping
     }
 
     init(
@@ -142,12 +161,14 @@ final class SyncCalibratorViewModel: ObservableObject {
         audioTelemetry: AudioDeviceTelemetry?,
         activeBufferFrames: UInt32,
         activeTargetRefreshRate: Int = 0,
+        activeAudioBackend: AudioBackendMode = .macCoreASIO,
         onProfilesChanged: @escaping ([DeviceSyncProfile]) -> Void
     ) {
         self.hardware = hardware
         self.audioTelemetry = audioTelemetry
         self.activeBufferFrames = activeBufferFrames
         self.activeTargetRefreshRate = activeTargetRefreshRate
+        self.activeAudioBackend = activeAudioBackend
         self.onProfilesChanged = onProfilesChanged
         let loadedProfiles = SyncProfileStore.loadProfiles()
         self.profiles = loadedProfiles
@@ -181,9 +202,23 @@ final class SyncCalibratorViewModel: ObservableObject {
             self.observedWindowSize = ctx.windowSize
             self.lastCapturedWindowAspect = ctx.windowAspect
 
-            // If display resolved to a different monitor (e.g. MacBook 120Hz -> BenQ 165Hz) before the user
-            // manually touched the timing stepper, sync `currentInGameTiming` to that monitor's saved profile!
+            // If display resolved to a different monitor (e.g. MacBook 120Hz -> BenQ 165Hz), clear any rounds
+            // belonging to a different monitor and sync `currentInGameTiming` if the user hasn't edited it.
             let displayChanged = (self.detectedGameDisplayName != prevDisp || self.detectedGameDisplayHz != prevHz)
+            if displayChanged {
+                let curKey = self.currentEnvironmentSnapshot.environmentKey
+                if let rEnv = self.roundsEnvironment, rEnv.environmentKey != curKey {
+                    self.autoCenterRounds.removeAll()
+                    self.roundsEnvironment = nil
+                    self.lastSavedConvergedRoundNumber = nil
+                    self.currentReportSavedRoundID = nil
+                }
+                if let repEnv = self.lastReportEnvironment, repEnv.environmentKey != curKey {
+                    self.lastReport = nil
+                    self.lastReportEnvironment = nil
+                    self.lastSavedDirectTiming = nil
+                }
+            }
             let userHasNotEdited = (self.currentInGameTiming == (self.initialAutoSuggestedTiming ?? 0))
             if displayChanged && userHasNotEdited && self.lastReport == nil && self.autoCenterRounds.isEmpty,
                let newRec = self.currentRecommendation.suggestedJudgmentTiming {
@@ -200,12 +235,26 @@ final class SyncCalibratorViewModel: ObservableObject {
         }
     }
 
+    var currentEnvironmentSnapshot: SessionEnvironmentSnapshot {
+        SessionEnvironmentSnapshot(
+            audioDeviceName: currentAudioDeviceName,
+            audioDeviceUID: audioTelemetry?.deviceUID,
+            audioBackend: activeAudioBackend,
+            bufferFrames: activeBufferFrames,
+            effectiveAudioLatencyMs: currentEffectiveAudioLatencyMs,
+            displayName: activeDisplayName,
+            displayRefreshHz: activeDisplayRefreshHz
+        )
+    }
+
     func updateEnvironment(
         hardware: HardwareProfile,
         audioTelemetry: AudioDeviceTelemetry?,
         activeBufferFrames: UInt32,
-        activeTargetRefreshRate: Int
+        activeTargetRefreshRate: Int,
+        activeAudioBackend: AudioBackendMode
     ) {
+        let prevEnv = currentEnvironmentSnapshot
         let displayTopologyChanged = hardware.displayName != self.hardware.displayName
             || hardware.displayMaxRefreshHz != self.hardware.displayMaxRefreshHz
         if displayTopologyChanged {
@@ -217,6 +266,43 @@ final class SyncCalibratorViewModel: ObservableObject {
         self.audioTelemetry = audioTelemetry
         self.activeBufferFrames = activeBufferFrames
         self.activeTargetRefreshRate = activeTargetRefreshRate
+        self.activeAudioBackend = activeAudioBackend
+
+        let newEnv = currentEnvironmentSnapshot
+        let envChanged = (prevEnv.environmentKey != newEnv.environmentKey)
+        if envChanged {
+            if isBusyMeasuring {
+                // Never mix notes from two different audio devices or displays into one session!
+                measurementToken &+= 1
+                isPreparing = false
+                isMeasuring = false
+                isStopping = false
+                telemetry = nil
+                activeMeasurementEnvironment = nil
+                let cal = calibrator
+                Task { await cal.cancel() }
+                statusMessage = nil
+                errorMessage = "측정 중 오디오 장치·버퍼 또는 모니터가 변경되어 측정을 중단했습니다 (\(prevEnv.audioDeviceName) → \(newEnv.audioDeviceName)). 장치를 고정한 뒤 다시 측정해 주세요."
+            } else {
+                // Isolate per-device results: never pool or save Device A's report/rounds onto Device B!
+                let hadStaleData = (lastReport != nil || !autoCenterRounds.isEmpty)
+                lastReport = nil
+                lastReportEnvironment = nil
+                autoCenterRounds.removeAll()
+                roundsEnvironment = nil
+                lastSavedConvergedRoundNumber = nil
+                currentReportSavedRoundID = nil
+                lastSavedDirectTiming = nil
+                if let newRec = currentRecommendation.suggestedJudgmentTiming {
+                    currentInGameTiming = newRec
+                    reportPlayedTiming = newRec
+                    initialAutoSuggestedTiming = newRec
+                }
+                if hadStaleData {
+                    statusMessage = "장치가 '\(newEnv.audioDeviceName) + \(newEnv.displayName) (\(newEnv.displayRefreshHz)Hz)'로 변경되어 이전 장치의 측정 결과와 누적 기록을 초기화했습니다."
+                }
+            }
+        }
         if displayTopologyChanged {
             probeRunningGameWindowContext()
         }
@@ -310,13 +396,7 @@ final class SyncCalibratorViewModel: ObservableObject {
     func selectStep(_ step: SyncSessionMode) {
         guard !isBusyMeasuring else { return }
         if step == .autoCenter {
-            if let rep = lastReport,
-               rep.sessionMode == .calibrateBaseline,
-               rep.zeroBiasLockedFromLabels,
-               rep.silentLaneIndices.isEmpty,
-               !rep.isSevereDetectionFailure,
-               rep.matchedFastLabelHits >= 8,
-               rep.matchedSlowLabelHits >= 8 {
+            if let rep = lastReport, rep.isBaselineCalibrationReliable {
                 confirmSolvedBaselineAndProceed(fromReport: rep)
                 return
             }
@@ -327,6 +407,7 @@ final class SyncCalibratorViewModel: ObservableObject {
         }
         activeStep = step
         lastReport = nil
+        lastReportEnvironment = nil
         lastSavedConvergedRoundNumber = nil
         currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
@@ -336,16 +417,20 @@ final class SyncCalibratorViewModel: ObservableObject {
 
     func invalidateZeroBaselineForGeometryChange() {
         layout.calibratedCaptureZeroBiasMs = nil
+        layout.calibratedCaptureZeroBiasCIHalfWidthMs = nil
+        layout.calibratedZeroBiasManualLock = nil
         layout.calibratedJudgmentLineY = nil
         layout.calibratedDisplayKey = nil
         layout.calibratedWindowAspect = nil
         layout.calibratedEnvSignature = nil
         autoCenterRounds.removeAll()
+        roundsEnvironment = nil
         lastSavedConvergedRoundNumber = nil
         currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         activeStep = .calibrateBaseline
         lastReport = nil
+        lastReportEnvironment = nil
     }
 
     func handleJudgmentLineChanged(_ newY: Double) {
@@ -419,26 +504,55 @@ final class SyncCalibratorViewModel: ObservableObject {
 
     var currentEffectiveAudioLatencyMs: Double {
         guard let audio = audioTelemetry else { return 4.0 }
-        return SyncProfileStore.effectiveAudioLatencyMs(telemetry: audio, targetBufferFrames: activeBufferFrames)
+        return SyncProfileStore.effectiveAudioLatencyMs(
+            telemetry: audio,
+            targetBufferFrames: activeBufferFrames,
+            audioBackend: activeAudioBackend
+        )
+    }
+
+    var currentLegacyAudioLatencyMs: Double? {
+        audioTelemetry.map {
+            SyncProfileStore.legacyAudioLatencyMs(telemetry: $0, targetBufferFrames: activeBufferFrames)
+        }
     }
 
     var currentRecommendation: DeviceSyncRecommendation {
         SyncProfileStore.resolveRecommendation(
             profiles: profiles,
             audioDeviceName: currentAudioDeviceName,
+            audioDeviceUID: audioTelemetry?.deviceUID,
+            audioBackend: activeAudioBackend,
             currentAudioLatencyMs: currentEffectiveAudioLatencyMs,
+            currentLegacyAudioLatencyMs: currentLegacyAudioLatencyMs,
             displayName: activeDisplayName,
             displayRefreshHz: activeDisplayRefreshHz
         )
     }
 
-    var existingProfileForCurrentDevice: DeviceSyncProfile? {
+    func existingProfile(for env: SessionEnvironmentSnapshot) -> DeviceSyncProfile? {
         let key = DeviceSyncProfile.makeProfileKey(
-            audioDeviceName: currentAudioDeviceName,
-            displayName: activeDisplayName,
-            displayRefreshHz: activeDisplayRefreshHz
+            audioDeviceName: env.audioDeviceName,
+            audioDeviceUID: env.audioDeviceUID,
+            audioBackend: env.audioBackend.rawValue,
+            displayName: env.displayName,
+            displayRefreshHz: env.displayRefreshHz
+        )
+        let legacyKey = DeviceSyncProfile.makeProfileKey(
+            audioDeviceName: env.audioDeviceName,
+            displayName: env.displayName,
+            displayRefreshHz: env.displayRefreshHz
         )
         return profiles.first(where: { $0.id == key })
+            ?? profiles.first(where: {
+                $0.audioDeviceUID == nil
+                    && ($0.audioBackend ?? AudioBackendMode.macCoreASIO.rawValue) == env.audioBackend.rawValue
+                    && $0.legacyProfileKey == legacyKey
+            })
+    }
+
+    var existingProfileForCurrentDevice: DeviceSyncProfile? {
+        existingProfile(for: currentEnvironmentSnapshot)
     }
 
     var hasAllRequiredPermissions: Bool {
@@ -576,41 +690,95 @@ final class SyncCalibratorViewModel: ObservableObject {
     }
 
     func autoDetectGearBounds() {
-        guard let img = snapshot?.image else {
+        guard !isBusyMeasuring && !isAutoDetecting else { return }
+        guard snapshot?.image != nil || hasScreenPermission else {
             errorMessage = "먼저 '게임 화면 스냅샷 가져오기'를 눌러 주세요."
             return
         }
-        if let geom = LiveSyncCalibrator.autoDetectGearGeometry(from: img) {
-            let hadBaselineBefore = hasLockedZeroBaseline
-            layout.gearLeft = geom.left
-            layout.gearRight = geom.right
-            if let jy = geom.judgmentLineY {
-                handleJudgmentLineChanged(jy)
+        isAutoDetecting = true
+        errorMessage = nil
+        statusMessage = "여러 프레임을 연속 분석해 안정적인 기어와 판정선 위치를 찾는 중..."
+
+        let fallbackImg = snapshot?.image
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isAutoDetecting = false }
+
+            var detected: (left: Double, right: Double, judgmentLineY: Double?, agreedFrames: Int)?
+            if self.hasScreenPermission,
+               let burst = try? await LiveSyncCalibrator.captureMultiFrameConsensusSnapshot(frameCount: 5) {
+                self.snapshot = burst.snapshot
+                self.observedWindowSize = (burst.snapshot.windowWidth, burst.snapshot.windowHeight)
+                if let dispName = burst.snapshot.displayName, let dispHz = burst.snapshot.displayRefreshHz {
+                    self.detectedGameDisplayName = dispName
+                    self.detectedGameDisplayHz = dispHz
+                }
+                if burst.snapshot.windowHeight > 0 {
+                    self.lastCapturedWindowAspect = Double(burst.snapshot.windowWidth) / Double(burst.snapshot.windowHeight)
+                }
+                detected = burst.consensus
             }
-            let didResetBaseline = hadBaselineBefore && !hasLockedZeroBaseline
-            layout.isConfigured = true
-            saveLayout()
-            errorMessage = nil
+            if detected == nil, let img = fallbackImg,
+               let single = LiveSyncCalibrator.autoDetectGearGeometry(from: img) {
+                detected = (single.left, single.right, single.judgmentLineY, 1)
+            }
+
+            guard let geom = detected else {
+                self.errorMessage = "어두운 기어 영역을 자동으로 찾지 못했습니다. 곡 플레이 화면에서 스냅샷을 찍거나 아래 슬라이더로 직접 맞춰 주세요."
+                self.statusMessage = nil
+                return
+            }
+
+            // Guard against suspiciously truncated gear width when a previously configured gear already exists
+            let newWidth = geom.right - geom.left
+            let existingWidth = self.layout.gearRight - self.layout.gearLeft
+            if self.layout.hasBeenConfigured && existingWidth >= 0.20 && newWidth < existingWidth * 0.72 {
+                self.errorMessage = String(
+                    format: "자동 감지된 기어 폭(%.1f%%)이 기존 설정(%.1f%%)보다 비정상적으로 좁아 적용을 보류했습니다. 노트·이펙트가 적은 화면에서 다시 시도하거나 슬라이더로 확인해 주세요.",
+                    newWidth * 100, existingWidth * 100
+                )
+                self.statusMessage = nil
+                return
+            }
+
+            self.layout.gearLeft = geom.left
+            self.layout.gearRight = geom.right
+
+            // Protect an already-verified B_0 from accidental wipes on minor/unexpected judgment-line jumps:
+            // keep the existing judgmentLineY when B_0 is locked and the shift exceeds 0.2%, instructing the user clearly.
+            var protectedBaselineNote: String?
             if let jy = geom.judgmentLineY {
-                if didResetBaseline {
-                    statusMessage = String(
-                        format: "기어(%.1f%% ~ %.1f%%) + 노란 판정선(%.1f%%) 자동 감지 완료! 판정선 높이가 달라져 기존 기준 눈금(B₀)이 초기화되었으니 1단계를 다시 진행해 주세요.",
-                        geom.left * 100, geom.right * 100, jy * 100
+                let baselineY = self.layout.calibratedJudgmentLineY ?? self.layout.judgmentLineY
+                if self.hasLockedZeroBaseline && abs(jy - baselineY) >= 0.002 {
+                    protectedBaselineNote = String(
+                        format: "기존 기준 눈금(B₀) 보호를 위해 판정선(%.1f%%)은 유지했습니다(감지값 %.1f%%). 기어 스킨·해상도를 바꿨다면 [눈금 초기화] 후 다시 맞춰 주세요.",
+                        self.layout.judgmentLineY * 100, jy * 100
                     )
                 } else {
-                    statusMessage = String(
-                        format: "기어(%.1f%% ~ %.1f%%) + 노란 판정선(%.1f%%) 자동 감지 완료!",
-                        geom.left * 100, geom.right * 100, jy * 100
-                    )
+                    self.layout.judgmentLineY = jy
                 }
+            }
+            self.layout.isConfigured = true
+            self.saveLayout()
+            self.errorMessage = nil
+
+            let frameTag = geom.agreedFrames >= 2 ? " (\(geom.agreedFrames)프레임 합의)" : ""
+            if let note = protectedBaselineNote {
+                self.statusMessage = String(
+                    format: "기어(%.1f%% ~ %.1f%%) 자동 감지 완료%@. %@",
+                    geom.left * 100, geom.right * 100, frameTag, note
+                )
+            } else if let jy = geom.judgmentLineY {
+                self.statusMessage = String(
+                    format: "기어(%.1f%% ~ %.1f%%) + 노란 판정선(%.1f%%) 자동 감지 완료%@!",
+                    geom.left * 100, geom.right * 100, jy * 100, frameTag
+                )
             } else {
-                statusMessage = String(
-                    format: "기어 좌우 영역 자동 감지 완료 (%.1f%% ~ %.1f%%). 노란 판정선 높이만 맞춰 주세요.",
-                    geom.left * 100, geom.right * 100
+                self.statusMessage = String(
+                    format: "기어 좌우 영역 자동 감지 완료 (%.1f%% ~ %.1f%%)%@. 노란 판정선 높이만 맞춰 주세요.",
+                    geom.left * 100, geom.right * 100, frameTag
                 )
             }
-        } else {
-            errorMessage = "어두운 기어 영역을 자동으로 찾지 못했습니다. 곡 플레이 화면에서 스냅샷을 찍거나 아래 슬라이더로 직접 맞춰 주세요."
         }
     }
 
@@ -631,6 +799,8 @@ final class SyncCalibratorViewModel: ObservableObject {
         // Store hardware-only capture bias normalized to `판정 타이밍 조절 = 0` (`B_0 = -rawMean - T`)
         let biasAtZero = -report.rawTrimmedMeanErrorMs - Double(reportPlayedTiming)
         layout.calibratedCaptureZeroBiasMs = biasAtZero
+        layout.calibratedCaptureZeroBiasCIHalfWidthMs = nil
+        layout.calibratedZeroBiasManualLock = true
         layout.calibratedJudgmentLineY = layout.judgmentLineY
         layout.calibratedDisplayKey = currentDisplayKey
         if let aspect = lastCapturedWindowAspect {
@@ -640,19 +810,23 @@ final class SyncCalibratorViewModel: ObservableObject {
         layout.isConfigured = true
         currentInGameTiming = reportPlayedTiming
         autoCenterRounds.removeAll()
+        roundsEnvironment = nil
         lastSavedConvergedRoundNumber = nil
         currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         activeStep = .autoCenter
         lastReport = nil
+        lastReportEnvironment = nil
         saveLayout()
         errorMessage = nil
-        statusMessage = String(format: "현재 플레이의 기준 눈금(B₀ %+.1fms)을 고정했습니다. 이제 2단계 자동 중점을 시작하세요!", biasAtZero)
+        statusMessage = String(format: "현재 플레이의 기준 눈금(B₀ %+.1fms, 수동 잠금)을 고정했습니다. 이제 2단계 자동 중점을 시작하세요!", biasAtZero)
     }
 
     func confirmSolvedBaselineAndProceed(fromReport report: SyncAnalysisReport) {
         let biasAtZero = report.captureZeroBiasMs - Double(reportPlayedTiming)
         layout.calibratedCaptureZeroBiasMs = biasAtZero
+        layout.calibratedCaptureZeroBiasCIHalfWidthMs = report.zeroBiasCIHalfWidthMs
+        layout.calibratedZeroBiasManualLock = !report.isBaselineCalibrationReliable
         layout.calibratedJudgmentLineY = layout.judgmentLineY
         layout.calibratedDisplayKey = currentDisplayKey
         if let aspect = lastCapturedWindowAspect {
@@ -662,11 +836,13 @@ final class SyncCalibratorViewModel: ObservableObject {
         layout.isConfigured = true
         currentInGameTiming = reportPlayedTiming
         autoCenterRounds.removeAll()
+        roundsEnvironment = nil
         lastSavedConvergedRoundNumber = nil
         currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         activeStep = .autoCenter
         lastReport = nil
+        lastReportEnvironment = nil
         saveLayout()
         errorMessage = nil
         statusMessage = String(format: "기준 눈금(B₀ %+.1fms)이 고정되었습니다. 이제 인게임 FAST/SLOW를 끄고 2단계 자동 중점을 시작해 주세요!", biasAtZero)
@@ -675,16 +851,20 @@ final class SyncCalibratorViewModel: ObservableObject {
     func clearZeroBaseline() {
         guard !isBusyMeasuring else { return }
         layout.calibratedCaptureZeroBiasMs = nil
+        layout.calibratedCaptureZeroBiasCIHalfWidthMs = nil
+        layout.calibratedZeroBiasManualLock = nil
         layout.calibratedJudgmentLineY = nil
         layout.calibratedDisplayKey = nil
         layout.calibratedWindowAspect = nil
         layout.calibratedEnvSignature = nil
         activeStep = .calibrateBaseline
         autoCenterRounds.removeAll()
+        roundsEnvironment = nil
         lastSavedConvergedRoundNumber = nil
         currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         lastReport = nil
+        lastReportEnvironment = nil
         saveLayout()
         if let existing = existingProfileForCurrentDevice, abs(existing.captureZeroBiasMs) > 0.01 {
             let cleared = DeviceSyncProfile(
@@ -715,6 +895,12 @@ final class SyncCalibratorViewModel: ObservableObject {
         converged: Bool,
         fromReport report: SyncAnalysisReport
     ) -> AutoCenterRoundRecord {
+        let reportEnv = lastReportEnvironment ?? currentEnvironmentSnapshot
+        if let existingRoundsEnv = roundsEnvironment, existingRoundsEnv.environmentKey != reportEnv.environmentKey {
+            autoCenterRounds.removeAll()
+            currentReportSavedRoundID = nil
+        }
+        roundsEnvironment = reportEnv
         if let existingID = currentReportSavedRoundID,
            let idx = autoCenterRounds.firstIndex(where: { $0.id == existingID }) {
             let existing = autoCenterRounds[idx]
@@ -806,14 +992,18 @@ final class SyncCalibratorViewModel: ObservableObject {
     }
 
     func savePooledAutoCenterTiming(_ summary: PooledTimingSummary) {
-        let existing = existingProfileForCurrentDevice
+        let targetEnv = roundsEnvironment ?? currentEnvironmentSnapshot
+        let existing = existingProfile(for: targetEnv)
         let biasAtZero = layout.calibratedCaptureZeroBiasMs ?? existing?.captureZeroBiasMs ?? 0.0
         let residualMean = Double(summary.recommendedTiming) - summary.weightedOptimalTiming
         let profile = DeviceSyncProfile(
-            audioDeviceName: currentAudioDeviceName,
-            displayName: activeDisplayName,
-            displayRefreshHz: activeDisplayRefreshHz,
-            measuredAudioLatencyMs: currentEffectiveAudioLatencyMs,
+            audioDeviceName: targetEnv.audioDeviceName,
+            audioDeviceUID: targetEnv.audioDeviceUID,
+            audioBackend: targetEnv.audioBackend.rawValue,
+            latencyModelVersion: 2,
+            displayName: targetEnv.displayName,
+            displayRefreshHz: targetEnv.displayRefreshHz,
+            measuredAudioLatencyMs: targetEnv.effectiveAudioLatencyMs,
             judgmentTiming: summary.recommendedTiming,
             noteOutputTimingMs: 0,
             captureZeroBiasMs: biasAtZero,
@@ -824,11 +1014,13 @@ final class SyncCalibratorViewModel: ObservableObject {
         )
         do {
             profiles = try SyncProfileStore.upsertProfile(profile)
-            currentInGameTiming = summary.recommendedTiming
+            if targetEnv.environmentKey == currentEnvironmentSnapshot.environmentKey {
+                currentInGameTiming = summary.recommendedTiming
+            }
             onProfilesChanged(profiles)
             let sign = summary.recommendedTiming > 0 ? "+\(summary.recommendedTiming)" : "\(summary.recommendedTiming)"
             errorMessage = nil
-            statusMessage = "누적 \(summary.roundCount)판(총 \(summary.totalMatchedNotes)노트) 통합 영점(\(sign))을 '\(currentAudioDeviceName) + \(activeDisplayName) (\(activeDisplayRefreshHz)Hz)'에 저장했습니다. 인게임 F10 판정 타이밍도 \(sign)으로 맞춰 주세요!"
+            statusMessage = "누적 \(summary.roundCount)판(총 \(summary.totalMatchedNotes)노트) 통합 영점(\(sign))을 '\(targetEnv.audioDeviceName) + \(targetEnv.displayName) (\(targetEnv.displayRefreshHz)Hz)'에 저장했습니다. 인게임 F10 판정 타이밍도 \(sign)으로 맞춰 주세요!"
         } catch {
             errorMessage = "통합 영점 저장 실패: \(error.localizedDescription)"
         }
@@ -837,10 +1029,12 @@ final class SyncCalibratorViewModel: ObservableObject {
     func clearAutoCenterRounds() {
         guard !isBusyMeasuring else { return }
         autoCenterRounds.removeAll()
+        roundsEnvironment = nil
         lastSavedConvergedRoundNumber = nil
         currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         lastReport = nil
+        lastReportEnvironment = nil
     }
 
     func startMeasurement() {
@@ -858,16 +1052,15 @@ final class SyncCalibratorViewModel: ObservableObject {
         }
         errorMessage = nil
         lastReport = nil
+        lastReportEnvironment = nil
         lastSavedConvergedRoundNumber = nil
         currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         let isBaseline = (activeStep == .calibrateBaseline)
-        statusMessage = isBaseline
-            ? "1단계 기준 눈금 교정 시작! 쉬운 곡(MX 10 이하, 사이드 트랙 없는 곡 권장)에서 일부러 빠르게(FAST) 20회, 늦게(SLOW) 20회(최소 각 8회) 쳐 주세요."
-            : (isLastRoundConverged
-                ? "추가 검증 라운드 시작! 인게임 FAST/SLOW를 끄고 평소 손 박자대로 1~3곡 치세요."
-                : "자동 중점 \(nextRoundNumber)라운드 시작! 인게임 FAST/SLOW를 끄고 평소 손 박자대로 1곡 편하게 치세요.")
+        statusMessage = "DJMAX 게임 창과 캡처 스트림을 준비 중..."
+        isPreparing = true
         isMeasuring = true
+        activeMeasurementEnvironment = currentEnvironmentSnapshot
         measurementToken &+= 1
         let token = measurementToken
 
@@ -881,9 +1074,11 @@ final class SyncCalibratorViewModel: ObservableObject {
         let onErr: @Sendable (String) -> Void = { [weak self] msg in
             Task { @MainActor [weak self] in
                 guard let self, self.measurementToken == token, self.isMeasuring else { return }
+                self.isPreparing = false
                 self.isMeasuring = false
                 self.isStopping = false
                 self.telemetry = nil
+                self.activeMeasurementEnvironment = nil
                 self.statusMessage = nil
                 self.errorMessage = msg
             }
@@ -897,6 +1092,7 @@ final class SyncCalibratorViewModel: ObservableObject {
                     self.detectedGameDisplayHz = dispHz
                 }
                 self.lastCapturedWindowAspect = aspect
+                self.activeMeasurementEnvironment = self.currentEnvironmentSnapshot
             }
         }
 
@@ -911,15 +1107,24 @@ final class SyncCalibratorViewModel: ObservableObject {
                     onTelemetry: onTel
                 )
                 guard self.measurementToken == token else { return }
+                self.isPreparing = false
                 if let ws = self.calibrator.capturedWindowSize {
                     self.observedWindowSize = ws
                 }
+                self.activeMeasurementEnvironment = self.currentEnvironmentSnapshot
+                self.statusMessage = isBaseline
+                    ? "1단계 기준 눈금 교정 시작! 쉬운 곡(MX 10 이하, 사이드 트랙 없는 곡 권장)에서 일부러 빠르게(FAST) 20회, 늦게(SLOW) 20회(최소 각 8회) 쳐 주세요."
+                    : (self.isLastRoundConverged
+                        ? "추가 검증 라운드 시작! 인게임 FAST/SLOW를 끄고 평소 손 박자대로 1~3곡 치세요."
+                        : "자동 중점 \(self.nextRoundNumber)라운드 시작! 인게임 FAST/SLOW를 끄고 평소 손 박자대로 1곡 편하게 치세요.")
                 self.refreshPermissions()
             } catch {
                 guard self.measurementToken == token, self.isMeasuring else { return }
+                self.isPreparing = false
                 self.isMeasuring = false
                 self.isStopping = false
                 self.telemetry = nil
+                self.activeMeasurementEnvironment = nil
                 self.refreshPermissions()
                 self.errorMessage = error.localizedDescription
                 self.statusMessage = nil
@@ -928,38 +1133,45 @@ final class SyncCalibratorViewModel: ObservableObject {
     }
 
     func stopAndAnalyze() {
-        guard isMeasuring && !isStopping else { return }
+        guard isMeasuring && !isPreparing && !isStopping else { return }
         isStopping = true
         let token = measurementToken
         statusMessage = "수집된 노트 도달 시각과 키 입력 타임스탬프를 분석 중..."
         let mode = activeStep
         let timing = currentInGameTiming
         let lockedB0: Double? = (mode == .autoCenter) ? layout.calibratedCaptureZeroBiasMs : nil
+        let storedB0CI: Double? = (mode == .autoCenter) ? layout.calibratedCaptureZeroBiasCIHalfWidthMs : nil
+        let storedB0Manual: Bool = (mode == .autoCenter) ? (layout.calibratedZeroBiasManualLock ?? false) : false
+        let frozenEnv = activeMeasurementEnvironment ?? currentEnvironmentSnapshot
 
         Task { [weak self] in
             guard let self else { return }
             let report = await self.calibrator.stopAndAnalyze(
                 mode: mode,
                 currentInGameTiming: timing,
-                fallbackZeroBiasAtTimingZeroMs: lockedB0
+                fallbackZeroBiasAtTimingZeroMs: lockedB0,
+                baselineCIHalfWidthMs: storedB0CI,
+                baselineWasManualLock: storedB0Manual
             )
             guard self.measurementToken == token else { return }
+            self.isPreparing = false
             self.isMeasuring = false
             self.isStopping = false
             self.telemetry = nil
+            self.activeMeasurementEnvironment = nil
             self.currentReportSavedRoundID = nil
             self.lastSavedConvergedRoundNumber = nil
             self.lastSavedDirectTiming = nil
             self.reportPlayedTiming = timing
+            self.lastReportEnvironment = frozenEnv
             self.lastReport = report
 
-            if mode == .calibrateBaseline
-                && report.zeroBiasLockedFromLabels
-                && report.silentLaneIndices.isEmpty
-                && !report.isSevereDetectionFailure
-                && report.matchedFastLabelHits >= 8
-                && report.matchedSlowLabelHits >= 8 {
+            // Single source of truth: ONLY auto-save & overwrite B₀ when Step 1 calibration is genuinely tight
+            // (`ciHalfWidthMs <= 3.0`, both FAST & SLOW >= 8, boundary-straddling interior hits, no severe failure)!
+            if mode == .calibrateBaseline && report.isBaselineCalibrationReliable {
                 self.layout.calibratedCaptureZeroBiasMs = report.captureZeroBiasAtTimingZeroMs
+                self.layout.calibratedCaptureZeroBiasCIHalfWidthMs = report.zeroBiasCIHalfWidthMs
+                self.layout.calibratedZeroBiasManualLock = false
                 self.layout.calibratedJudgmentLineY = self.layout.judgmentLineY
                 self.layout.calibratedDisplayKey = self.currentDisplayKey
                 if let aspect = self.lastCapturedWindowAspect {
@@ -968,6 +1180,7 @@ final class SyncCalibratorViewModel: ObservableObject {
                 self.layout.calibratedEnvSignature = self.currentCalibrationEnvSignature
                 self.layout.isConfigured = true
                 self.autoCenterRounds.removeAll()
+                self.roundsEnvironment = nil
                 self.lastSavedConvergedRoundNumber = nil
                 self.currentReportSavedRoundID = nil
                 self.lastSavedDirectTiming = nil
@@ -989,7 +1202,8 @@ final class SyncCalibratorViewModel: ObservableObject {
         fromReport report: SyncAnalysisReport? = nil,
         clearReportOnSuccess: Bool = false
     ) -> Bool {
-        let existing = existingProfileForCurrentDevice
+        let targetEnv = (report != nil ? lastReportEnvironment : nil) ?? currentEnvironmentSnapshot
+        let existing = existingProfile(for: targetEnv)
         let resolvedBiasAtZero: Double
         let resolvedMeasuredMeanMs: Double?
 
@@ -998,8 +1212,10 @@ final class SyncCalibratorViewModel: ObservableObject {
             resolvedBiasAtZero = report.zeroBiasLockedFromLabels
                 ? (report.captureZeroBiasMs - Double(reportPlayedTiming))
                 : report.captureZeroBiasAtTimingZeroMs
-            if report.zeroBiasLockedFromLabels && report.silentLaneIndices.isEmpty && !report.isSevereDetectionFailure {
+            if report.isBaselineCalibrationReliable {
                 layout.calibratedCaptureZeroBiasMs = resolvedBiasAtZero
+                layout.calibratedCaptureZeroBiasCIHalfWidthMs = report.zeroBiasCIHalfWidthMs
+                layout.calibratedZeroBiasManualLock = false
                 layout.calibratedJudgmentLineY = layout.judgmentLineY
                 layout.calibratedDisplayKey = currentDisplayKey
                 if let aspect = lastCapturedWindowAspect {
@@ -1018,10 +1234,13 @@ final class SyncCalibratorViewModel: ObservableObject {
         }
 
         let profile = DeviceSyncProfile(
-            audioDeviceName: currentAudioDeviceName,
-            displayName: activeDisplayName,
-            displayRefreshHz: activeDisplayRefreshHz,
-            measuredAudioLatencyMs: currentEffectiveAudioLatencyMs,
+            audioDeviceName: targetEnv.audioDeviceName,
+            audioDeviceUID: targetEnv.audioDeviceUID,
+            audioBackend: targetEnv.audioBackend.rawValue,
+            latencyModelVersion: 2,
+            displayName: targetEnv.displayName,
+            displayRefreshHz: targetEnv.displayRefreshHz,
+            measuredAudioLatencyMs: targetEnv.effectiveAudioLatencyMs,
             judgmentTiming: timing,
             noteOutputTimingMs: 0,
             captureZeroBiasMs: resolvedBiasAtZero,
@@ -1032,18 +1251,21 @@ final class SyncCalibratorViewModel: ObservableObject {
         )
         do {
             profiles = try SyncProfileStore.upsertProfile(profile)
-            currentInGameTiming = timing
+            if targetEnv.environmentKey == currentEnvironmentSnapshot.environmentKey {
+                currentInGameTiming = timing
+            }
             onProfilesChanged(profiles)
             if clearReportOnSuccess {
                 lastReport = nil
+                lastReportEnvironment = nil
                 currentReportSavedRoundID = nil
             }
             let sign = timing > 0 ? "+\(timing)" : "\(timing)"
             errorMessage = nil
             if report != nil && timing != reportPlayedTiming {
-                statusMessage = "'\(currentAudioDeviceName) + \(activeDisplayName) (\(activeDisplayRefreshHz)Hz)' 영점(\(sign))을 저장했습니다. 인게임 F10 판정 타이밍도 \(sign)으로 바꿔 주세요!"
+                statusMessage = "'\(targetEnv.audioDeviceName) + \(targetEnv.displayName) (\(targetEnv.displayRefreshHz)Hz)' 영점(\(sign))을 저장했습니다. 인게임 F10 판정 타이밍도 \(sign)으로 바꿔 주세요!"
             } else {
-                statusMessage = "'\(currentAudioDeviceName) + \(activeDisplayName) (\(activeDisplayRefreshHz)Hz)' 영점(\(sign))을 저장했습니다."
+                statusMessage = "'\(targetEnv.audioDeviceName) + \(targetEnv.displayName) (\(targetEnv.displayRefreshHz)Hz)' 영점(\(sign))을 저장했습니다."
             }
             return true
         } catch {
@@ -1061,11 +1283,13 @@ final class SyncCalibratorViewModel: ObservableObject {
 
     func cleanupBeforeDismiss() {
         stopListeningForLaneKey()
-        if isMeasuring || isStopping {
+        if isBusyMeasuring {
             measurementToken &+= 1
+            isPreparing = false
             isMeasuring = false
             isStopping = false
             telemetry = nil
+            activeMeasurementEnvironment = nil
             let cal = calibrator
             Task {
                 await cal.cancel()
@@ -1079,9 +1303,11 @@ struct SyncCalibratorView: View {
         let displayName: String
         let displayHz: Int
         let audioDeviceName: String?
+        let audioDeviceUID: String?
         let audioLatencyMs: Double?
         let bufferFrames: UInt32
         let targetRefreshRate: Int
+        let audioBackend: AudioBackendMode
     }
 
     @StateObject private var vm: SyncCalibratorViewModel
@@ -1089,6 +1315,7 @@ struct SyncCalibratorView: View {
     let audioTelemetry: AudioDeviceTelemetry?
     let activeBufferFrames: UInt32
     let activeTargetRefreshRate: Int
+    let activeAudioBackend: AudioBackendMode
     let onClose: () -> Void
 
     init(
@@ -1096,6 +1323,7 @@ struct SyncCalibratorView: View {
         audioTelemetry: AudioDeviceTelemetry?,
         activeBufferFrames: UInt32,
         activeTargetRefreshRate: Int = 0,
+        activeAudioBackend: AudioBackendMode = .macCoreASIO,
         onProfilesChanged: @escaping ([DeviceSyncProfile]) -> Void,
         onClose: @escaping () -> Void
     ) {
@@ -1103,12 +1331,14 @@ struct SyncCalibratorView: View {
         self.audioTelemetry = audioTelemetry
         self.activeBufferFrames = activeBufferFrames
         self.activeTargetRefreshRate = activeTargetRefreshRate
+        self.activeAudioBackend = activeAudioBackend
         self.onClose = onClose
         _vm = StateObject(wrappedValue: SyncCalibratorViewModel(
             hardware: hardware,
             audioTelemetry: audioTelemetry,
             activeBufferFrames: activeBufferFrames,
             activeTargetRefreshRate: activeTargetRefreshRate,
+            activeAudioBackend: activeAudioBackend,
             onProfilesChanged: onProfilesChanged
         ))
     }
@@ -1118,9 +1348,11 @@ struct SyncCalibratorView: View {
             displayName: hardware.displayName,
             displayHz: hardware.displayMaxRefreshHz,
             audioDeviceName: audioTelemetry?.deviceName,
+            audioDeviceUID: audioTelemetry?.deviceUID,
             audioLatencyMs: audioTelemetry?.totalEstimatedLatencyMs,
             bufferFrames: activeBufferFrames,
-            targetRefreshRate: activeTargetRefreshRate
+            targetRefreshRate: activeTargetRefreshRate,
+            audioBackend: activeAudioBackend
         )
     }
 
@@ -1199,7 +1431,8 @@ struct SyncCalibratorView: View {
                 hardware: hardware,
                 audioTelemetry: audioTelemetry,
                 activeBufferFrames: activeBufferFrames,
-                activeTargetRefreshRate: activeTargetRefreshRate
+                activeTargetRefreshRate: activeTargetRefreshRate,
+                activeAudioBackend: activeAudioBackend
             )
         }
         .onDisappear {
@@ -1694,9 +1927,11 @@ struct SyncCalibratorView: View {
                         vm.stopAndAnalyze()
                     } label: {
                         Label(
-                            vm.isStopping
-                                ? "분석 중..."
-                                : (isBaselineStep ? "교정 종료 및 눈금 저장" : "측정 종료 및 영점 계산"),
+                            vm.isPreparing
+                                ? "캡처 준비 중..."
+                                : (vm.isStopping
+                                    ? "분석 중..."
+                                    : (isBaselineStep ? "교정 종료 및 눈금 저장" : "측정 종료 및 영점 계산")),
                             systemImage: "stop.circle.fill"
                         )
                         .font(.headline)
@@ -1706,7 +1941,7 @@ struct SyncCalibratorView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
                     .controlSize(.large)
-                    .disabled(vm.isStopping)
+                    .disabled(vm.isPreparing || vm.isStopping)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -2031,8 +2266,10 @@ struct SyncCalibratorView: View {
         let isAutoCenterConverged = isWithin1Ms || isRateOptimalAtCurrent || (bracketTarget != nil)
         let isNearLinearZone = abs(adjustedError) <= 5.0
         let finalConvergedTiming = (isWithin1Ms || isRateOptimalAtCurrent) ? vm.reportPlayedTiming : (bracketTarget ?? vm.reportPlayedTiming)
-        let isAutoCenterQualityOK = r.matchedNotes >= 80 && r.robustJitterMs <= 30.0 && !r.isSevereDetectionFailure
-        let twoSidedOK = r.zeroBiasLockedFromLabels && !r.isSevereDetectionFailure && r.matchedFastLabelHits >= 8 && r.matchedSlowLabelHits >= 8
+        let isSevereLowMatch = r.totalKeyPresses >= 100 && r.matchRatio < 0.25
+        let isAutoCenterQualityOK = r.matchedNotes >= 80 && r.robustJitterMs <= 30.0 && !r.isSevereDetectionFailure && !r.isPeriodicAmbiguityWarning && !isSevereLowMatch
+        let twoSidedOK = r.isBaselineCalibrationReliable
+        let hasTwoSidedButWideCI = r.zeroBiasLockedFromLabels && !r.isBaselineCalibrationReliable && r.matchedFastLabelHits >= 8 && r.matchedSlowLabelHits >= 8
 
         let unifiedBottomDiagnosis: String = {
             if !r.silentLaneIndices.isEmpty || r.isSevereDetectionFailure || !r.hasCalibratedZeroBias {
@@ -2110,13 +2347,58 @@ struct SyncCalibratorView: View {
                     .clipShape(Capsule())
             }
 
-            // Non-blocking advisory banner for moderate low-detection (e.g., long-note heavy charts)
+            // Non-blocking advisory banners for low detection, low match rate, chatter sensitivity, periodic ambiguity, or low FPS
             if r.isLowDetectionWarning && !r.isSevereDetectionFailure && r.silentLaneIndices.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "eye.trianglebadge.exclamationmark")
                         .font(.caption)
                         .foregroundStyle(.orange)
                     Text("감지율이 다소 낮습니다 (감지 \(r.detectedArrivals)개 / 키 입력 \(r.totalKeyPresses)회). 롱노트가 많은 곡이면 정상일 수 있으나, FADE IN 이펙터가 꺼져 있는지 확인해 주세요.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(9)
+                .background(Color.orange.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            if r.isLowMatchRateWarning && r.matchedNotes > 0 && !r.isSevereDetectionFailure && r.silentLaneIndices.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text(String(format: "실제 매칭률이 낮습니다 (매칭 %d개 · %.0f%%). 기어·판정선 위치나 초기 판정 설정이 크게 어긋났을 수 있어 신뢰도를 낮췄습니다.", r.matchedNotes, r.matchRatio * 100.0))
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(9)
+                .background(Color.orange.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            if r.isChatterSensitiveWarning {
+                HStack(spacing: 8) {
+                    Image(systemName: "keyboard.badge.exclamationmark")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text("채터링 필터링 여부에 따라 추천값이 2ms 이상 달라집니다 (제외 \(r.chatterCount)회). 연타가 적은 대조곡으로 1판 더 확인한 뒤 확정해 주세요.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(9)
+                .background(Color.orange.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            if let fps = r.captureAverageFPS, fps < 45.0 {
+                HStack(spacing: 8) {
+                    Image(systemName: "gauge.with.dots.needle.0percent")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text(String(format: "캡처 속도가 낮았습니다 (평균 %.0ffps). 고배속 곡에서는 노트가 누락될 수 있으니 저전력 모드를 끄거나 배속을 소폭 낮춰 측정해 주세요.", fps))
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2179,6 +2461,13 @@ struct SyncCalibratorView: View {
                                     .font(.subheadline.bold())
                                     .foregroundStyle(.green)
                                 Text("양쪽 경계(매칭 FAST \(r.matchedFastLabelHits)회 / SLOW \(r.matchedSlowLabelHits)회)가 충분히 모였습니다. 이제 인게임 FAST/SLOW를 끄고 2단계 자동 중점으로 넘어가세요.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if hasTwoSidedButWideCI {
+                                Text(String(format: "기준 눈금 오차 범위가 넓어 자동 저장 보류 (임시 B₀ %+.1fms · 오차 %@)", liveB0, ciText))
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.orange)
+                                Text("너무 극단적으로 빠르거나 늦게만 치면 경계가 정확히 잡히지 않습니다. MAX 100%와 FAST/SLOW 경계에 살짝 걸쳐 치면 정밀도 ±3ms 이내로 자동 고정됩니다(기존 기준 눈금은 보존됨).")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             } else if r.zeroBiasLockedFromLabels {
@@ -2266,12 +2555,28 @@ struct SyncCalibratorView: View {
                         .font(.title2)
                         .foregroundStyle(.orange)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("이번 라운드 표본이 부족하거나 흔들림이 큽니다")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(.orange)
-                        Text("매칭 \(r.matchedNotes)노트 (최소 80노트 필요) · 흔들림 ±\(String(format: "%.1f", r.robustJitterMs))ms. 1곡을 끝까지 친 뒤 다시 계산해 주세요.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        if r.isPeriodicAmbiguityWarning {
+                            Text("반복 연타 위주라 위상 밀림 가능성이 있어 추천을 보류했습니다")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.orange)
+                            Text("한 칸 어긋난 매칭과 구분이 모호합니다. 연타가 적은 일반 곡으로 1판 다시 측정해 주세요.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if isSevereLowMatch {
+                            Text(String(format: "실제 매칭률이 매우 낮아 추천을 보류했습니다 (매칭 %d개 · %.0f%%)", r.matchedNotes, r.matchRatio * 100.0))
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.orange)
+                            Text("기어·판정선 위치, 레인 키 배열, 또는 초기 판정 숫자가 크게 어긋났는지 확인한 뒤 다시 측정해 주세요.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("이번 라운드 표본이 부족하거나 흔들림이 큽니다")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.orange)
+                            Text("매칭 \(r.matchedNotes)노트 (최소 80노트 필요) · 흔들림 ±\(String(format: "%.1f", r.robustJitterMs))ms. 1곡을 끝까지 친 뒤 다시 계산해 주세요.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Spacer()
                 }
@@ -2491,34 +2796,45 @@ struct SyncCalibratorView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
             }
 
-            // 4 Metrics Grid (100% synced with top banner!)
-            HStack(spacing: 10) {
-                metricBox(
-                    title: "이번 라운드 타점 오차",
-                    value: String(format: "%+.1f ms", adjustedError),
-                    subtitle: abs(adjustedError) <= 1.0 ? "1ms 이내 정중앙" : (adjustedError < 0 ? "빠르게 침 (FAST)" : "느리게 침 (SLOW)")
-                )
-                .help("마이너스(-)는 빠르게(FAST), 플러스(+)는 늦게(SLOW) 쳤다는 뜻입니다. ±1ms 이내면 정중앙입니다.")
-                metricBox(
-                    title: "타점 흔들림 (일관성)",
-                    value: String(format: "±%.1f ms", r.robustJitterMs),
-                    subtitle: r.robustJitterMs <= 12.0 ? "매우 안정적" : (r.robustJitterMs <= 18.5 ? "정상 범위" : "환경/창 점검 권장")
-                )
-                .help("노트마다 타점이 얼마나 고르게 찍혔는지 보여줍니다. ±12ms 이하는 매우 안정적, ±18ms 이하는 정상 범위입니다.")
-                metricBox(
-                    title: "매칭 노트 수",
-                    value: "\(r.matchedNotes)개",
-                    subtitle: r.sessionMode == .calibrateBaseline
-                        ? "매칭 F \(r.matchedFastLabelHits) / S \(r.matchedSlowLabelHits)"
-                        : "채터링 \(r.chatterCount)회 · B₀ 고정"
-                )
-                .help("화면에서 감지한 노트와 실제 키 입력이 1:1로 연결된 개수입니다. 표본이 많을수록 영점이 정확해집니다.")
-                metricBox(
-                    title: "예상 정확도 (\(activeWindow.shortName))",
-                    value: String(format: "%.2f%%", liveRec.bestRatePct),
-                    subtitle: String(format: "현재 %.2f%% → 보정 후", liveRec.currentRatePct)
-                )
-                .help("방금 친 타점 분포를 추천 판정값으로 이동했을 때 예상되는 DJMAX 정확도(RATE %)입니다.")
+            // 4 Metrics Grid (hidden when matchedNotes == 0 so fake "0.0 ms / 정중앙" is never shown!)
+            if r.matchedNotes > 0 {
+                let baselineSubtitle: String = {
+                    if let ci = vm.layout.calibratedCaptureZeroBiasCIHalfWidthMs {
+                        return String(format: "B₀ 정밀도 ±%.1fms 기준", ci)
+                    }
+                    if vm.layout.calibratedZeroBiasManualLock == true {
+                        return "수동 잠금 B₀ 기준"
+                    }
+                    return "기준 눈금(B₀) 대비 1ms 이내"
+                }()
+                HStack(spacing: 10) {
+                    metricBox(
+                        title: "이번 라운드 타점 오차",
+                        value: String(format: "%+.1f ms", adjustedError),
+                        subtitle: abs(adjustedError) <= 1.0 ? baselineSubtitle : (adjustedError < 0 ? "빠르게 침 (FAST)" : "느리게 침 (SLOW)")
+                    )
+                    .help("마이너스(-)는 빠르게(FAST), 플러스(+)는 늦게(SLOW) 쳤다는 뜻입니다. 1단계에서 교정한 기준 눈금(B₀) 대비 ±1ms 이내면 정중앙입니다.")
+                    metricBox(
+                        title: "타점 흔들림 (일관성)",
+                        value: String(format: "±%.1f ms", r.robustJitterMs),
+                        subtitle: r.robustJitterMs <= 12.0 ? "매우 안정적" : (r.robustJitterMs <= 18.5 ? "정상 범위" : "환경/창 점검 권장")
+                    )
+                    .help("노트마다 타점이 얼마나 고르게 찍혔는지 보여줍니다. ±12ms 이하는 매우 안정적, ±18ms 이하는 정상 범위입니다.")
+                    metricBox(
+                        title: "매칭 노트 수",
+                        value: "\(r.matchedNotes)개",
+                        subtitle: r.sessionMode == .calibrateBaseline
+                            ? "매칭 F \(r.matchedFastLabelHits) / S \(r.matchedSlowLabelHits)"
+                            : String(format: "매칭률 %.0f%% · 채터링 %d회", r.matchRatio * 100.0, r.chatterCount)
+                    )
+                    .help("화면에서 감지한 노트와 실제 키 입력이 1:1로 연결된 개수와 매칭률입니다. 표본이 많고 매칭률이 높을수록 영점이 정확해집니다.")
+                    metricBox(
+                        title: "예상 정확도 (\(activeWindow.shortName))",
+                        value: String(format: "%.2f%%", liveRec.bestRatePct),
+                        subtitle: String(format: "현재 %.2f%% → 보정 후", liveRec.currentRatePct)
+                    )
+                    .help("방금 친 타점 분포를 추천 판정값으로 이동했을 때 예상되는 DJMAX 정확도(RATE %)입니다.")
+                }
             }
 
             if r.sessionMode == .autoCenter && r.hasCalibratedZeroBias && isAutoCenterQualityOK {
@@ -2580,56 +2896,64 @@ struct SyncCalibratorView: View {
             }
 
             // Timing Histogram (-50ms .. +50ms)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("타점 오차 분포 (-50ms FAST ← 0ms 정중앙 → +50ms SLOW)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if r.zeroBiasLockedFromLabels {
-                        Text(String(format: "FAST/SLOW 자동 교정 완료 (총 보정 %+.1fms)", r.captureZeroBiasMs))
-                            .font(.caption2)
-                            .foregroundStyle(.green)
-                    } else if r.hasCalibratedZeroBias {
-                        HStack(spacing: 6) {
-                            Text(String(format: "저장된 기준 보정 적용 (B₀+판정 %+.1fms)", r.captureZeroBiasMs + timingCorrectionShift))
+            if r.matchedNotes > 0 {
+                let liveOutOfRange = SyncEstimator.outOfRangeCount(r.alignedErrorsMs, shiftMs: timingCorrectionShift)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("타점 오차 분포 (-50ms FAST ← 0ms 정중앙 → +50ms SLOW)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        if liveOutOfRange > 0 {
+                            Text("(±50ms 밖 \(liveOutOfRange)개)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.orange)
+                        }
+                        Spacer()
+                        if r.zeroBiasLockedFromLabels {
+                            Text(String(format: "FAST/SLOW 자동 교정 완료 (총 보정 %+.1fms)", r.captureZeroBiasMs))
                                 .font(.caption2)
                                 .foregroundStyle(.green)
-                            Button("기준 초기화") {
-                                vm.clearZeroBaseline()
-                            }
-                            .buttonStyle(.link)
-                            .font(.caption2)
-                            .disabled(vm.isBusyMeasuring)
-                        }
-                    }
-                }
-                let maxCount = max(1, activeHistogram.map(\.count).max() ?? 1)
-                HStack(alignment: .bottom, spacing: 3) {
-                    ForEach(activeHistogram) { bin in
-                        let ratio = CGFloat(bin.count) / CGFloat(maxCount)
-                        let mid = Double(bin.lowerBoundMs + bin.upperBoundMs) * 0.5
-                        let barColor: Color = abs(mid) <= 15 ? .green : (mid < 0 ? .cyan : .orange)
-                        VStack(spacing: 2) {
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(barColor.opacity(bin.count > 0 ? 0.85 : 0.12))
-                                .frame(height: max(3, ratio * 74))
-                            if bin.lowerBoundMs % 20 == 0 || bin.lowerBoundMs == -50 {
-                                Text("\(bin.lowerBoundMs)")
-                                    .font(.system(size: 8, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Text(" ")
-                                    .font(.system(size: 8))
+                        } else if r.hasCalibratedZeroBias {
+                            HStack(spacing: 6) {
+                                Text(String(format: "저장된 기준 보정 적용 (B₀+판정 %+.1fms)", r.captureZeroBiasMs + timingCorrectionShift))
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                                Button("기준 초기화") {
+                                    vm.clearZeroBaseline()
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption2)
+                                .disabled(vm.isBusyMeasuring)
                             }
                         }
-                        .frame(maxWidth: .infinity)
                     }
+                    let maxCount = max(1, activeHistogram.map(\.count).max() ?? 1)
+                    HStack(alignment: .bottom, spacing: 3) {
+                        ForEach(activeHistogram) { bin in
+                            let ratio = CGFloat(bin.count) / CGFloat(maxCount)
+                            let mid = Double(bin.lowerBoundMs + bin.upperBoundMs) * 0.5
+                            let barColor: Color = abs(mid) <= 15 ? .green : (mid < 0 ? .cyan : .orange)
+                            VStack(spacing: 2) {
+                                RoundedRectangle(cornerRadius: 2)
+                                    .fill(barColor.opacity(bin.count > 0 ? 0.85 : 0.12))
+                                    .frame(height: max(3, ratio * 74))
+                                if bin.lowerBoundMs % 20 == 0 || bin.lowerBoundMs == -50 {
+                                    Text("\(bin.lowerBoundMs)")
+                                        .font(.system(size: 8, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text(" ")
+                                        .font(.system(size: 8))
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .frame(height: 92)
+                    .padding(8)
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
-                .frame(height: 92)
-                .padding(8)
-                .background(Color(nsColor: .textBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
             }
 
             // Per-Lane Breakdown
@@ -2872,11 +3196,11 @@ struct SyncCalibratorView: View {
                 .disabled(vm.isBusyMeasuring)
                 .help("실행 중인 DJMAX 창을 캡처해 미리보기에 띄웁니다. 곡 플레이 화면(일시정지 가능)에서 눌러 주세요.")
 
-                Button("기어 + 판정선 자동 감지") {
+                Button(vm.isAutoDetecting ? "다중 프레임 감지 중..." : "기어 + 판정선 자동 감지") {
                     vm.autoDetectGearBounds()
                 }
-                .disabled(vm.snapshot == nil || vm.isBusyMeasuring)
-                .help("스냅샷에서 어두운 기어 영역과 노란 판정선 높이를 자동으로 찾아 맞춥니다.")
+                .disabled((vm.snapshot == nil && !vm.hasScreenPermission) || vm.isBusyMeasuring || vm.isAutoDetecting)
+                .help("실행 중인 게임 화면을 여러 프레임 연속 분석해 흔들림 없이 기어 영역과 노란 판정선 높이를 자동으로 찾습니다.")
             }
 
             if vm.layout.buttonMode == .eightB {
@@ -2919,7 +3243,7 @@ struct SyncCalibratorView: View {
                     let lanes = vm.layout.buttonMode.laneCount
 
                     // Scan Zone Band (where notes are tracked cleanly above RATE / MAX 100%)
-                    let scanTopY = judgeY - gearH * 0.64
+                    let scanTopY = judgeY - gearH * 0.70
                     let scanBotY = judgeY - gearH * 0.28
                     Rectangle()
                         .fill(Color.cyan.opacity(0.14))

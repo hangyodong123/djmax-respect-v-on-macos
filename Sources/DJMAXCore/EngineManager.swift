@@ -134,23 +134,29 @@ public struct EngineManager {
         )
     }
 
-    public static func resolveActiveWineBinary(for track: EngineTrack) throws -> URL {
+    /// Resolves the Wine binary alongside the actual `EngineTrack` selected (detecting fallback from
+    /// `.djmaxPatched` to `.stockBaseline` so callers never inject patched-only flags into a stock engine).
+    public static func resolveActiveWineBinaryWithTrack(for track: EngineTrack) throws -> (url: URL, actualTrack: EngineTrack) {
         switch track {
         case .djmaxPatched:
             if let patched = locateWineBinary(in: LauncherPaths.patchedWineRootURL) {
-                return URL(fileURLWithPath: patched)
+                return (URL(fileURLWithPath: patched), .djmaxPatched)
             }
             // Graceful fallback to baseline if patched engine hasn't been compiled yet
             if let baseline = locateWineBinary(in: LauncherPaths.stockWineRootURL) {
-                return URL(fileURLWithPath: baseline)
+                return (URL(fileURLWithPath: baseline), .stockBaseline)
             }
             throw EngineManagerError.wineBinaryNotFound(track)
         case .stockBaseline:
             if let baseline = locateWineBinary(in: LauncherPaths.stockWineRootURL) {
-                return URL(fileURLWithPath: baseline)
+                return (URL(fileURLWithPath: baseline), .stockBaseline)
             }
             throw EngineManagerError.wineBinaryNotFound(track)
         }
+    }
+
+    public static func resolveActiveWineBinary(for track: EngineTrack) throws -> URL {
+        try resolveActiveWineBinaryWithTrack(for: track).url
     }
 
     /// Ensures DXMT v0.81 is properly overlaid as Wine **builtin** DLLs (`x86_64-windows`, `i386-windows`,

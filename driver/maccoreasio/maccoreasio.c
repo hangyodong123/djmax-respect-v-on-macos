@@ -194,9 +194,9 @@ struct IMacCoreASIO {
     int            initialized;
     int            buffers_created;
     volatile LONG  running;
-    volatile LONG  release_requested;
-    volatile LONG  thread_exiting;
-    volatile LONG  cleanup_claimed;
+    /* Atomic lifetime reference count: 1 held by COM owner + 1 held by live pump_thread.
+       Final cleanup & HeapFree run strictly when internal_refs reaches 0 (zero UAF even on stop timeout). */
+    volatile LONG  internal_refs;
     int            use_time_info;
     int            channel_active[MACCOREASIO_MAX_CHANNELS];
     int32_t       *out_bufs[MACCOREASIO_MAX_CHANNELS][2];
@@ -301,9 +301,36 @@ static void pump_one_asio_block(
     wr.frame_count = self->buffer_frames;
     wr.reserved = 0;
     wr.out_sample_pos = 0;
-    WINE_UNIX_CALL(unix_asio_write_int32, &wr);
+    if (WINE_UNIX_CALL(unix_asio_write_int32, &wr) == 0) {
+        self->asio_sample_pos = block_pos + self->buffer_frames;
+    }
+}
 
-    self->asio_sample_pos = block_pos + self->buffer_frames;
+static void release_internal_ref(IMacCoreASIO *self) {
+    if (InterlockedDecrement(&self->internal_refs) == 0) {
+        WINE_UNIX_CALL(unix_asio_stop, NULL);
+        if (self->buffers_created) {
+            WINE_UNIX_CALL(unix_asio_close, NULL);
+            for (int ch = 0; ch < MACCOREASIO_MAX_CHANNELS; ch++) {
+                for (int b = 0; b < 2; b++) {
+                    if (self->out_bufs[ch][b]) {
+                        HeapFree(GetProcessHeap(), 0, self->out_bufs[ch][b]);
+                        self->out_bufs[ch][b] = NULL;
+                    }
+                }
+                self->channel_active[ch] = 0;
+            }
+            self->buffers_created = 0;
+        }
+        if (self->pump_thread) {
+            CloseHandle(self->pump_thread);
+            self->pump_thread = NULL;
+        }
+        DeleteCriticalSection(&self->clock_cs);
+        DeleteCriticalSection(&self->state_cs);
+        HeapFree(GetProcessHeap(), 0, self);
+        InterlockedDecrement(&g_dll_refs); /* COM object lifetime ref */
+    }
 }
 
 /* Dedicated Win32 real-time thread so FMOD's bufferSwitch runs with a valid Wine TEB */
@@ -319,7 +346,7 @@ static DWORD WINAPI asio_pump_thread_proc(LPVOID param) {
     if (self->actual_hw_frames > prefill_target) {
         prefill_target = self->actual_hw_frames;
     }
-    if (prefill_target > 2048) prefill_target = 2048;
+    if (prefill_target > 4096) prefill_target = 4096;
 
     uint32_t prefilled = 0;
     while (prefilled < prefill_target && InterlockedCompareExchange(&self->running, 0, 0) != 0) {
@@ -365,34 +392,8 @@ static DWORD WINAPI asio_pump_thread_proc(LPVOID param) {
     }
 
 exit_thread:
-    /* Dekker barrier with asio_Release(): if COM owner already released & timed out, this thread
-       owns deferred buffer/object/DLL-ref cleanup so DllCanUnloadNow() never returns S_OK early and nothing leaks. */
-    InterlockedExchange(&self->thread_exiting, 1);
-    if (InterlockedCompareExchange(&self->release_requested, 0, 0) != 0 &&
-        InterlockedCompareExchange(&self->cleanup_claimed, 1, 0) == 0) {
-        WINE_UNIX_CALL(unix_asio_stop, NULL);
-        if (self->buffers_created) {
-            WINE_UNIX_CALL(unix_asio_close, NULL);
-            for (int ch = 0; ch < MACCOREASIO_MAX_CHANNELS; ch++) {
-                for (int b = 0; b < 2; b++) {
-                    if (self->out_bufs[ch][b]) {
-                        HeapFree(GetProcessHeap(), 0, self->out_bufs[ch][b]);
-                        self->out_bufs[ch][b] = NULL;
-                    }
-                }
-                self->channel_active[ch] = 0;
-            }
-            self->buffers_created = 0;
-        }
-        if (self->pump_thread) {
-            CloseHandle(self->pump_thread);
-            self->pump_thread = NULL;
-        }
-        DeleteCriticalSection(&self->clock_cs);
-        DeleteCriticalSection(&self->state_cs);
-        HeapFree(GetProcessHeap(), 0, self);
-        InterlockedDecrement(&g_dll_refs); /* COM object ref */
-    }
+    /* Drop pump_thread's internal lifetime reference; frees `self` cleanly if COM owner already released & timed out */
+    release_internal_ref(self);
     InterlockedDecrement(&g_dll_refs); /* pump_thread active ref */
     return 0;
 }
@@ -419,43 +420,10 @@ static ASIOError STDMETHODCALLTYPE asio_disposeBuffers(IMacCoreASIO *This);
 static ULONG STDMETHODCALLTYPE asio_Release(IMacCoreASIO *This) {
     ULONG r = (ULONG)InterlockedDecrement(&This->ref_count);
     if (r == 0) {
-        if (asio_disposeBuffers(This) == ASE_OK && This->pump_thread == NULL) {
-            if (InterlockedCompareExchange(&This->cleanup_claimed, 1, 0) == 0) {
-                DeleteCriticalSection(&This->clock_cs);
-                DeleteCriticalSection(&This->state_cs);
-                HeapFree(GetProcessHeap(), 0, This);
-                InterlockedDecrement(&g_dll_refs);
-            }
-        } else {
-            /* Keep g_dll_refs elevated until pump_thread actually finishes; hand off cleanup atomically */
-            InterlockedExchange(&This->release_requested, 1);
-            if (InterlockedCompareExchange(&This->thread_exiting, 0, 0) != 0 &&
-                InterlockedCompareExchange(&This->cleanup_claimed, 1, 0) == 0) {
-                if (This->pump_thread) {
-                    WaitForSingleObject(This->pump_thread, 2000);
-                    CloseHandle(This->pump_thread);
-                    This->pump_thread = NULL;
-                }
-                WINE_UNIX_CALL(unix_asio_stop, NULL);
-                if (This->buffers_created) {
-                    WINE_UNIX_CALL(unix_asio_close, NULL);
-                    for (int ch = 0; ch < MACCOREASIO_MAX_CHANNELS; ch++) {
-                        for (int b = 0; b < 2; b++) {
-                            if (This->out_bufs[ch][b]) {
-                                HeapFree(GetProcessHeap(), 0, This->out_bufs[ch][b]);
-                                This->out_bufs[ch][b] = NULL;
-                            }
-                        }
-                        This->channel_active[ch] = 0;
-                    }
-                    This->buffers_created = 0;
-                }
-                DeleteCriticalSection(&This->clock_cs);
-                DeleteCriticalSection(&This->state_cs);
-                HeapFree(GetProcessHeap(), 0, This);
-                InterlockedDecrement(&g_dll_refs);
-            }
-        }
+        /* Best-effort synchronous stop & buffer disposal; if stop times out while pump_thread is still active,
+           internal_refs stays >= 1 until pump_thread exits and calls release_internal_ref(This). */
+        (void)asio_disposeBuffers(This);
+        release_internal_ref(This);
     }
     return r;
 }
@@ -524,8 +492,8 @@ static ASIOError STDMETHODCALLTYPE asio_start(IMacCoreASIO *This) {
     This->published_valid = 0;
     LeaveCriticalSection(&This->clock_cs);
 
-    /* Hold a DLL reference for the lifetime of pump_thread so DllCanUnloadNow() stays S_FALSE until exit */
-    InterlockedExchange(&This->thread_exiting, 0);
+    /* Hold both a DLL reference and an internal object lifetime reference for pump_thread */
+    InterlockedIncrement(&This->internal_refs);
     InterlockedIncrement(&g_dll_refs);
 
     /* Launch pump thread first so it pre-fills initial FMOD audio blocks into the ring BEFORE
@@ -533,6 +501,7 @@ static ASIOError STDMETHODCALLTYPE asio_start(IMacCoreASIO *This) {
     This->pump_thread = CreateThread(NULL, 0, asio_pump_thread_proc, This, 0, NULL);
     if (!This->pump_thread) {
         InterlockedDecrement(&g_dll_refs);
+        InterlockedDecrement(&This->internal_refs);
         InterlockedExchange(&This->running, 0);
         LeaveCriticalSection(&This->state_cs);
         return ASE_NoMemory;
@@ -609,7 +578,14 @@ static ASIOError STDMETHODCALLTYPE asio_getSampleRate(IMacCoreASIO *This, ASIOSa
 
 static ASIOError STDMETHODCALLTYPE asio_setSampleRate(IMacCoreASIO *This, ASIOSampleRate sampleRate) {
     if (asio_canSampleRate(This, sampleRate) != ASE_OK) return ASE_NoClock;
+    EnterCriticalSection(&This->state_cs);
+    /* Reject sample-rate changes while CoreAudio AudioUnit buffers are already open so Windows/macOS clocks never desync */
+    if (This->buffers_created && This->sample_rate != sampleRate) {
+        LeaveCriticalSection(&This->state_cs);
+        return ASE_InvalidMode;
+    }
     This->sample_rate = sampleRate;
+    LeaveCriticalSection(&This->state_cs);
     return ASE_OK;
 }
 
@@ -843,6 +819,7 @@ static HRESULT STDMETHODCALLTYPE cf_CreateInstance(IClassFactory *This, IUnknown
 
     obj->lpVtbl = &g_asio_vtbl;
     obj->ref_count = 1;
+    obj->internal_refs = 1;
     obj->sample_rate = MACCOREASIO_DEFAULT_SR;
     obj->preferred_frames = get_env_preferred_frames();
     obj->buffer_frames = obj->preferred_frames;

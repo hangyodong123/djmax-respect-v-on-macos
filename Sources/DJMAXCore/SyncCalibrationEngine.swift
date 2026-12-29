@@ -44,10 +44,13 @@ public struct GameJudgmentLabelEvent: Sendable, Equatable {
     public let timestampSec: Double
     /// `true` for FAST, `false` for SLOW.
     public let isFast: Bool
+    /// `true` when this label was observed on a clean rising edge (absent -> visible), `false` on sustained hold re-emission.
+    public let isRisingEdge: Bool
 
-    public init(timestampSec: Double, isFast: Bool) {
+    public init(timestampSec: Double, isFast: Bool, isRisingEdge: Bool = true) {
         self.timestampSec = timestampSec
         self.isFast = isFast
+        self.isRisingEdge = isRisingEdge
     }
 }
 
@@ -257,6 +260,22 @@ public struct SyncAnalysisReport: Sendable, Equatable {
     public let marginEarlyMs: Double
     public let marginLateMs: Double
 
+    /// Actual ratio of matched hits to active expected tap presses (`0.0...1.0`).
+    public let matchRatio: Double
+    /// True when too few detected notes/presses actually paired (`< 50%` over `>= 100` active presses/arrivals).
+    public let isLowMatchRateWarning: Bool
+    /// True when a purely periodic rapid-jack stream had a competing phase shift with nearly identical match count.
+    public let isPeriodicAmbiguityWarning: Bool
+    /// True when chatter rate is high (`>= 5%`) or keeping vs dropping chatter shifts the recommendation by `>= 2ms`.
+    public let isChatterSensitiveWarning: Bool
+    /// Average screen-capture FPS observed during the session (when provided by `LiveSyncCalibrator`).
+    public let captureAverageFPS: Double?
+    /// Number of matched hits falling outside the `-50ms ... +50ms` histogram window.
+    public let outOfRangeHistogramCount: Int
+    /// Single source of truth for whether a Step 1 `B₀` calibration is tight and reliable enough to auto-save
+    /// (`ciHalfWidthMs <= 3.0`, both FAST & SLOW `>= 8`, genuine boundary-straddling interior hits, no silent/severe failures).
+    public let isBaselineCalibrationReliable: Bool
+
     public let confidence: SyncConfidenceLevel
     public let diagnosisText: String
 }
@@ -322,8 +341,8 @@ public final class LaneNoteTracker {
         let laneWidth = Double(gearRightPx - gearLeftPx) / Double(laneCount)
 
         // Track notes strictly in the clean upper-mid window ABOVE `RATE 99.xx%`, `MAX 100%`, & bottom hit flares:
-        // yTop = judgeY - 64% of gearSpan, yBot = judgeY - 28% of gearSpan.
-        let yTop = max(gearTopPx + 6, min(height - 2, Int((Double(judgeYPx) - gearSpan * 0.64).rounded())))
+        // yTop = judgeY - 70% of gearSpan, yBot = judgeY - 28% of gearSpan (gives 4+ clean observations even on 60fps high-speed charts).
+        let yTop = max(gearTopPx + 6, min(height - 2, Int((Double(judgeYPx) - gearSpan * 0.70).rounded())))
         let yBot = max(yTop, min(height - 1, Int((Double(judgeYPx) - gearSpan * 0.28).rounded())))
         let scanHeight = yBot - yTop
         guard scanHeight >= 20 else { return [] }
@@ -659,7 +678,7 @@ public final class LaneNoteTracker {
     /// Flushes any tracks still in flight at the end of a recording session.
     public func flushRemaining(judgeYPx: Double, gearSpan: Double) -> [NoteArrivalEvent] {
         var out: [NoteArrivalEvent] = []
-        let minTravel = max(18.0, gearSpan * 0.36 * 0.25)
+        let minTravel = max(18.0, gearSpan * 0.42 * 0.25)
         for lane in 0..<activeTracks.count {
             for tr in activeTracks[lane] {
                 if let arrival = finalizeTrack(tr, lane: lane, judgeYPx: judgeYPx, gearSpan: gearSpan, minTravelPx: minTravel) {
@@ -805,16 +824,65 @@ public enum SyncEstimator {
         fallbackZeroBiasAtTimingZeroMs: Double? = nil,
         expectedLaneCount: Int? = nil,
         matchWindowMs: Double = 135.0,
-        chatterThresholdMs: Double = 25.0
+        chatterThresholdMs: Double = 25.0,
+        captureAverageFPS: Double? = nil,
+        baselineCIHalfWidthMs: Double? = nil,
+        baselineWasManualLock: Bool = false
     ) -> SyncAnalysisReport {
-        // 1. Filter key-downs, count per-lane chatter (< 25ms bounce after key-up on the SAME physical switch),
+        // Pass 1 center hint & window: supports high ±100 timings (Bluetooth/TV) without truncating fast/slow hits!
+        let pass1CenterMs: Double
+        let pass1WindowMs: Double
+        if let b0 = fallbackZeroBiasAtTimingZeroMs {
+            pass1CenterMs = -(b0 + Double(currentInGameTiming))
+            pass1WindowMs = max(matchWindowMs, 135.0)
+        } else {
+            pass1CenterMs = -(Double(currentInGameTiming) + 20.0)
+            pass1WindowMs = max(matchWindowMs, 155.0 + Double(abs(currentInGameTiming)))
+        }
+
+        // Pre-sort raw arrivals per lane so the chatter filter can distinguish genuine rapid jacks
+        // (e.g. 70ms hold + 10ms release-to-press gap on a 100ms 16th-note jack with two separate notes!)
+        // from mechanical switch bounce on a single note.
+        let sortedRawArrivals = arrivals.sorted(by: { $0.arrivalTimeSec < $1.arrivalTimeSec })
+        var rawArrivalTimesByLane: [Int: [Double]] = [:]
+        for a in sortedRawArrivals {
+            rawArrivalTimesByLane[a.lane, default: []].append(a.arrivalTimeSec)
+        }
+
+        func hasDistinctSecondArrival(lane: Int, prevDown: Double, curDown: Double) -> Bool {
+            guard let laneArrs = rawArrivalTimesByLane[lane], laneArrs.count >= 2 else { return false }
+            let winSec = (pass1WindowMs + 25.0) / 1000.0
+            let expectedArrForCur = curDown - pass1CenterMs / 1000.0
+            let expectedArrForPrev = prevDown - pass1CenterMs / 1000.0
+            // Look for two distinct arrivals (>= 45ms apart) matching prevDown and curDown respectively
+            var matchedPrevArr: Double?
+            var matchedCurArr: Double?
+            for at in laneArrs {
+                if at < expectedArrForPrev - winSec { continue }
+                if at > expectedArrForCur + winSec { break }
+                if matchedPrevArr == nil, abs(at - expectedArrForPrev) <= winSec {
+                    matchedPrevArr = at
+                }
+                if let prevA = matchedPrevArr, at >= prevA + 0.045, abs(at - expectedArrForCur) <= winSec {
+                    matchedCurArr = at
+                    break
+                }
+            }
+            return matchedPrevArr != nil && matchedCurArr != nil
+        }
+
+        // 1. Filter mechanical switch chatter (< 25ms bounce after key-up on the SAME physical switch),
+        //    preserving legitimate rapid jacks when down-to-down >= 45ms and a distinct second note exists,
         //    and record physical hold intervals (with dropped-keyUp and 5B dual-center key protection).
         var lastUpBySwitch: [Int: Double] = [:]
+        var lastDownBySwitch: [Int: Double] = [:]
         var openDownBySwitch: [Int: (lane: Int, start: Double)] = [:]
         var holdIntervalsByLane: [Int: [(start: Double, end: Double, switchKey: Int, isExplicitRelease: Bool)]] = [:]
         var keyDownsByLane: [Int: [Double]] = [:]
+        var unfilteredKeyDownsByLane: [Int: [Double]] = [:]
         var keyDownsWithSwitchByLane: [Int: [(t: Double, switchKey: Int)]] = [:]
         var allKeyDownTimes: [Double] = []
+        var rawKeyDownTimes: [Double] = []
         var shortTapKeyDownTimes: [Double] = []
         var longHoldStartTimes: [Double] = []
         var chatterByLane: [Int: Int] = [:]
@@ -824,11 +892,19 @@ public enum SyncEstimator {
         for ev in keyEvents.sorted(by: { $0.timestampSec < $1.timestampSec }) {
             let switchKey = ev.keyCode.map { Int($0) } ?? (-1 - ev.lane)
             if ev.isDown {
+                rawKeyDownTimes.append(ev.timestampSec)
+                unfilteredKeyDownsByLane[ev.lane, default: []].append(ev.timestampSec)
                 if let lastUp = lastUpBySwitch[switchKey], (ev.timestampSec - lastUp) * 1000.0 < chatterThresholdMs {
-                    chatterCount += 1
-                    chatterByLane[ev.lane, default: 0] += 1
-                    continue
+                    let downGapMs = lastDownBySwitch[switchKey].map { (ev.timestampSec - $0) * 1000.0 } ?? 999.0
+                    let isRealRapidJack = downGapMs >= 45.0
+                        && lastDownBySwitch[switchKey].map { hasDistinctSecondArrival(lane: ev.lane, prevDown: $0, curDown: ev.timestampSec) } == true
+                    if !isRealRapidJack {
+                        chatterCount += 1
+                        chatterByLane[ev.lane, default: 0] += 1
+                        continue
+                    }
                 }
+                lastDownBySwitch[switchKey] = ev.timestampSec
                 totalKeyPresses += 1
                 keyDownsByLane[ev.lane, default: []].append(ev.timestampSec)
                 keyDownsWithSwitchByLane[ev.lane, default: []].append((t: ev.timestampSec, switchKey: switchKey))
@@ -870,17 +946,7 @@ public enum SyncEstimator {
         }
         shortTapKeyDownTimes.sort()
         longHoldStartTimes.sort()
-
-        // Pass 1 center hint & window: supports high ±100 timings (Bluetooth/TV) without truncating fast/slow hits!
-        let pass1CenterMs: Double
-        let pass1WindowMs: Double
-        if let b0 = fallbackZeroBiasAtTimingZeroMs {
-            pass1CenterMs = -(b0 + Double(currentInGameTiming))
-            pass1WindowMs = max(matchWindowMs, 135.0)
-        } else {
-            pass1CenterMs = -(Double(currentInGameTiming) + 20.0)
-            pass1WindowMs = max(matchWindowMs, 155.0 + Double(abs(currentInGameTiming)))
-        }
+        rawKeyDownTimes.sort()
 
         // 1.5. Filter fake long-note body arrivals while the same lane key is already physically held down
         //      (inspired by DmJudge `Matcher.held_since`): compare physical holds against `expectedPressSec`
@@ -889,7 +955,6 @@ public enum SyncEstimator {
         //      real tap notes immediately following a long-note release!
         let holdPreSec = 0.120
         let holdReleaseMarginSec = 0.020
-        let sortedRawArrivals = arrivals.sorted(by: { $0.arrivalTimeSec < $1.arrivalTimeSec })
         var heldBodyDrops = 0
         var sortedArrivals: [NoteArrivalEvent] = []
         sortedArrivals.reserveCapacity(sortedRawArrivals.count)
@@ -916,31 +981,34 @@ public enum SyncEstimator {
             }
         }
 
-        // Blind / low-detection check (long-note & menu-warmup aware):
-        // - When >= 20 arrivals exist, trim leading/trailing menu & warmup key presses outside
-        //   `[firstArrival - 1.5s ... lastArrival + 1.5s]` so pre-song / post-song taps never trigger false
-        //   low-detection warnings, while mid-song FADE IN blind zones and total failures (< 20 arrivals) stay 100% caught!
-        // - Exclude confirmed long holds (>= 160ms explicit hold duration) from expected tap denominator when >= 40 taps remain.
-        let detectionFlags: (low: Bool, severe: Bool) = {
-            let activeAllKeys: [Double]
-            let activeLongHoldCount: Int
-            let activeShortTapKeys: [Double]
+        // Active-song key window (trims leading/trailing menu & warmup taps when >= 20 arrivals exist,
+        // while keeping original raw keyDowns so chatter drops never distort detection/match ratios).
+        let activeKeyWindow: (rawKeys: [Double], filteredKeys: [Double], longHoldCount: Int, shortTapKeys: [Double]) = {
             if sortedArrivals.count >= 20,
                let firstArr = sortedArrivals.first?.arrivalTimeSec,
                let lastArr = sortedArrivals.last?.arrivalTimeSec {
                 let winLo = firstArr - 1.5
                 let winHi = lastArr + 1.5
-                activeAllKeys = allKeyDownTimes.filter { $0 >= winLo && $0 <= winHi }
-                activeLongHoldCount = longHoldStartTimes.filter { $0 >= winLo && $0 <= winHi }.count
-                activeShortTapKeys = shortTapKeyDownTimes.filter { $0 >= winLo && $0 <= winHi }
-            } else {
-                activeAllKeys = allKeyDownTimes
-                activeLongHoldCount = longHoldStartTimes.count
-                activeShortTapKeys = shortTapKeyDownTimes
+                return (
+                    rawKeys: rawKeyDownTimes.filter { $0 >= winLo && $0 <= winHi },
+                    filteredKeys: allKeyDownTimes.filter { $0 >= winLo && $0 <= winHi },
+                    longHoldCount: longHoldStartTimes.filter { $0 >= winLo && $0 <= winHi }.count,
+                    shortTapKeys: shortTapKeyDownTimes.filter { $0 >= winLo && $0 <= winHi }
+                )
             }
-            let denomKeys = activeAllKeys.count
+            return (
+                rawKeys: rawKeyDownTimes,
+                filteredKeys: allKeyDownTimes,
+                longHoldCount: longHoldStartTimes.count,
+                shortTapKeys: shortTapKeyDownTimes
+            )
+        }()
+
+        // Blind / low-detection check (long-note & menu-warmup aware):
+        let detectionFlags: (low: Bool, severe: Bool) = {
+            let denomKeys = activeKeyWindow.rawKeys.count
             guard denomKeys >= 100 else { return (false, false) }
-            let expectedTapPresses = max(0, denomKeys - activeLongHoldCount)
+            let expectedTapPresses = max(0, denomKeys - activeKeyWindow.longHoldCount)
             let overallRatio = Double(sortedArrivals.count) / Double(denomKeys)
             let effectiveRatio: Double = {
                 guard expectedTapPresses >= 40 else { return overallRatio }
@@ -951,7 +1019,7 @@ public enum SyncEstimator {
             var consecutiveLowChunks = 0
             var blindTriggered = false
             let arrivalTimes = sortedArrivals.map(\.arrivalTimeSec)
-            let chunkKeys = (activeShortTapKeys.count >= 100) ? activeShortTapKeys : activeAllKeys
+            let chunkKeys = (activeKeyWindow.shortTapKeys.count >= 100) ? activeKeyWindow.shortTapKeys : activeKeyWindow.filteredKeys
             var aPtr = 0
             let chunkSize = 50
             var idx = 0
@@ -987,20 +1055,21 @@ public enum SyncEstimator {
         let isLowDetectionWarning = detectionFlags.low
         let isSevereDetectionFailure = detectionFlags.severe
 
-        // 2. Two-pass centered pairing per lane:
-        //    Pass 1 locates the coarse capture-shifted raw median (e.g. -33ms), then Pass 2 matches
-        //    every note symmetrically around that center using closest-distance-first 1:1 pairing so
-        //    ghost arrivals and missed notes never steal adjacent keypresses!
+        // 2. Two-pass centered pairing per lane with cross-correlation anti-aliasing on periodic jacks:
         var arrivalsByLane: [Int: [NoteArrivalEvent]] = [:]
         for a in sortedArrivals {
             arrivalsByLane[a.lane, default: []].append(a)
         }
 
-        func pairHits(centerMs: Double, windowMs: Double) -> [(lane: Int, arrivalTimeSec: Double, pressTimeSec: Double, rawErrorMs: Double, gameLabel: Int)] {
+        func pairHits(
+            centerMs: Double,
+            windowMs: Double,
+            pressesByLane: [Int: [Double]]
+        ) -> [(lane: Int, arrivalTimeSec: Double, pressTimeSec: Double, rawErrorMs: Double, gameLabel: Int)] {
             var out: [(lane: Int, arrivalTimeSec: Double, pressTimeSec: Double, rawErrorMs: Double, gameLabel: Int)] = []
             for lane in arrivalsByLane.keys.sorted() {
                 let laneArrivals = arrivalsByLane[lane] ?? []
-                let presses = keyDownsByLane[lane] ?? []
+                let presses = pressesByLane[lane] ?? []
                 guard !laneArrivals.isEmpty && !presses.isEmpty else { continue }
 
                 struct CandidatePair {
@@ -1052,48 +1121,161 @@ public enum SyncEstimator {
             return out
         }
 
-        var rawHits = pairHits(centerMs: pass1CenterMs, windowMs: pass1WindowMs)
+        // Cross-correlation Pass-1 unimodal offset search for Auto-Center:
+        // Finds the true global timing shift by maximizing unique matched arrivals across candidate offsets
+        // (prevents 1-beat phase slip on 100ms periodic jacks when initial error exceeds 50ms, AND detects
+        // genuinely unidentifiable unbroken periodic streams where two distinct shifts tie within 8%!).
+        var isPeriodicAmbiguityWarning = false
+        var effectivePass1Center = pass1CenterMs
+        if mode == .autoCenter && sortedArrivals.count >= 12 {
+            // Identify isolated arrivals (nearest same-lane neighbor >= 220ms away — immune to periodic aliasing!)
+            var isolatedByLane: [Int: [Bool]] = [:]
+            var totalIsolatedArrivals = 0
+            for (lane, laneArrs) in arrivalsByLane {
+                var flags = [Bool](repeating: false, count: laneArrs.count)
+                for i in laneArrs.indices {
+                    let prevGap = (i > 0) ? (laneArrs[i].arrivalTimeSec - laneArrs[i - 1].arrivalTimeSec) : 10.0
+                    let nextGap = (i + 1 < laneArrs.count) ? (laneArrs[i + 1].arrivalTimeSec - laneArrs[i].arrivalTimeSec) : 10.0
+                    if prevGap >= 0.220 && nextGap >= 0.220 {
+                        flags[i] = true
+                        totalIsolatedArrivals += 1
+                    }
+                }
+                isolatedByLane[lane] = flags
+            }
+
+            let radiusMs = 22.0
+            let stepMs = 5.0
+            let gridMin = pass1CenterMs - max(radiusMs, pass1WindowMs - radiusMs)
+            let gridMax = pass1CenterMs + max(radiusMs, pass1WindowMs - radiusMs)
+            let numBins = max(1, Int(((gridMax - gridMin) / stepMs).rounded()) + 1)
+            var binCounts = [Int](repeating: 0, count: numBins)
+            var binIsoCounts = [Int](repeating: 0, count: numBins)
+
+            for (lane, laneArrs) in arrivalsByLane {
+                let presses = keyDownsByLane[lane] ?? []
+                guard !presses.isEmpty else { continue }
+                let isoFlags = isolatedByLane[lane] ?? []
+                let maxRangeSec = (pass1WindowMs + abs(pass1CenterMs) + radiusMs) / 1000.0 + 0.02
+                var pStart = 0
+                var hitMarks = [Int](repeating: -1, count: numBins)
+                for (ai, arr) in laneArrs.enumerated() {
+                    while pStart < presses.count && presses[pStart] < arr.arrivalTimeSec - maxRangeSec {
+                        pStart += 1
+                    }
+                    let isIso = ai < isoFlags.count && isoFlags[ai]
+                    var pi = pStart
+                    while pi < presses.count && presses[pi] <= arr.arrivalTimeSec + maxRangeSec {
+                        let diffMs = (presses[pi] - arr.arrivalTimeSec) * 1000.0
+                        let loBin = max(0, Int(ceil((diffMs - radiusMs - gridMin) / stepMs)))
+                        let hiBin = min(numBins - 1, Int(floor((diffMs + radiusMs - gridMin) / stepMs)))
+                        if loBin <= hiBin {
+                            for b in loBin...hiBin where hitMarks[b] != ai {
+                                hitMarks[b] = ai
+                                binCounts[b] += 1
+                                if isIso { binIsoCounts[b] += 1 }
+                            }
+                        }
+                        pi += 1
+                    }
+                }
+            }
+
+            var bestBin = -1
+            var bestScore = -1.0
+            for b in 0..<numBins {
+                let cnt = binCounts[b]
+                guard cnt > 0 else { continue }
+                let center = gridMin + Double(b) * stepMs
+                // Isolated arrivals act as anti-aliasing tie-breakers; tiny proximity tie-breaker favors pass1CenterMs only on exact ties
+                let score = Double(cnt) + Double(binIsoCounts[b]) * 0.5 - abs(center - pass1CenterMs) * 1e-4
+                if score > bestScore {
+                    bestScore = score
+                    bestBin = b
+                }
+            }
+            if bestBin >= 0 && binCounts[bestBin] >= 10 {
+                let primaryCenter = gridMin + Double(bestBin) * stepMs
+                let primaryCount = binCounts[bestBin]
+                effectivePass1Center = primaryCenter
+
+                // Check for competing periodic phase shift >= 45ms away (unbroken periodic jack ambiguity)
+                var secondCount = 0
+                for b in 0..<numBins {
+                    let c = gridMin + Double(b) * stepMs
+                    if abs(c - primaryCenter) >= 45.0 && binCounts[b] > secondCount {
+                        secondCount = binCounts[b]
+                    }
+                }
+                if primaryCount >= 40 && totalIsolatedArrivals < 15 && secondCount >= Int(Double(primaryCount) * 0.92) {
+                    isPeriodicAmbiguityWarning = true
+                }
+            }
+        }
+
+        var rawHits = pairHits(
+            centerMs: effectivePass1Center,
+            windowMs: (mode == .autoCenter && abs(effectivePass1Center - pass1CenterMs) > 10.0)
+                ? min(pass1WindowMs, 80.0)
+                : pass1WindowMs,
+            pressesByLane: keyDownsByLane
+        )
+        var pass2Center = effectivePass1Center
+        var centeredWindow = pass1WindowMs
         if rawHits.count >= 10 {
             let coarseSorted = rawHits.map(\.rawErrorMs).sorted()
             // In Step 1 (intentional bimodal FAST + SLOW), center Pass 2 on the outer-quantile midpoint
             // so an unbalanced FAST/SLOW ratio (e.g. 40 FAST vs 160 SLOW) never drops the smaller cluster!
-            let coarseCenter = (mode == .calibrateBaseline)
+            pass2Center = (mode == .calibrateBaseline)
                 ? 0.5 * (percentile(coarseSorted, 0.10) + percentile(coarseSorted, 0.90))
                 : percentile(coarseSorted, 0.5)
             // In baseline calibration mode, keep a wide ±135ms centered window to preserve every intentional FAST/SLOW hit.
             // In auto-center mode, tighten to ±65ms around the player's true median so stray ghost arrivals never create 70..95ms tails!
-            let centeredWindow = (mode == .calibrateBaseline) ? min(pass1WindowMs, 135.0) : min(matchWindowMs, 65.0)
-            let refined = pairHits(centerMs: coarseCenter, windowMs: centeredWindow)
+            centeredWindow = (mode == .calibrateBaseline) ? min(pass1WindowMs, 135.0) : min(matchWindowMs, 65.0)
+            let refined = pairHits(centerMs: pass2Center, windowMs: centeredWindow, pressesByLane: keyDownsByLane)
             if refined.count >= Int(Double(rawHits.count) * 0.7) {
                 rawHits = refined
             }
         }
 
-        // Pair Vision FAST/SLOW labels globally across all lanes to the most plausible triggering hit
-        // (most negative rawErrorMs for FAST, most positive rawErrorMs for SLOW within 0..260ms before label appearance).
+        // Pair Vision FAST/SLOW labels causally using tight post-press latency (`-10..120ms`) and recency:
+        // NEVER cherry-pick the most extreme `rawErrorMs` across separate beats (which creates a ~7-8ms selection bias
+        // on dense streams!); pick the most recent rendered hit (breaking ties only within a <=25ms simultaneous chord),
+        // and drop ambiguous sustained re-emissions when multiple non-chord beats fall inside the window.
         let sortedLabels = gameLabels.sorted(by: { $0.timestampSec < $1.timestampSec })
         for lbl in sortedLabels {
-            var candidateIdx: Int?
-            var bestExtreme = lbl.isFast ? Double.greatestFiniteMagnitude : -Double.greatestFiniteMagnitude
+            var allInWindow: [(idx: Int, dtMs: Double)] = []
             for idx in rawHits.indices where rawHits[idx].gameLabel == 0 {
                 let dtMs = (lbl.timestampSec - rawHits[idx].pressTimeSec) * 1000.0
-                guard dtMs >= -15.0 && dtMs <= 260.0 else { continue }
-                let err = rawHits[idx].rawErrorMs
-                if lbl.isFast {
-                    if err < bestExtreme {
-                        bestExtreme = err
-                        candidateIdx = idx
-                    }
-                } else {
-                    if err > bestExtreme {
-                        bestExtreme = err
-                        candidateIdx = idx
-                    }
+                if dtMs >= -10.0 && dtMs <= 120.0 {
+                    allInWindow.append((idx: idx, dtMs: dtMs))
                 }
             }
-            if let ci = candidateIdx {
-                rawHits[ci].gameLabel = lbl.isFast ? -1 : 1
+            guard !allInWindow.isEmpty else { continue }
+            // Prefer hits that had at least 12ms to render onto the DJMAX judgment HUD; fall back if none >= 12ms
+            let rendered = allInWindow.filter { $0.dtMs >= 12.0 }
+            let pool = rendered.isEmpty ? allInWindow : rendered
+            guard let mostRecent = pool.min(by: { $0.dtMs < $1.dtMs }) else { continue }
+            let latestPressSec = rawHits[mostRecent.idx].pressTimeSec
+
+            // If this is a sustained (non-rising-edge) re-emission and an earlier non-chord beat (>25ms earlier)
+            // also fell in the causal window, skip rather than mis-attributing to the wrong beat.
+            let hasEarlierNonChordBeat = pool.contains { rawHits[$0.idx].pressTimeSec < latestPressSec - 0.025 }
+            if !lbl.isRisingEdge && hasEarlierNonChordBeat {
+                continue
             }
+
+            // Simultaneous chord cluster (within 25ms of the most recent triggering hit)
+            let chordCluster = pool.filter { abs(rawHits[$0.idx].pressTimeSec - latestPressSec) <= 0.025 }
+            let chosenIdx: Int
+            if chordCluster.count == 1 {
+                chosenIdx = chordCluster[0].idx
+            } else if lbl.isFast {
+                chosenIdx = chordCluster.min(by: { rawHits[$0.idx].rawErrorMs < rawHits[$1.idx].rawErrorMs })!.idx
+            } else {
+                chosenIdx = chordCluster.max(by: { rawHits[$0.idx].rawErrorMs < rawHits[$1.idx].rawErrorMs })!.idx
+            }
+            rawHits[chosenIdx].gameLabel = lbl.isFast ? -1 : 1
         }
 
         let hits = rawHits.map {
@@ -1110,6 +1292,16 @@ public enum SyncEstimator {
         let slowLabels = gameLabels.filter { !$0.isFast }.count
         let matchedFastHits = hits.filter { $0.gameLabel < 0 }.count
         let matchedSlowHits = hits.filter { $0.gameLabel > 0 }.count
+
+        let activeRawKeyCount = activeKeyWindow.rawKeys.count
+        let activeExpectedTapPresses = max(0, activeRawKeyCount - activeKeyWindow.longHoldCount)
+        let matchDenom = activeExpectedTapPresses >= 40 ? activeExpectedTapPresses : activeRawKeyCount
+        let matchRatio: Double = matchDenom > 0 ? min(1.0, Double(hits.count) / Double(matchDenom)) : 0.0
+        let arrivalMatchRatio: Double = sortedArrivals.count > 0 ? min(1.0, Double(hits.count) / Double(sortedArrivals.count)) : 0.0
+        let isLowMatchRateWarning = (activeRawKeyCount >= 100 && matchRatio < 0.50)
+            || (sortedArrivals.count >= 100 && arrivalMatchRatio < 0.50)
+        let isSevereMatchFailure = (activeRawKeyCount >= 100 && matchRatio < 0.25)
+            || (sortedArrivals.count >= 100 && activeRawKeyCount >= 100 && arrivalMatchRatio < 0.25)
 
         guard !hits.isEmpty else {
             return SyncAnalysisReport(
@@ -1149,6 +1341,13 @@ public enum SyncEstimator {
                 projectedMax100RatioPct: 0,
                 marginEarlyMs: 0,
                 marginLateMs: 0,
+                matchRatio: 0.0,
+                isLowMatchRateWarning: isLowMatchRateWarning,
+                isPeriodicAmbiguityWarning: isPeriodicAmbiguityWarning,
+                isChatterSensitiveWarning: false,
+                captureAverageFPS: captureAverageFPS,
+                outOfRangeHistogramCount: 0,
+                isBaselineCalibrationReliable: false,
                 confidence: .low,
                 diagnosisText: "매칭된 노트가 없습니다. 기어 영역/판정선 위치와 레인 키 설정(예: D F J K / D F K L)이 실제 게임과 같은지 확인해 주세요."
             )
@@ -1232,28 +1431,64 @@ public enum SyncEstimator {
         let curPct = rateRec.currentRatePct
         let projPct = rateRec.bestRatePct
 
+        // Chatter sensitivity check: verify whether keeping vs dropping chatter shifts the recommendation by >= 2ms
+        let isChatterSensitiveWarning: Bool = {
+            guard chatterCount > 0 else { return false }
+            let chatterRate = Double(chatterCount) / Double(max(1, rawKeyDownTimes.count))
+            if chatterRate >= 0.05 { return true }
+            guard mode == .autoCenter else { return false }
+            let unfilteredHits = pairHits(centerMs: pass2Center, windowMs: centeredWindow, pressesByLane: unfilteredKeyDownsByLane)
+            guard unfilteredHits.count >= 20 else { return false }
+            let unfilteredAligned = unfilteredHits.map { $0.rawErrorMs + effectiveBias }
+            let unfilteredRec = recommendTiming(
+                alignedErrorsMs: unfilteredAligned,
+                timingShiftMs: 0.0,
+                playedTiming: currentInGameTiming,
+                halfWindowMs: win
+            )
+            return abs(unfilteredRec.recommendedTiming - recommended) >= 2
+        }()
+
         let hasTwoSidedCalibration = (matchedFastHits >= 8 && matchedSlowHits >= 8)
+        let interiorBoundaryHits = alignedErrors.filter { abs($0) <= win + 8.0 }.count
+        let mlCI = mlResult?.ciHalfWidthMs ?? 99.0
+        let isBaselineCalibrationReliable = (mode == .calibrateBaseline)
+            && biasLocked
+            && silentLanes.isEmpty
+            && !isSevereDetectionFailure
+            && !isSevereMatchFailure
+            && hasTwoSidedCalibration
+            && mlCI <= 3.0
+            && interiorBoundaryHits >= 6
+
+        let isLowCaptureFPS = (captureAverageFPS ?? 60.0) < 45.0
+        let hasWideStoredBaseline = baselineWasManualLock || ((baselineCIHalfWidthMs ?? 0.0) > 3.0)
         let hasStrongZeroBias =
-            (biasLocked && (hasTwoSidedCalibration || (mlResult?.ciHalfWidthMs ?? 99.0) <= 2.5))
-            || (!biasLocked && fallbackZeroBiasAtTimingZeroMs != nil)
+            (biasLocked && isBaselineCalibrationReliable)
+            || (!biasLocked && fallbackZeroBiasAtTimingZeroMs != nil && !hasWideStoredBaseline)
 
         let confidence: SyncConfidenceLevel = {
-            if !silentLanes.isEmpty || isSevereDetectionFailure {
-                return .low
-            }
-            if !hasCalibratedBias {
+            if !silentLanes.isEmpty || isSevereDetectionFailure || isSevereMatchFailure || !hasCalibratedBias {
                 return .low
             }
             if mode == .calibrateBaseline {
-                if hasTwoSidedCalibration && (mlResult?.ciHalfWidthMs ?? 99.0) <= 3.0 {
-                    return isLowDetectionWarning ? .medium : .high
-                } else if labeledHits.count >= 6 {
+                if isBaselineCalibrationReliable {
+                    return (isLowDetectionWarning || isLowMatchRateWarning || isLowCaptureFPS) ? .medium : .high
+                } else if biasLocked && labeledHits.count >= 6 && mlCI <= 6.0 {
                     return .medium
                 }
                 return .low
             }
+            if isPeriodicAmbiguityWarning {
+                return .low
+            }
+            let hasAdvisoryDegrade = isLowDetectionWarning
+                || isLowMatchRateWarning
+                || isChatterSensitiveWarning
+                || isLowCaptureFPS
+                || hasWideStoredBaseline
             if hits.count >= 120 && robustJitter <= 22.0 && hasStrongZeroBias {
-                return isLowDetectionWarning ? .medium : .high
+                return hasAdvisoryDegrade ? .medium : .high
             } else if hits.count >= 40 && robustJitter <= 30.0 {
                 return .medium
             }
@@ -1268,11 +1503,23 @@ public enum SyncEstimator {
             if isSevereDetectionFailure {
                 return "노트 감지율이 매우 낮습니다(감지 \(sortedArrivals.count)개 / 키 입력 \(totalKeyPresses)회). FADE IN 이펙터를 끄고 기어 위치와 노트 스킨을 확인한 뒤 다시 측정해 주세요."
             }
+            if isSevereMatchFailure {
+                return String(
+                    format: "실제 매칭률이 매우 낮습니다(매칭 %d개 · %.0f%%). 기어 위치·레인 키 설정·초기 판정 숫자가 크게 어긋났을 수 있으니 확인 후 다시 측정해 주세요.",
+                    hits.count, matchRatio * 100.0
+                )
+            }
             if mode == .calibrateBaseline {
-                if hasTwoSidedCalibration, let ml = mlResult {
+                if isBaselineCalibrationReliable, let ml = mlResult {
                     return String(
                         format: "양쪽 경계(매칭 FAST %d회 / SLOW %d회, %@)로 기준 눈금 B₀(%+.1fms, 정밀도 ±%.1fms)을 고정했습니다. 이제 2단계 자동 중점으로 넘어가세요!",
                         matchedFastHits, matchedSlowHits, judgmentWindow.displayName, biasAtTimingZero, ml.ciHalfWidthMs
+                    )
+                }
+                if hasTwoSidedCalibration, let ml = mlResult {
+                    return String(
+                        format: "양쪽 표본은 모였지만 경계 오차 범위(±%.1fms)가 넓어 자동 저장을 보류했습니다. 너무 극단적으로 빠르거나 늦지 않게, MAX 100%%와 FAST/SLOW 경계(±%.0fms 부근)를 걸쳐 치면 ±3ms 이내로 정밀하게 고정됩니다.",
+                        ml.ciHalfWidthMs, win
                     )
                 }
                 if !hasCalibratedBias {
@@ -1283,12 +1530,15 @@ public enum SyncEstimator {
             if !hasCalibratedBias {
                 return "기준 눈금(B₀)이 아직 설정되지 않았습니다. 먼저 1단계에서 기준 눈금을 1회 맞춰 주세요."
             }
+            if isPeriodicAmbiguityWarning {
+                return "반복 연타 위주가 많아 한 칸 어긋난 매칭과 구분이 모호합니다. 연타가 적은 일반 곡으로 1판 다시 측정해 주세요."
+            }
             if hits.count < 80 || robustJitter > 30.0 {
                 return "표본이 적거나(\(hits.count)개) 흔들림이 큽니다(±\(String(format: "%.1f", robustJitter))ms). 1곡을 끝까지 쳐 주세요."
             }
             let dirText: String
             if abs(effectiveMean) <= 1.0 && abs(delta) <= 1 {
-                dirText = String(format: "1ms 안으로 들어왔습니다! (%+.1fms) 지금 값(%@)을 확정 저장하세요.", effectiveMean, formatSigned(currentInGameTiming))
+                dirText = String(format: "기준 눈금(B₀) 대비 1ms 안으로 들어왔습니다! (%+.1fms) 지금 값(%@)을 확정 저장하세요.", effectiveMean, formatSigned(currentInGameTiming))
             } else if delta != 0 {
                 let dirWord = effectiveMean < 0 ? "빠르게(FAST)" : "느리게(SLOW)"
                 let moveWord = delta > 0 ? "올리세요" : "내리세요"
@@ -1299,6 +1549,8 @@ public enum SyncEstimator {
             let jitterNote = String(format: " 타점 흔들림은 ±%.1fms입니다.", robustJitter)
             return dirText + jitterNote
         }()
+
+        let outOfRangeCount = outOfRangeCount(alignedErrors)
 
         return SyncAnalysisReport(
             sessionMode: mode,
@@ -1337,6 +1589,13 @@ public enum SyncEstimator {
             projectedMax100RatioPct: projPct,
             marginEarlyMs: rateRec.marginEarlyMs,
             marginLateMs: rateRec.marginLateMs,
+            matchRatio: matchRatio,
+            isLowMatchRateWarning: isLowMatchRateWarning,
+            isPeriodicAmbiguityWarning: isPeriodicAmbiguityWarning,
+            isChatterSensitiveWarning: isChatterSensitiveWarning,
+            captureAverageFPS: captureAverageFPS,
+            outOfRangeHistogramCount: outOfRangeCount,
+            isBaselineCalibrationReliable: isBaselineCalibrationReliable,
             confidence: confidence,
             diagnosisText: diagnosis
         )
@@ -1888,6 +2147,17 @@ public enum SyncEstimator {
             let lo = -50 + i * 5
             return TimingHistogramBin(lowerBoundMs: lo, upperBoundMs: lo + 5, count: counts[i])
         }
+    }
+
+    public static func outOfRangeCount(_ values: [Double], shiftMs: Double = 0.0) -> Int {
+        var count = 0
+        for v in values {
+            let shifted = v + shiftMs
+            if shifted < -50.0 || shifted >= 50.0 {
+                count += 1
+            }
+        }
+        return count
     }
 
     private static func formatSigned(_ n: Int) -> String {

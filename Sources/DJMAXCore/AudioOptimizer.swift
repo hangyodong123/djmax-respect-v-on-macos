@@ -4,6 +4,8 @@ import AudioToolbox
 
 public struct AudioDeviceTelemetry: Codable, Sendable, Equatable {
     public let deviceID: UInt32
+    /// Persistent CoreAudio hardware UID (`kAudioDevicePropertyDeviceUID`) to distinguish identically named devices.
+    public let deviceUID: String?
     public let deviceName: String
     public let transportType: String
     public let isBluetooth: Bool
@@ -14,6 +16,34 @@ public struct AudioDeviceTelemetry: Codable, Sendable, Equatable {
     public let deviceLatencyFrames: UInt32
     public let streamLatencyFrames: UInt32
     public let safetyOffsetFrames: UInt32
+
+    public init(
+        deviceID: UInt32,
+        deviceUID: String? = nil,
+        deviceName: String,
+        transportType: String,
+        isBluetooth: Bool,
+        sampleRateHz: Double,
+        bufferFrameSize: UInt32,
+        minBufferFrameSize: UInt32,
+        maxBufferFrameSize: UInt32,
+        deviceLatencyFrames: UInt32,
+        streamLatencyFrames: UInt32,
+        safetyOffsetFrames: UInt32
+    ) {
+        self.deviceID = deviceID
+        self.deviceUID = deviceUID
+        self.deviceName = deviceName
+        self.transportType = transportType
+        self.isBluetooth = isBluetooth
+        self.sampleRateHz = sampleRateHz
+        self.bufferFrameSize = bufferFrameSize
+        self.minBufferFrameSize = minBufferFrameSize
+        self.maxBufferFrameSize = maxBufferFrameSize
+        self.deviceLatencyFrames = deviceLatencyFrames
+        self.streamLatencyFrames = streamLatencyFrames
+        self.safetyOffsetFrames = safetyOffsetFrames
+    }
 
     /// Total estimated hardware + CoreAudio output buffer latency in milliseconds.
     public var totalEstimatedLatencyMs: Double {
@@ -51,6 +81,7 @@ public enum AudioOptimizerError: LocalizedError {
 public struct AudioOptimizer {
     public static func probeDefaultOutputDevice() throws -> AudioDeviceTelemetry {
         let deviceID = try defaultOutputDeviceID()
+        let uid = deviceUID(for: deviceID)
         let name = deviceName(for: deviceID) ?? "Unknown Output Device"
         let (transportLabel, isBT) = transportInfo(for: deviceID)
         let sampleRate = try nominalSampleRate(for: deviceID)
@@ -70,6 +101,7 @@ public struct AudioOptimizer {
 
         return AudioDeviceTelemetry(
             deviceID: deviceID,
+            deviceUID: uid,
             deviceName: name,
             transportType: transportLabel,
             isBluetooth: isBT,

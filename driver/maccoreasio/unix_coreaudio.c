@@ -26,7 +26,7 @@ typedef uint32_t NTSTATUS;
 
 typedef NTSTATUS (*unixlib_entry_t)(void *args);
 
-#define RING_CAPACITY_FRAMES 4096U /* Power of two */
+#define RING_CAPACITY_FRAMES 16384U /* Power of two — safely holds 4096-frame HAL callbacks + full ASIO blocks */
 #define RING_MASK            (RING_CAPACITY_FRAMES - 1U)
 #define I32_TO_F32_SCALE     (1.0f / 2147483648.0f)
 
@@ -124,8 +124,9 @@ static inline uint32_t compute_effective_queue_target(const coreaudio_asio_ctx_t
     uint32_t hw_observed = atomic_load_explicit(&ctx->observed_cb_frames, memory_order_relaxed);
     if (hw_negotiated > target) target = hw_negotiated;
     if (hw_observed > target) target = hw_observed;
-    /* Keep safe headroom below ring capacity so write never wraps over unread frames */
-    if (target > RING_CAPACITY_FRAMES - 256U) target = RING_CAPACITY_FRAMES - 256U;
+    /* Keep safe headroom below ring capacity so write never wraps over unread frames,
+       while staying >= max CoreAudio callback slice (4096) so large-callback devices never underrun. */
+    if (target > RING_CAPACITY_FRAMES - 1024U) target = RING_CAPACITY_FRAMES - 1024U;
     return target;
 }
 
@@ -288,8 +289,11 @@ static AudioDeviceID apply_low_latency_to_default_device(coreaudio_asio_ctx_t *c
         return kAudioObjectUnknown;
     }
 
-    /* Request target sample rate (e.g. 48,000 Hz) if the newly active device differs */
-    if (ctx->sample_rate > 0.0) {
+    /* Request target sample rate (e.g. 48,000 Hz) ONLY when launcher 48kHz lock is enabled
+       (respects DJMAX_AUDIO_LOCK_48K=0 so WatchdogGuard never misses restoring a user's original rate). */
+    const char *lock_48k_env = getenv("DJMAX_AUDIO_LOCK_48K");
+    int should_lock_48k = (!lock_48k_env || strcmp(lock_48k_env, "0") != 0);
+    if (should_lock_48k && ctx->sample_rate > 0.0) {
         Float64 currentRate = 0.0;
         UInt32 rateSz = sizeof(currentRate);
         AudioObjectPropertyAddress rateAddr = {
@@ -583,14 +587,18 @@ static NTSTATUS unix_write_int32(void *args) {
     uint32_t w = atomic_load_explicit(&g_ctx.write_pos, memory_order_relaxed);
     uint32_t r = atomic_load_explicit(&g_ctx.read_pos, memory_order_acquire);
     uint32_t free_space = RING_CAPACITY_FRAMES - (w - r);
-    uint32_t to_write = (p->frame_count <= free_space) ? p->frame_count : free_space;
+    /* Require atomic whole-block write; reject partial writes instead of silently dropping tail frames */
+    if (p->frame_count > free_space) {
+        p->out_sample_pos = atomic_load_explicit(&g_ctx.total_rendered_frames, memory_order_relaxed);
+        return STATUS_UNSUCCESSFUL;
+    }
 
-    for (uint32_t i = 0; i < to_write; i++) {
+    for (uint32_t i = 0; i < p->frame_count; i++) {
         uint32_t idx = (w + i) & RING_MASK;
         g_ctx.ring_l[idx] = p->left_i32  ? ((float)p->left_i32[i]  * I32_TO_F32_SCALE) : 0.0f;
         g_ctx.ring_r[idx] = p->right_i32 ? ((float)p->right_i32[i] * I32_TO_F32_SCALE) : 0.0f;
     }
-    atomic_store_explicit(&g_ctx.write_pos, w + to_write, memory_order_release);
+    atomic_store_explicit(&g_ctx.write_pos, w + p->frame_count, memory_order_release);
     atomic_store_explicit(&g_ctx.has_written, 1, memory_order_relaxed);
     p->out_sample_pos = atomic_load_explicit(&g_ctx.total_rendered_frames, memory_order_relaxed);
     return STATUS_SUCCESS;

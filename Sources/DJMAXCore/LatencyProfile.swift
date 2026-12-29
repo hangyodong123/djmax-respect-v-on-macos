@@ -298,6 +298,7 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
             "DXMT_SHADER_CACHE": "1",
             // Custom patched winecoreaudio.drv / MacCoreASIO / winemac.drv / kernelbase / mfplat hooks
             "DJMAX_AUDIO_PERIOD_FRAMES": String(latencyPreset.audioPeriodFrames),
+            "DJMAX_AUDIO_LOCK_48K": lockSampleRate48k ? "1" : "0",
             "DJMAX_RAW_KEY_FASTPATH": (rawKeyFastpath && engineTrack == .djmaxPatched) ? "1" : "0",
             "DJMAX_STEAM_INPROC_GPU": "1",
             "WINE_DO_NOT_CREATE_DXGI_DEVICE_MANAGER": "1",

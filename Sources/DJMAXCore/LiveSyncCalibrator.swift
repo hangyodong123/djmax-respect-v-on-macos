@@ -566,6 +566,85 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         return (horiz.left, horiz.right, nil)
     }
 
+    /// Multi-frame consensus gear & judgment-line auto-detection: runs single-frame detection across a short
+    /// burst of frames and computes the median of the largest mutually-consistent gear cluster, eliminating
+    /// transient single-frame hit flares, long-note occlusions, and flash frames!
+    public static func autoDetectConsensusGearGeometry(
+        from images: [CGImage]
+    ) -> (left: Double, right: Double, judgmentLineY: Double?, agreedFrames: Int)? {
+        guard !images.isEmpty else { return nil }
+        var samples: [(left: Double, right: Double, jy: Double?)] = []
+        samples.reserveCapacity(images.count)
+        for img in images {
+            if let g = autoDetectGearGeometry(from: img) {
+                samples.append((g.left, g.right, g.judgmentLineY))
+            }
+        }
+        guard !samples.isEmpty else { return nil }
+        if samples.count == 1 {
+            return (samples[0].left, samples[0].right, samples[0].jy, 1)
+        }
+
+        // Find the largest mutually-consistent horizontal gear cluster (left & right within ±2.5% of anchor)
+        var bestCluster: [(left: Double, right: Double, jy: Double?)] = []
+        for anchor in samples {
+            let cluster = samples.filter {
+                abs($0.left - anchor.left) <= 0.025 && abs($0.right - anchor.right) <= 0.025
+            }
+            if cluster.count > bestCluster.count {
+                bestCluster = cluster
+            } else if cluster.count == bestCluster.count {
+                // Tie-break toward wider (full-lane) cluster rather than a truncated 3-lane span
+                let curW = cluster.map { $0.right - $0.left }.reduce(0, +) / Double(max(1, cluster.count))
+                let bestW = bestCluster.map { $0.right - $0.left }.reduce(0, +) / Double(max(1, bestCluster.count))
+                if curW > bestW { bestCluster = cluster }
+            }
+        }
+        guard !bestCluster.isEmpty else { return nil }
+        let sortedL = bestCluster.map(\.left).sorted()
+        let sortedR = bestCluster.map(\.right).sorted()
+        let medL = sortedL[sortedL.count / 2]
+        let medR = sortedR[sortedR.count / 2]
+
+        let validJ = bestCluster.compactMap(\.jy).sorted()
+        let medJ: Double? = {
+            guard !validJ.isEmpty else { return nil }
+            if validJ.count == 1 { return validJ[0] }
+            // Prefer largest tight cluster of judgment-line heights within ±1.5%
+            var bestJCluster: [Double] = []
+            for a in validJ {
+                let c = validJ.filter { abs($0 - a) <= 0.015 }
+                if c.count > bestJCluster.count { bestJCluster = c }
+            }
+            let src = bestJCluster.isEmpty ? validJ : bestJCluster
+            return src[src.count / 2]
+        }()
+        return (medL, medR, medJ, bestCluster.count)
+    }
+
+    /// Captures a short multi-frame burst (~0.32s, 5 frames) of the live DJMAX window for consensus auto-detection,
+    /// returning the clearest snapshot alongside the multi-frame consensus geometry.
+    public static func captureMultiFrameConsensusSnapshot(
+        frameCount: Int = 5
+    ) async throws -> (
+        snapshot: CapturedGameSnapshot,
+        consensus: (left: Double, right: Double, judgmentLineY: Double?, agreedFrames: Int)?
+    ) {
+        let count = max(1, min(7, frameCount))
+        let first = try await captureGameSnapshot()
+        var images: [CGImage] = [first.image]
+        if count > 1 {
+            for _ in 1..<count {
+                try? await Task.sleep(nanoseconds: 70_000_000) // ~70ms between frames (~0.28s total burst)
+                if let next = try? await captureGameSnapshot() {
+                    images.append(next.image)
+                }
+            }
+        }
+        let consensus = autoDetectConsensusGearGeometry(from: images)
+        return (first, consensus)
+    }
+
     // MARK: - Live Measurement State
 
     /// Guards video/vision/session state on `videoQueue`, `visionQueue`, and telemetry timer.
@@ -601,6 +680,8 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var enableVisionOCR = true
     private var sessionStartHostSec: Double = 0
     private var framesProcessed = 0
+    private var firstFramePtsSec: Double?
+    private var lastFramePtsSec: Double?
     private var lastCapturedHeight: Int = 720
     private var lastWindowSize: (width: Int, height: Int)?
     private var initialContentWidth: Int = 0
@@ -669,10 +750,26 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             throw LiveSyncError.inputMonitoringPermissionDenied
         }
 
-        // Clean up any prior session and claim a fresh generation token before awaiting anything
+        // Clean up any prior session, claim a fresh generation token, AND clear prior buffers immediately
+        // BEFORE awaiting `findDJMAXWindow()` so a fast Start->Stop tap can NEVER analyze stale arrays!
         await cancel()
+        keyLock.withLock {
+            self.openDownKeyCodes.removeAll()
+            self.keyEvents.removeAll()
+            self.recordedKeyDownCount = 0
+            self.lastKeyActivitySec = -10
+            self.isKeySessionActive = false
+        }
         let myGen: UInt64 = stateLock.withLock {
             self.sessionGeneration &+= 1
+            self.arrivals.removeAll()
+            self.gameLabels.removeAll()
+            self.tracker = nil
+            self.observedFastCount = 0
+            self.observedSlowCount = 0
+            self.framesProcessed = 0
+            self.firstFramePtsSec = nil
+            self.lastFramePtsSec = nil
             return self.sessionGeneration
         }
 
@@ -707,6 +804,8 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             self.observedFastCount = 0
             self.observedSlowCount = 0
             self.framesProcessed = 0
+            self.firstFramePtsSec = nil
+            self.lastFramePtsSec = nil
             self.lastWindowSize = (width: Int(window.frame.width), height: Int(window.frame.height))
             self.initialContentWidth = 0
             self.initialContentHeight = 0
@@ -831,7 +930,9 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     public func stopAndAnalyze(
         mode: SyncSessionMode = .autoCenter,
         currentInGameTiming: Int,
-        fallbackZeroBiasAtTimingZeroMs: Double? = nil
+        fallbackZeroBiasAtTimingZeroMs: Double? = nil,
+        baselineCIHalfWidthMs: Double? = nil,
+        baselineWasManualLock: Bool = false
     ) async -> SyncAnalysisReport {
         stopTelemetryTimer()
         let activeStream: SCStream? = stateLock.withLock {
@@ -855,14 +956,21 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
         // Snapshot collected events using separate non-nested locks
         let finalKeys: [LaneKeyPressEvent] = keyLock.withLock { self.keyEvents }
-        let (finalArrivals, finalLabels, laneCount, judgmentWindow): ([NoteArrivalEvent], [GameJudgmentLabelEvent], Int, SyncJudgmentWindow) = stateLock.withLock {
+        let (finalArrivals, finalLabels, laneCount, judgmentWindow, avgFPS): ([NoteArrivalEvent], [GameJudgmentLabelEvent], Int, SyncJudgmentWindow, Double?) = stateLock.withLock {
             if let tr = self.tracker {
                 let h = Double(self.lastCapturedHeight)
                 let judgeY = self.layout.judgmentLineY * h
                 let gearSpan = max(40.0, (self.layout.judgmentLineY - self.layout.gearTop) * h)
                 self.arrivals.append(contentsOf: tr.flushRemaining(judgeYPx: judgeY, gearSpan: gearSpan))
             }
-            return (self.arrivals, self.gameLabels, self.layout.buttonMode.laneCount, self.layout.activeJudgmentWindow)
+            let fps: Double? = {
+                guard self.framesProcessed >= 10,
+                      let t0 = self.firstFramePtsSec,
+                      let t1 = self.lastFramePtsSec,
+                      (t1 - t0) >= 0.5 else { return nil }
+                return Double(self.framesProcessed - 1) / (t1 - t0)
+            }()
+            return (self.arrivals, self.gameLabels, self.layout.buttonMode.laneCount, self.layout.activeJudgmentWindow, fps)
         }
 
         return SyncEstimator.analyze(
@@ -873,7 +981,10 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             judgmentWindow: judgmentWindow,
             currentInGameTiming: currentInGameTiming,
             fallbackZeroBiasAtTimingZeroMs: fallbackZeroBiasAtTimingZeroMs,
-            expectedLaneCount: laneCount
+            expectedLaneCount: laneCount,
+            captureAverageFPS: avgFPS,
+            baselineCIHalfWidthMs: baselineCIHalfWidthMs,
+            baselineWasManualLock: baselineWasManualLock
         )
     }
 
@@ -1215,7 +1326,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 let hasNewKeySinceLastLabel = latestKeyAct > (self.lastVisionLabelSec + 0.02)
                 if (isRisingEdge && dt >= 0.12) || (dt >= 0.55 && hasNewKeySinceLastLabel) {
                     self.lastVisionLabelSec = timestampSec
-                    self.gameLabels.append(GameJudgmentLabelEvent(timestampSec: timestampSec, isFast: sawFast))
+                    self.gameLabels.append(GameJudgmentLabelEvent(timestampSec: timestampSec, isFast: sawFast, isRisingEdge: isRisingEdge))
                     if sawFast {
                         self.observedFastCount += 1
                     } else {
@@ -1377,6 +1488,10 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
             timestampSec: ptsSec
         )
         self.framesProcessed += 1
+        if self.firstFramePtsSec == nil {
+            self.firstFramePtsSec = ptsSec
+        }
+        self.lastFramePtsSec = ptsSec
         if !newArrivals.isEmpty {
             self.arrivals.append(contentsOf: newArrivals)
             self.lastScrollSpeed = newArrivals.last?.scrollSpeedPxPerSec

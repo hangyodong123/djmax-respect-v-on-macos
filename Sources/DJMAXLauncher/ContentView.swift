@@ -21,6 +21,9 @@ final class LauncherViewModel: ObservableObject {
     /// Display hosting the running `DJMAX RESPECT V` window (resolves dual-monitor main-banner mismatch).
     @Published var detectedGameDisplayName: String?
     @Published var detectedGameDisplayHz: Int?
+    /// Frozen launch config snapshot captured when DJMAX starts so mid-game Low Power Mode or PlayMode
+    /// toggles never desync the calibrator's active buffer/FPS/backend view from the running Wine process.
+    @Published var activeSessionConfig: LauncherConfig?
     @Published var consoleLogs: [String] = []
     private var activeActivityToken: NSObjectProtocol?
     private var powerStateObserver: NSObjectProtocol?
@@ -199,19 +202,40 @@ final class LauncherViewModel: ObservableObject {
         }
     }
 
+    var activeSyncBufferFrames: UInt32 {
+        (activeSessionConfig ?? config).latencyPreset.audioPeriodFrames
+    }
+
+    var activeSyncTargetRefreshRate: Int {
+        (activeSessionConfig ?? config).targetRefreshRate
+    }
+
+    var activeSyncAudioBackend: AudioBackendMode {
+        (activeSessionConfig ?? config).audioBackend
+    }
+
     var currentSyncRecommendation: DeviceSyncRecommendation {
         let audioName = audioTelemetry?.deviceName ?? "기본 오디오 장치"
+        let backend = activeSyncAudioBackend
+        let bufferFrames = activeSyncBufferFrames
         let effectiveAudioMs: Double = {
             guard let audio = audioTelemetry else { return 4.0 }
             return SyncProfileStore.effectiveAudioLatencyMs(
                 telemetry: audio,
-                targetBufferFrames: config.latencyPreset.audioPeriodFrames
+                targetBufferFrames: bufferFrames,
+                audioBackend: backend
             )
         }()
+        let legacyAudioMs: Double? = audioTelemetry.map {
+            SyncProfileStore.legacyAudioLatencyMs(telemetry: $0, targetBufferFrames: bufferFrames)
+        }
         return SyncProfileStore.resolveRecommendation(
             profiles: syncProfiles,
             audioDeviceName: audioName,
+            audioDeviceUID: audioTelemetry?.deviceUID,
+            audioBackend: backend,
             currentAudioLatencyMs: effectiveAudioMs,
+            currentLegacyAudioLatencyMs: legacyAudioMs,
             displayName: activeSyncDisplayName,
             displayRefreshHz: activeSyncDisplayRefreshHz
         )
@@ -234,6 +258,10 @@ final class LauncherViewModel: ObservableObject {
     }
 
     func chooseExternalLibraryFolder() {
+        guard !isBusy && !isGameRunning else {
+            appendLog("[Storage 안내] 게임 또는 Steam 실행 중에는 라이브러리 경로를 변경할 수 없습니다. 종료 후 다시 시도해 주세요.")
+            return
+        }
         let panel = NSOpenPanel()
         panel.title = "DJMAX RESPECT V (Steam 라이브러리) 저장 폴더 선택"
         panel.canChooseDirectories = true
@@ -242,11 +270,12 @@ final class LauncherViewModel: ObservableObject {
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let selectedURL = panel.url {
             let target = selectedURL.appendingPathComponent("DJMAXSteamApps", isDirectory: true)
-            config.steamLibraryPath = target.path
-            saveConfig()
             let bottleURL = URL(fileURLWithPath: config.bottleRootPath, isDirectory: true)
             do {
                 let linkMsg = try BottleManager.configureSteamLibraryStorage(bottleURL: bottleURL, targetSteamLibraryPath: target.path)
+                // Only commit & persist the new path AFTER symlink switch actually succeeded
+                config.steamLibraryPath = target.path
+                saveConfig()
                 appendLog(linkMsg)
             } catch {
                 appendLog("[Storage 오류] \(error.localizedDescription)")
@@ -256,11 +285,16 @@ final class LauncherViewModel: ObservableObject {
     }
 
     func resetToInternalLibraryFolder() {
-        config.steamLibraryPath = LauncherPaths.defaultSteamLibraryURL.path
-        saveConfig()
+        guard !isBusy && !isGameRunning else {
+            appendLog("[Storage 안내] 게임 또는 Steam 실행 중에는 라이브러리 경로를 변경할 수 없습니다. 종료 후 다시 시도해 주세요.")
+            return
+        }
+        let internalPath = LauncherPaths.defaultSteamLibraryURL.path
         let bottleURL = URL(fileURLWithPath: config.bottleRootPath, isDirectory: true)
         do {
-            let linkMsg = try BottleManager.configureSteamLibraryStorage(bottleURL: bottleURL, targetSteamLibraryPath: config.steamLibraryPath)
+            let linkMsg = try BottleManager.configureSteamLibraryStorage(bottleURL: bottleURL, targetSteamLibraryPath: internalPath)
+            config.steamLibraryPath = internalPath
+            saveConfig()
             appendLog(linkMsg)
         } catch {
             appendLog("[Storage 오류] \(error.localizedDescription)")
@@ -356,6 +390,9 @@ final class LauncherViewModel: ObservableObject {
         saveConfig()
         isGameRunning = true
         let snapshot = config
+        if !steamOnly {
+            activeSessionConfig = snapshot
+        }
 
         // Only lock out Korean IME & engage low-latency audio guard during actual DJMAX gameplay,
         // keeping Korean/English typing free when opening Steam just for login or downloading!
@@ -389,6 +426,7 @@ final class LauncherViewModel: ObservableObject {
                 activeActivityToken = nil
             }
             isGameRunning = false
+            activeSessionConfig = nil
             refreshTelemetry()
         }
     }
@@ -524,6 +562,7 @@ final class LauncherViewModel: ObservableObject {
             BottleManager.cleanupOrphanedWineDevices()
         }
         isGameRunning = false
+        activeSessionConfig = nil
         refreshTelemetry()
         appendLog(steamOnly ? "[Steam 종료] Steam 세션이 종료되었습니다." : "[세션 종료] macOS 오디오·키보드 입력기 설정이 원래대로 복구되었습니다.")
     }
@@ -659,8 +698,9 @@ struct ContentView: View {
             SyncCalibratorView(
                 hardware: vm.hardware,
                 audioTelemetry: vm.audioTelemetry,
-                activeBufferFrames: vm.config.latencyPreset.audioPeriodFrames,
-                activeTargetRefreshRate: vm.config.targetRefreshRate,
+                activeBufferFrames: vm.activeSyncBufferFrames,
+                activeTargetRefreshRate: vm.activeSyncTargetRefreshRate,
+                activeAudioBackend: vm.activeSyncAudioBackend,
                 onProfilesChanged: { updated in
                     vm.syncProfiles = updated
                 },

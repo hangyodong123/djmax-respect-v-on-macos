@@ -140,6 +140,10 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
     /// Display/refresh/FPS/window-size signature captured when `calibratedCaptureZeroBiasMs` was locked,
     /// used to alert the user when monitor/resolution/FPS cap changes may shift capture latency (`B_0`).
     public var calibratedEnvSignature: String?
+    /// 95% confidence interval half-width (ms) recorded when `calibratedCaptureZeroBiasMs` was solved via Step 1 ML.
+    public var calibratedCaptureZeroBiasCIHalfWidthMs: Double?
+    /// True when `calibratedCaptureZeroBiasMs` was locked manually without verified two-sided FAST/SLOW boundaries.
+    public var calibratedZeroBiasManualLock: Bool?
 
     public init(
         buttonMode: SyncButtonMode = .fourB,
@@ -155,7 +159,9 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         calibratedWindowAspect: Double? = nil,
         isConfigured: Bool? = nil,
         judgmentWindow: SyncJudgmentWindow? = nil,
-        calibratedEnvSignature: String? = nil
+        calibratedEnvSignature: String? = nil,
+        calibratedCaptureZeroBiasCIHalfWidthMs: Double? = nil,
+        calibratedZeroBiasManualLock: Bool? = nil
     ) {
         self.buttonMode = buttonMode
         self.gearLeft = gearLeft
@@ -178,6 +184,8 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         self.isConfigured = isConfigured
         self.judgmentWindow = judgmentWindow
         self.calibratedEnvSignature = calibratedEnvSignature
+        self.calibratedCaptureZeroBiasCIHalfWidthMs = calibratedCaptureZeroBiasCIHalfWidthMs
+        self.calibratedZeroBiasManualLock = calibratedZeroBiasManualLock
     }
 
     public static func makeCalibrationEnvSignature(
@@ -268,12 +276,26 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
 
 /// Confirmed per-device sync calibration profile remembered across Audio Output + Display setups.
 public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
-    public var id: String { Self.makeProfileKey(audioDeviceName: audioDeviceName, displayName: displayName, displayRefreshHz: displayRefreshHz) }
+    public var id: String {
+        Self.makeProfileKey(
+            audioDeviceName: audioDeviceName,
+            audioDeviceUID: audioDeviceUID,
+            audioBackend: audioBackend,
+            displayName: displayName,
+            displayRefreshHz: displayRefreshHz
+        )
+    }
 
     public let audioDeviceName: String
+    /// Optional persistent CoreAudio hardware UID (`kAudioDevicePropertyDeviceUID`) distinguishing identical names.
+    public let audioDeviceUID: String?
+    /// Optional audio backend identifier (`macCoreASIO` vs `tunedCoreAudioWASAPI`). `nil` = legacy ASIO default.
+    public let audioBackend: String?
+    /// Latency calculation version (`nil` = legacy v1 `fixed + period`, `2` = v2 driver-aligned `fixed + hw + queue`).
+    public let latencyModelVersion: Int?
     public let displayName: String
     public let displayRefreshHz: Int
-    /// Effective CoreAudio hardware output latency (device + stream + safety + active ASIO buffer) in ms.
+    /// Effective CoreAudio hardware output latency (device + stream + safety + active buffer/queue) in ms.
     public var measuredAudioLatencyMs: Double
     /// Confirmed in-game `판정 타이밍 조절` integer (1 step = 1 ms; positive compensates FAST).
     public var judgmentTiming: Int
@@ -288,6 +310,9 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
 
     public init(
         audioDeviceName: String,
+        audioDeviceUID: String? = nil,
+        audioBackend: String? = nil,
+        latencyModelVersion: Int? = nil,
         displayName: String,
         displayRefreshHz: Int,
         measuredAudioLatencyMs: Double,
@@ -300,6 +325,9 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
         updatedAt: Date = Date()
     ) {
         self.audioDeviceName = audioDeviceName
+        self.audioDeviceUID = audioDeviceUID
+        self.audioBackend = audioBackend
+        self.latencyModelVersion = latencyModelVersion
         self.displayName = displayName
         self.displayRefreshHz = displayRefreshHz
         self.measuredAudioLatencyMs = measuredAudioLatencyMs
@@ -312,7 +340,25 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
         self.updatedAt = updatedAt
     }
 
-    public static func makeProfileKey(audioDeviceName: String, displayName: String, displayRefreshHz: Int) -> String {
+    public static func makeProfileKey(
+        audioDeviceName: String,
+        audioDeviceUID: String? = nil,
+        audioBackend: String? = nil,
+        displayName: String,
+        displayRefreshHz: Int
+    ) -> String {
+        var key = "\(audioDeviceName)|\(displayName)|\(displayRefreshHz)Hz"
+        if let backend = audioBackend, !backend.isEmpty, backend != AudioBackendMode.macCoreASIO.rawValue {
+            key += "|\(backend)"
+        }
+        if let uid = audioDeviceUID, !uid.isEmpty {
+            key += "|uid:\(uid)"
+        }
+        return key
+    }
+
+    /// Legacy key without UID/backend suffix for seamless backward-compatible matching of pre-v2 saved profiles.
+    public var legacyProfileKey: String {
         "\(audioDeviceName)|\(displayName)|\(displayRefreshHz)Hz"
     }
 }
@@ -386,6 +432,14 @@ public struct SyncProfileStore {
         var all = loadProfiles(from: url)
         if let idx = all.firstIndex(where: { $0.id == profile.id }) {
             all[idx] = profile
+        } else if (profile.audioBackend == nil || profile.audioBackend == AudioBackendMode.macCoreASIO.rawValue),
+                  let legacyIdx = all.firstIndex(where: {
+                      $0.audioDeviceUID == nil
+                          && ($0.audioBackend == nil || $0.audioBackend == AudioBackendMode.macCoreASIO.rawValue)
+                          && $0.legacyProfileKey == profile.legacyProfileKey
+                  }) {
+            // Smoothly upgrade legacy pre-UID profile in place instead of creating a duplicate row
+            all[legacyIdx] = profile
         } else {
             all.append(profile)
         }
@@ -410,12 +464,38 @@ public struct SyncProfileStore {
         try data.write(to: url, options: .atomic)
     }
 
-    /// Computes effective audio output latency (ms) under the active ASIO buffer preset (e.g. 64 samples),
-    /// using the device's real CoreAudio fixed latency (device + stream + safety offset).
-    public static func effectiveAudioLatencyMs(telemetry: AudioDeviceTelemetry, targetBufferFrames: UInt32) -> Double {
+    /// Legacy v1 audio output latency (`fixed + targetBufferFrames`), used strictly for apples-to-apples
+    /// comparison against pre-v2 saved profiles so existing profiles never drift on upgrade.
+    public static func legacyAudioLatencyMs(telemetry: AudioDeviceTelemetry, targetBufferFrames: UInt32) -> Double {
         let rate = max(telemetry.sampleRateHz, 44_100.0)
         let totalFrames = Double(telemetry.deviceLatencyFrames + telemetry.streamLatencyFrames + telemetry.safetyOffsetFrames + targetBufferFrames)
         return (totalFrames / rate) * 1000.0
+    }
+
+    /// Driver-aligned effective audio output latency (v2, ms):
+    /// - Clamps requested buffer size to the device's actual CoreAudio min/max range.
+    /// - For `MacCoreASIO`, matches `unix_coreaudio.c` (`fixed + clampedHW + max(64, period, clampedHW)`),
+    ///   eliminating the 4ms conversion discrepancy when switching between 64 / 128 / 256 sample buffers!
+    /// - For `WASAPI`, uses `fixed + clampedHW`.
+    public static func effectiveAudioLatencyMs(
+        telemetry: AudioDeviceTelemetry,
+        targetBufferFrames: UInt32,
+        audioBackend: AudioBackendMode = .macCoreASIO
+    ) -> Double {
+        let rate = max(telemetry.sampleRateHz, 44_100.0)
+        let minBuf = max(UInt32(16), telemetry.minBufferFrameSize)
+        let maxBuf = max(minBuf, telemetry.maxBufferFrameSize)
+        let clampedHW = min(max(targetBufferFrames, minBuf), maxBuf)
+        let fixed = telemetry.deviceLatencyFrames + telemetry.streamLatencyFrames + telemetry.safetyOffsetFrames
+        let totalFrames: UInt32
+        switch audioBackend {
+        case .macCoreASIO:
+            let queueTarget = max(UInt32(64), max(targetBufferFrames, clampedHW))
+            totalFrames = fixed + clampedHW + queueTarget
+        case .tunedCoreAudioWASAPI:
+            totalFrames = fixed + clampedHW
+        }
+        return (Double(totalFrames) / rate) * 1000.0
     }
 
     /// Resolves either the exact saved sync profile for the current Audio + Display pair,
@@ -423,17 +503,55 @@ public struct SyncProfileStore {
     public static func resolveRecommendation(
         profiles: [DeviceSyncProfile],
         audioDeviceName: String,
+        audioDeviceUID: String? = nil,
+        audioBackend: AudioBackendMode = .macCoreASIO,
         currentAudioLatencyMs: Double,
+        currentLegacyAudioLatencyMs: Double? = nil,
         displayName: String,
         displayRefreshHz: Int
     ) -> DeviceSyncRecommendation {
+        let currentBackendRaw = audioBackend.rawValue
+        func backendMatches(_ p: DeviceSyncProfile) -> Bool {
+            let pBackend = p.audioBackend ?? AudioBackendMode.macCoreASIO.rawValue
+            return pBackend == currentBackendRaw
+        }
+        func latencyForProfileModel(_ p: DeviceSyncProfile) -> Double {
+            (p.latencyModelVersion ?? 1) >= 2
+                ? currentAudioLatencyMs
+                : (currentLegacyAudioLatencyMs ?? currentAudioLatencyMs)
+        }
+
         let targetKey = DeviceSyncProfile.makeProfileKey(
+            audioDeviceName: audioDeviceName,
+            audioDeviceUID: audioDeviceUID,
+            audioBackend: currentBackendRaw,
+            displayName: displayName,
+            displayRefreshHz: displayRefreshHz
+        )
+        let legacyKey = DeviceSyncProfile.makeProfileKey(
             audioDeviceName: audioDeviceName,
             displayName: displayName,
             displayRefreshHz: displayRefreshHz
         )
-        if let exact = profiles.first(where: { $0.id == targetKey }) {
-            let bufferDeltaMs = currentAudioLatencyMs - exact.measuredAudioLatencyMs
+        let exact: DeviceSyncProfile? =
+            profiles.first(where: { $0.id == targetKey })
+            ?? (audioDeviceUID.flatMap { uid in
+                profiles.first(where: {
+                    $0.audioDeviceUID == uid
+                        && backendMatches($0)
+                        && $0.displayName == displayName
+                        && $0.displayRefreshHz == displayRefreshHz
+                })
+            })
+            ?? profiles.first(where: {
+                $0.audioDeviceUID == nil
+                    && backendMatches($0)
+                    && $0.legacyProfileKey == legacyKey
+            })
+
+        if let exact {
+            let comparableLatency = latencyForProfileModel(exact)
+            let bufferDeltaMs = comparableLatency - exact.measuredAudioLatencyMs
             // If ASIO buffer size or driver latency changed on the same device (>= 0.5ms), convert automatically!
             if abs(bufferDeltaMs) >= 0.5 {
                 let converted = exact.judgmentTiming - Int(bufferDeltaMs.rounded())
@@ -442,17 +560,21 @@ public struct SyncProfileStore {
                     recommendedJudgmentTiming: clamped,
                     referenceProfile: exact,
                     audioLatencyDeltaMs: bufferDeltaMs,
-                    currentAudioLatencyMs: currentAudioLatencyMs,
+                    currentAudioLatencyMs: comparableLatency,
                     displayMatched: true
                 )
             }
             return .exactSaved(exact)
         }
 
-        // Prefer a saved profile on the exact same display & refresh rate so display latency cancels out cleanly;
-        // otherwise fall back to the most recently calibrated profile with a clear display-change warning.
+        // Prefer a saved profile on the exact same display, refresh rate, and audio backend so display & backend
+        // latency cancel out cleanly; otherwise fall back to the most recently calibrated profile with a warning.
         let reference: DeviceSyncProfile? =
             profiles
+                .filter { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz && backendMatches($0) }
+                .sorted(by: { $0.updatedAt > $1.updatedAt })
+                .first
+            ?? profiles
                 .filter { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz }
                 .sorted(by: { $0.updatedAt > $1.updatedAt })
                 .first
@@ -470,15 +592,16 @@ public struct SyncProfileStore {
 
         // If new audio latency is LOWER (delta < 0, e.g. built-in speaker 18ms -> wired earphones 4ms, delta = -14ms),
         // sound reaches the player 14ms EARLIER -> player hits 14ms FASTER -> DJMAX judgment timing must INCREASE (+14).
-        let deltaMs = currentAudioLatencyMs - ref.measuredAudioLatencyMs
+        let comparableLatency = latencyForProfileModel(ref)
+        let deltaMs = comparableLatency - ref.measuredAudioLatencyMs
         let converted = ref.judgmentTiming - Int(deltaMs.rounded())
         let clamped = max(-100, min(100, converted))
-        let displayMatched = (ref.displayName == displayName && ref.displayRefreshHz == displayRefreshHz)
+        let displayMatched = (ref.displayName == displayName && ref.displayRefreshHz == displayRefreshHz && backendMatches(ref))
         return .convertedFromReference(
             recommendedJudgmentTiming: clamped,
             referenceProfile: ref,
             audioLatencyDeltaMs: deltaMs,
-            currentAudioLatencyMs: currentAudioLatencyMs,
+            currentAudioLatencyMs: comparableLatency,
             displayMatched: displayMatched
         )
     }

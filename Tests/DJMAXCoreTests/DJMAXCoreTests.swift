@@ -1986,4 +1986,229 @@ struct DJMAXCoreTests {
             }
         }
     }
+
+    @Test("Full sync hardening: wide-CI B0 block, causal OCR pairing, rapid-jack chatter & phase-slip, match-rate confidence, ASIO latency v2, and non-empty storage guard")
+    func testFullSyncHardeningAndExternalAuditRepros() throws {
+        // 1. Wide-CI Step 1 B0 (far outside ±41.7ms walls: -80±5ms & +55±5ms, no interior straddling):
+        //    MUST set isBaselineCalibrationReliable == false and NEVER report high confidence!
+        let trueB0 = 15.0
+        let playedT = 20
+        let trueK = trueB0 + Double(playedT)
+        var wideArr: [NoteArrivalEvent] = []
+        var wideKeys: [LaneKeyPressEvent] = []
+        var wideLabels: [GameJudgmentLabelEvent] = []
+        for i in 0..<200 {
+            let tArr = 1.0 + Double(i) * 0.35
+            let isFast = i < 100
+            let spread = Double((i % 11) - 5) // -5..+5ms
+            let g = (isFast ? -80.0 : 55.0) + spread
+            let tPress = tArr + (g - trueK) / 1000.0
+            wideArr.append(NoteArrivalEvent(lane: i % 4, arrivalTimeSec: tArr, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.4))
+            wideKeys.append(LaneKeyPressEvent(lane: i % 4, timestampSec: tPress, isDown: true, keyCode: UInt16(i % 4)))
+            wideKeys.append(LaneKeyPressEvent(lane: i % 4, timestampSec: tPress + 0.04, isDown: false, keyCode: UInt16(i % 4)))
+            if i % 2 == 0 {
+                wideLabels.append(GameJudgmentLabelEvent(timestampSec: tPress + 0.030, isFast: isFast))
+            }
+        }
+        let wideRep = SyncEstimator.analyze(
+            arrivals: wideArr,
+            keyEvents: wideKeys,
+            gameLabels: wideLabels,
+            mode: .calibrateBaseline,
+            currentInGameTiming: playedT,
+            expectedLaneCount: 4
+        )
+        #expect(wideRep.isBaselineCalibrationReliable == false)
+        #expect(wideRep.confidence != .high)
+        #expect((wideRep.zeroBiasCIHalfWidthMs ?? 99.0) > 3.0)
+
+        // 2. Causal OCR pairing on tightly paired notes (150ms apart, label 30ms after 2nd note):
+        //    Must recover B0 = +15.0ms within ±1.5ms (eliminating +7.8ms extreme-tail selection bias!).
+        var pairArr: [NoteArrivalEvent] = []
+        var pairKeys: [LaneKeyPressEvent] = []
+        var pairLabels: [GameJudgmentLabelEvent] = []
+        let winN = SyncEstimator.normalMax100HalfWindowMs
+        for p in 0..<120 {
+            let isFastSide = p < 60
+            let baseT = 1.0 + Double(p) * 0.60
+            let spread1 = Double((p % 15) - 7) * 3.0
+            let spread2 = Double(((p + 4) % 15) - 7) * 3.0
+            let g1 = (isFastSide ? -44.0 : 44.0) + spread1
+            let g2 = (isFastSide ? -44.0 : 44.0) + spread2
+            let tArr1 = baseT
+            let tArr2 = baseT + 0.150
+            let tP1 = tArr1 + (g1 - trueK) / 1000.0
+            let tP2 = tArr2 + (g2 - trueK) / 1000.0
+            pairArr.append(NoteArrivalEvent(lane: 0, arrivalTimeSec: tArr1, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.4))
+            pairArr.append(NoteArrivalEvent(lane: 1, arrivalTimeSec: tArr2, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.4))
+            pairKeys.append(LaneKeyPressEvent(lane: 0, timestampSec: tP1, isDown: true, keyCode: 2))
+            pairKeys.append(LaneKeyPressEvent(lane: 0, timestampSec: tP1 + 0.04, isDown: false, keyCode: 2))
+            pairKeys.append(LaneKeyPressEvent(lane: 1, timestampSec: tP2, isDown: true, keyCode: 3))
+            pairKeys.append(LaneKeyPressEvent(lane: 1, timestampSec: tP2 + 0.04, isDown: false, keyCode: 3))
+            if isFastSide && g2 < -winN {
+                pairLabels.append(GameJudgmentLabelEvent(timestampSec: tP2 + 0.030, isFast: true))
+            } else if !isFastSide && g2 > winN {
+                pairLabels.append(GameJudgmentLabelEvent(timestampSec: tP2 + 0.030, isFast: false))
+            }
+        }
+        let pairRep = SyncEstimator.analyze(
+            arrivals: pairArr,
+            keyEvents: pairKeys,
+            gameLabels: pairLabels,
+            mode: .calibrateBaseline,
+            currentInGameTiming: playedT,
+            expectedLaneCount: 4
+        )
+        #expect(pairRep.zeroBiasLockedFromLabels == true)
+        #expect(abs(pairRep.captureZeroBiasAtTimingZeroMs - trueB0) < 2.0)
+
+        // 3. Periodic 100ms 6-note jack bursts with -55±2ms error (T=0, B0=+15 -> raw=-70ms):
+        //    Cross-correlation Pass 1 MUST match all 720/720 notes and recommend +55 (NOT -45!).
+        var jackArr: [NoteArrivalEvent] = []
+        var jackKeys: [LaneKeyPressEvent] = []
+        for b in 0..<120 {
+            let burstStart = 1.0 + Double(b) * 1.0
+            let lane = b % 4
+            for k in 0..<6 {
+                let tArr = burstStart + Double(k) * 0.100
+                let jitter = Double(((b + k) % 5) - 2) // -2..+2ms
+                let rawMs = (-55.0 + jitter) - 15.0    // -70±2ms
+                let tPress = tArr + rawMs / 1000.0
+                jackArr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: tArr, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.3))
+                jackKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: tPress, isDown: true, keyCode: UInt16(lane)))
+                jackKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: tPress + 0.040, isDown: false, keyCode: UInt16(lane)))
+            }
+        }
+        let jackRep = SyncEstimator.analyze(
+            arrivals: jackArr,
+            keyEvents: jackKeys,
+            mode: .autoCenter,
+            currentInGameTiming: 0,
+            fallbackZeroBiasAtTimingZeroMs: 15.0,
+            expectedLaneCount: 4
+        )
+        #expect(jackRep.matchedNotes == 720)
+        #expect(abs(jackRep.recommendedInGameTiming - 55) <= 1)
+
+        // 4. Rapid 100ms jack with 70ms key hold (10ms release-to-press gap, +10ms / -10ms hits):
+        //    Must NOT falsely drop the 2nd press as chatter! Must match 320/320 and recommend 0 (NOT -10!).
+        var holdJackArr: [NoteArrivalEvent] = []
+        var holdJackKeys: [LaneKeyPressEvent] = []
+        for p in 0..<160 {
+            let base = 1.0 + Double(p) * 0.40
+            let lane = p % 4
+            let a1 = base
+            let a2 = base + 0.100
+            let p1 = a1 + 0.010 // +10ms SLOW
+            let p2 = a2 - 0.010 // -10ms FAST (80ms after p1, 10ms after p1+70ms release!)
+            holdJackArr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: a1, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.3))
+            holdJackArr.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: a2, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.3))
+            holdJackKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: p1, isDown: true, keyCode: UInt16(lane)))
+            holdJackKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: p1 + 0.070, isDown: false, keyCode: UInt16(lane)))
+            holdJackKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: p2, isDown: true, keyCode: UInt16(lane)))
+            holdJackKeys.append(LaneKeyPressEvent(lane: lane, timestampSec: p2 + 0.040, isDown: false, keyCode: UInt16(lane)))
+        }
+        let holdJackRep = SyncEstimator.analyze(
+            arrivals: holdJackArr,
+            keyEvents: holdJackKeys,
+            mode: .autoCenter,
+            currentInGameTiming: 0,
+            fallbackZeroBiasAtTimingZeroMs: 0.0,
+            expectedLaneCount: 4
+        )
+        #expect(holdJackRep.chatterCount == 0)
+        #expect(holdJackRep.matchedNotes == 320)
+        #expect(holdJackRep.recommendedInGameTiming == 0)
+
+        // 5. Low actual match rate (1000 arrivals + 1000 presses, only ~143 matched = 14.3%):
+        //    MUST flag isLowMatchRateWarning == true and cap confidence at .low (NEVER .high!).
+        var lowMatchArr: [NoteArrivalEvent] = []
+        var lowMatchKeys: [LaneKeyPressEvent] = []
+        for i in 0..<1000 {
+            let t = 1.0 + Double(i) * 0.15
+            let arrLane = i % 4
+            let keyLane = (i < 143) ? arrLane : ((arrLane + 1) % 4)
+            lowMatchArr.append(NoteArrivalEvent(lane: arrLane, arrivalTimeSec: t, scrollSpeedPxPerSec: 1100, observations: 8, fitResidualPx: 0.3))
+            lowMatchKeys.append(LaneKeyPressEvent(lane: keyLane, timestampSec: t, isDown: true, keyCode: UInt16(keyLane)))
+            lowMatchKeys.append(LaneKeyPressEvent(lane: keyLane, timestampSec: t + 0.04, isDown: false, keyCode: UInt16(keyLane)))
+        }
+        let lowMatchRep = SyncEstimator.analyze(
+            arrivals: lowMatchArr,
+            keyEvents: lowMatchKeys,
+            mode: .autoCenter,
+            currentInGameTiming: 0,
+            fallbackZeroBiasAtTimingZeroMs: 0.0,
+            expectedLaneCount: 4
+        )
+        #expect(lowMatchRep.isLowMatchRateWarning == true)
+        #expect(lowMatchRep.confidence == .low)
+
+        // 6. MacCoreASIO v2 latency model matches unix_coreaudio.c (fixed + clampedHW + queue)
+        //    while preserving 100% backward compatibility with legacy v1 saved profiles!
+        let tel = AudioDeviceTelemetry(
+            deviceID: 1,
+            deviceUID: "BuiltInSpeakerUID",
+            deviceName: "MacBook Pro 스피커",
+            transportType: "내장",
+            isBluetooth: false,
+            sampleRateHz: 48_000.0,
+            bufferFrameSize: 512,
+            minBufferFrameSize: 32,
+            maxBufferFrameSize: 4096,
+            deviceLatencyFrames: 60,
+            streamLatencyFrames: 690,
+            safetyOffsetFrames: 48
+        )
+        let lat64 = SyncProfileStore.effectiveAudioLatencyMs(telemetry: tel, targetBufferFrames: 64, audioBackend: .macCoreASIO)
+        let lat128 = SyncProfileStore.effectiveAudioLatencyMs(telemetry: tel, targetBufferFrames: 128, audioBackend: .macCoreASIO)
+        let lat256 = SyncProfileStore.effectiveAudioLatencyMs(telemetry: tel, targetBufferFrames: 256, audioBackend: .macCoreASIO)
+        #expect(abs(lat64 - 19.2917) < 0.02)
+        #expect(abs(lat128 - 21.9583) < 0.02)
+        #expect(abs(lat256 - 27.2917) < 0.02)
+        #expect(abs((lat256 - lat64) - 8.0) < 0.02)
+
+        // Legacy v1 profile (latencyModelVersion == nil, measuredAudioLatencyMs = 17.96ms @ 64 samples)
+        // MUST stay `.exactSaved` at 64 samples with zero drift!
+        let legacyV1 = DeviceSyncProfile(
+            audioDeviceName: "MacBook Pro 스피커",
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165,
+            measuredAudioLatencyMs: SyncProfileStore.legacyAudioLatencyMs(telemetry: tel, targetBufferFrames: 64),
+            judgmentTiming: 18
+        )
+        let recLegacy = SyncProfileStore.resolveRecommendation(
+            profiles: [legacyV1],
+            audioDeviceName: "MacBook Pro 스피커",
+            audioDeviceUID: "BuiltInSpeakerUID",
+            audioBackend: .macCoreASIO,
+            currentAudioLatencyMs: lat64,
+            currentLegacyAudioLatencyMs: SyncProfileStore.legacyAudioLatencyMs(telemetry: tel, targetBufferFrames: 64),
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165
+        )
+        if case .exactSaved(let p) = recLegacy {
+            #expect(p.judgmentTiming == 18)
+        } else {
+            Issue.record("Legacy v1 profile should resolve as exactSaved without drift, got \(recLegacy)")
+        }
+
+        // 7. DJMAX_AUDIO_LOCK_48K env flag & non-empty steamapps throw guard
+        var cfgNo48 = LauncherConfig()
+        cfgNo48.lockSampleRate48k = false
+        #expect(cfgNo48.buildLaunchEnvironment(winePrefix: "/tmp/p")["DJMAX_AUDIO_LOCK_48K"] == "0")
+
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("djmax-nonempty-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let existingSteamApps = tmpRoot.appendingPathComponent("drive_c/Program Files (x86)/Steam/steamapps")
+        try FileManager.default.createDirectory(at: existingSteamApps, withIntermediateDirectories: true)
+        try Data("game".utf8).write(to: existingSteamApps.appendingPathComponent("appmanifest_960170.acf"))
+        let extTarget = tmpRoot.appendingPathComponent("ExtSSD")
+        var threwNonEmpty = false
+        do {
+            _ = try BottleManager.configureSteamLibraryStorage(bottleURL: tmpRoot, targetSteamLibraryPath: extTarget.path)
+        } catch BottleManagerError.steamAppsNotEmpty {
+            threwNonEmpty = true
+        }
+        #expect(threwNonEmpty == true)
+    }
 }

@@ -30,21 +30,25 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 
 ![Real macOS In-Game Gameplay Demo](docs/img/gameplay-demo.gif)
 
-| New Fantasy (feat. Crystal Tea) (4B SC 6) | Cross Destiny (feat. Moreen) (4B SC 5) |
+| Cross Destiny (feat. Moreen) (4B SC 5) | BORDERLINE (4B SC 7) |
 |---|---|
-| ![New Fantasy 4B SC 6 100.00% PERFECT PLAY](docs/img/result-new-fantasy-pp.jpg) | ![Cross Destiny 4B SC 5 100.00% PERFECT PLAY](docs/img/result-cross-destiny-pp.jpg) |
+| ![Cross Destiny 4B SC 5 100.00% PERFECT PLAY](docs/img/result-cross-destiny-pp.jpg) | ![BORDERLINE 4B SC 7 99.99% MAX COMBO](docs/img/result-borderline.jpg) |
 
-| BORDERLINE (4B SC 7) | Aria (feat. DIEIN) (4B SC 10) |
+| To. Jealousy (feat. uyu) (4B SC 9) | 섈로우 킵 보스 ~RVNBAEK Remix~ (4B SC 11) |
 |---|---|
-| ![BORDERLINE 4B SC 7 99.99% MAX COMBO](docs/img/result-borderline.jpg) | ![Aria 4B SC 10 99.97% MAX COMBO](docs/img/result-aria.jpg) |
+| ![To. Jealousy 4B SC 9 99.96% MAX COMBO](docs/img/result-to-jealousy.jpg) | ![섈로우 킵 보스 ~RVNBAEK Remix~ 4B SC 11 99.96% MAX COMBO](docs/img/result-shallow-keep-boss.jpg) |
 
-| To. Jealousy (feat. uyu) (4B SC 9) | PARALLAX TRACE (feat. H1AH) (4B SC 12) |
+| 백야 ~Kapoo Remix~ (4B SC 12) | PARALLAX TRACE (feat. H1AH) (4B SC 12) |
 |---|---|
-| ![To. Jealousy 4B SC 9 99.95% MAX COMBO](docs/img/result-to-jealousy.jpg) | ![PARALLAX TRACE 4B SC 12 99.75% MAX COMBO](docs/img/result-parallax-trace.jpg) |
+| ![백야 ~Kapoo Remix~ 4B SC 12 99.91% MAX COMBO](docs/img/result-white-night.jpg) | ![PARALLAX TRACE 4B SC 12 99.93% MAX COMBO](docs/img/result-parallax-trace.jpg) |
+
+| INTEGRAL ELEMENT (4B SC 14) |
+|:-:|
+| <img src="docs/img/result-integral-element.jpg" alt="INTEGRAL ELEMENT 4B SC 14 99.52% MAX COMBO" width="460" /> |
 
 - **Tested Machine**: MacBook Pro (M4 Pro, 48GB / macOS 14+, supports M1 to M4 Apple Silicon)
 - **Built-In Display (120Hz + Built-In Speakers)**: 42-minute continuous play held **239.8 to 240.0 FPS** with no stutters or thermal throttling
-- **External Monitor (165Hz + Wired Earphones)**: `Unlimited` Windowed held ~**400 FPS** Direct (`p99 3.79ms`); 24,000+ note calibration converged to `+22` (`New Fantasy SC 6` `100.00% PERFECT PLAY`, `Crazy` `98.82% -> 99.87%`, `Rush` `99.34% -> 99.86%`)
+- **External Monitor (165Hz + Wired Earphones)**: `Unlimited` Windowed held ~**400 FPS** Direct (`p99 3.79ms`); multi-song pooled calibration converged to **`+18`** (`Cross Destiny SC 5` `100.00% PERFECT PLAY`, `BORDERLINE SC 7` `99.99%`, `섈로우 킵 보스 SC 11` `99.96%`, `PARALLAX TRACE SC 12` `99.93%`, `INTEGRAL ELEMENT SC 14` `99.52% MAX COMBO`)
 
 ---
 
@@ -96,7 +100,7 @@ Frame cap and Judgment Timing vary depending on your display refresh rate and au
 | **DISPLAY (`F10`)** | `Windowed`, 16:9 matching monitor (`1280×720`, `1600×900`, `1920×1080`; `1280×800` for 16:10), Anti-Aliasing `Off`, **`120 fps`** (cool) or **`240 fps`** (lowest latency) | `Windowed`, 16:9 Windowed, Anti-Aliasing `Off`, **`Unlimited`** or **`240 fps`** |
 | **SOUND (`F10`)** | `[ASIO] DJMAX Mac CoreASIO`, Buffer `Min (64)`, Background Sound `OFF` | Same |
 | **CONTROL (`F10`)** | `Input Rate 1000 (1ms)`, Vibration `OFF` | Same |
-| **GAME (`F10`)** | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing around `+2`** (example), Note Output `0ms` | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing around `+18 to +22`** (example), Note Output `0ms` |
+| **GAME (`F10`)** | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing around `+2`** (example), Note Output `0ms` | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing around `+18`** (example), Note Output `0ms` |
 
 > [!TIP]
 > The Judgment Timing values above are reference examples; your true optimal value depends on your headphones, display, and personal timing. Use the built-in **Sync Calibrator** below to measure and save your exact profile.

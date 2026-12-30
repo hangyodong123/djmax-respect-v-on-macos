@@ -30,21 +30,25 @@ Apple Silicon(M1~M4) 맥북에서 [DJMAX RESPECT V](https://store.steampowered.c
 
 ![실제 맥북 인게임 플레이 데모](docs/img/gameplay-demo.gif)
 
-| New Fantasy (feat. Crystal Tea) (4B SC 6) | Cross Destiny (feat. Moreen) (4B SC 5) |
+| Cross Destiny (feat. Moreen) (4B SC 5) | BORDERLINE (4B SC 7) |
 |---|---|
-| ![New Fantasy 4B SC 6 100.00% PERFECT PLAY](docs/img/result-new-fantasy-pp.jpg) | ![Cross Destiny 4B SC 5 100.00% PERFECT PLAY](docs/img/result-cross-destiny-pp.jpg) |
+| ![Cross Destiny 4B SC 5 100.00% PERFECT PLAY](docs/img/result-cross-destiny-pp.jpg) | ![BORDERLINE 4B SC 7 99.99% MAX COMBO](docs/img/result-borderline.jpg) |
 
-| BORDERLINE (4B SC 7) | Aria (feat. DIEIN) (4B SC 10) |
+| To. Jealousy (feat. uyu) (4B SC 9) | 섈로우 킵 보스 ~RVNBAEK Remix~ (4B SC 11) |
 |---|---|
-| ![BORDERLINE 4B SC 7 99.99% MAX COMBO](docs/img/result-borderline.jpg) | ![Aria 4B SC 10 99.97% MAX COMBO](docs/img/result-aria.jpg) |
+| ![To. Jealousy 4B SC 9 99.96% MAX COMBO](docs/img/result-to-jealousy.jpg) | ![섈로우 킵 보스 ~RVNBAEK Remix~ 4B SC 11 99.96% MAX COMBO](docs/img/result-shallow-keep-boss.jpg) |
 
-| To. Jealousy (feat. uyu) (4B SC 9) | PARALLAX TRACE (feat. H1AH) (4B SC 12) |
+| 백야 ~Kapoo Remix~ (4B SC 12) | PARALLAX TRACE (feat. H1AH) (4B SC 12) |
 |---|---|
-| ![To. Jealousy 4B SC 9 99.95% MAX COMBO](docs/img/result-to-jealousy.jpg) | ![PARALLAX TRACE 4B SC 12 99.75% MAX COMBO](docs/img/result-parallax-trace.jpg) |
+| ![백야 ~Kapoo Remix~ 4B SC 12 99.91% MAX COMBO](docs/img/result-white-night.jpg) | ![PARALLAX TRACE 4B SC 12 99.93% MAX COMBO](docs/img/result-parallax-trace.jpg) |
+
+| INTEGRAL ELEMENT (4B SC 14) |
+|:-:|
+| <img src="docs/img/result-integral-element.jpg" alt="INTEGRAL ELEMENT 4B SC 14 99.52% MAX COMBO" width="460" /> |
 
 - **검증 기기**: MacBook Pro (M4 Pro, 48GB / macOS 14+, M1~M3 Apple Silicon 지원)
 - **내장 화면 (120Hz + 내장 스피커)**: 42분 연속 플레이 평균 **239.8 ~ 240.0 FPS** 유지, 끊김 및 발열 저하 없음
-- **외장 모니터 (165Hz + 유선 이어폰)**: `Unlimited` 창모드 약 **400 FPS** 직결 (p99 `3.79ms`), 영점 조절기 24,000노트 이상 측정으로 `+22` 적용 (`New Fantasy SC 6` `100.00% PERFECT PLAY`, `Crazy` `98.82% -> 99.87%`, `Rush` `99.34% -> 99.86%`)
+- **외장 모니터 (165Hz + 유선 이어폰)**: `Unlimited` 창모드 약 **400 FPS** 직결 (p99 `3.79ms`), 다곡 누적 영점 조절기로 **`+18`** 적용 (`Cross Destiny SC 5` `100.00% PERFECT PLAY`, `BORDERLINE SC 7` `99.99%`, `섈로우 킵 보스 SC 11` `99.96%`, `PARALLAX TRACE SC 12` `99.93%`, `INTEGRAL ELEMENT SC 14` `99.52% MAX COMBO`)
 
 ---
 
@@ -96,7 +100,7 @@ cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
 | **DISPLAY (F10)** | `Windowed`, 모니터 크기에 맞는 16:9(`1280×720` · `1600×900` · `1920×1080` / 16:10은 `1280×800`), 계단현상 방지 `Off`, **`120 fps`**(저발열) 또는 **`240 fps`**(최소 지연) | `Windowed`, 16:9 창모드, 계단현상 방지 `Off`, **`Unlimited`** 또는 **`240 fps`** |
 | **SOUND (F10)** | `[ASIO] DJMAX Mac CoreASIO`, 버퍼 `최소(64)`, 백그라운드 소리 `OFF` | 동일 |
 | **CONTROL (F10)** | `입력 확인 빈도 1000 (1ms)`, 진동 `OFF` | 동일 |
-| **GAME (F10)** | `BGA OFF` (또는 `ON`), 오프닝 `OFF`, **판정 타이밍 `+2` 부근**(예시), 노트 출력 `0ms` | `BGA OFF` (또는 `ON`), 오프닝 `OFF`, **판정 타이밍 `+18 ~ +22` 부근**(예시), 노트 출력 `0ms` |
+| **GAME (F10)** | `BGA OFF` (또는 `ON`), 오프닝 `OFF`, **판정 타이밍 `+2` 부근**(예시), 노트 출력 `0ms` | `BGA OFF` (또는 `ON`), 오프닝 `OFF`, **판정 타이밍 `+18` 부근**(예시), 노트 출력 `0ms` |
 
 > [!TIP]
 > 위 판정 타이밍은 측정 환경별 참고 예시이며, 실제 최적값은 이어폰·모니터·개인 타점에 따라 달라집니다. 아래 **정밀 영점 조절기**로 본인 환경의 정확한 영점을 측정해 저장해 두세요.

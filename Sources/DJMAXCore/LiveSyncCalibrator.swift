@@ -809,29 +809,36 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
             // Keep the key deck outside a dim stripe even when it exceeds the absolute
             // brightness floor. Use the same local midpoint for thickness and centering.
-            var bandThreshold: Double {
+            static func bandThreshold(p20: Double, belowDrop: Double) -> Double {
                 max(36.0, p20 * 0.72, p20 - belowDrop * 0.5)
             }
+
+            var bandThreshold: Double { Self.bandThreshold(p20: p20, belowDrop: belowDrop) }
         }
 
+        func brightnessDropBelow(_ y: Int) -> Double {
+            let start = min(yMax, y + belowOffLo)
+            let end = min(yMax, y + belowOffHi)
+            guard end > start else { return 0 }
+            var sum = 0.0
+            for by in start..<end { sum += rowP20[by] }
+            return rowP20[y] - sum / Double(end - start)
+        }
+
+        let minimumBarMean = 48.0
+        let minimumBarDrop = 10.0
         var rawCandidates: [RowBandCandidate] = []
         rawCandidates.reserveCapacity(scanEnd - scanStart + 1)
         var trackP20Vals: [Double] = []
         trackP20Vals.reserveCapacity(trackOffHi - trackOffLo)
         for y in scanStart...scanEnd {
             let p20 = rowP20[y]
-            guard p20 >= 36.0 && rowDarkFrac[y] <= 0.18 && rowMean[y] >= 48.0 else { continue }
+            guard p20 >= 36.0 && rowDarkFrac[y] <= 0.18 && rowMean[y] >= minimumBarMean else { continue }
 
             // Measure immediate brightness below this row (key deck below the true judgment bar is much dimmer in p20,
             // whereas a hit flare ABOVE the judgment bar has the even brighter bar right below it -> negative drop!).
-            let bStart = min(yMax, y + belowOffLo)
-            let bEnd = min(yMax, y + belowOffHi)
-            guard bEnd > bStart else { continue }
-            var belowP20Sum = 0.0
-            for by in bStart..<bEnd { belowP20Sum += rowP20[by] }
-            let belowP20 = belowP20Sum / Double(bEnd - bStart)
-            let belowDrop = p20 - belowP20
-            guard belowDrop >= 10.0 else { continue }
+            let belowDrop = brightnessDropBelow(y)
+            guard belowDrop >= minimumBarDrop else { continue }
 
             // Verify there is genuinely darker play track above this bar (rejects lower key-deck stripes below the bar)
             let aStart = max(yMin, y - trackOffHi)
@@ -901,17 +908,19 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         // This avoids hardcoding any skin-specific Y height or color while preventing key-guide false locks!
         // A broad key-deck panel can also end in a strong edge. Only a thin
         // stripe can challenge the winning band on edge strength alone.
-        func isThinBand(_ candidate: RowBandCandidate) -> Bool {
-            let threshold = candidate.bandThreshold
-            var start = candidate.y
-            var end = candidate.y
+        func bandThickness(at y: Int, threshold: Double) -> Int {
+            var start = y
+            var end = y
             while start > yMin && rowP20[start - 1] >= threshold { start -= 1 }
             while end + 1 < yMax && rowP20[end + 1] >= threshold { end += 1 }
-            return end - start + 1 <= nmsRadius
+            return end - start + 1
         }
-        let lowerThinBandYs: [Double] = distinctPeaks.compactMap { cand in
+        func isThinBand(_ candidate: RowBandCandidate) -> Bool {
+            bandThickness(at: candidate.y, threshold: candidate.bandThreshold) <= nmsRadius
+        }
+        var lowerThinBandYs: [Double] = distinctPeaks.compactMap { cand in
             let frac = Double(cand.y) / Double(h)
-            guard frac >= 0.665, cand.belowDrop >= 10.0, isThinBand(cand) else { return nil }
+            guard frac >= 0.665, isThinBand(cand) else { return nil }
             return frac
         }
 
@@ -932,7 +941,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 // ANY valid thin lower bar candidate (`belowDrop >= 10`, already verified in `rawCandidates`) must
                 // participate in the ambiguity test; when `top1` is already in the normal `>= 67%` bar zone, keep
                 // the stricter `belowDrop >= 22` threshold so faint key-deck stripes below a real bar never interfere.
-                let lowerMinDrop: Double = topIsUpperZone ? 10.0 : 22.0
+                let lowerMinDrop: Double = topIsUpperZone ? minimumBarDrop : 22.0
                 let strongLowerEdge = rival.y > top1.y && rival.belowDrop >= lowerMinDrop && isThinBand(rival)
                 guard strongLowerEdge || rival.score >= top1.score * 0.60 else { continue }
                 let upperY = min(top1.y, rival.y)
@@ -973,6 +982,24 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 botY += 1
             }
             let centerY = (Double(topY + botY) * 0.5) / Double(h)
+            // Only an upper winner can be a guide. A faint lower stripe is evidence
+            // for the three-frame veto only, never a candidate for the actual Y.
+            if centerY < 0.67 {
+                let firstRow = Int(ceil(max(0.665, centerY + 0.04) * Double(h)))
+                let gap = max(4, Int(Double(h) * 0.014))
+                for y in stride(from: firstRow, through: scanEnd, by: 1) {
+                    let p20 = rowP20[y]
+                    guard p20 >= 36, rowDarkFrac[y] <= 0.18,
+                          p20 - rowP20[y - 1] >= 12, p20 - rowP20[y - gap] >= 12 else { continue }
+                    let drop = brightnessDropBelow(y)
+                    guard drop >= minimumBarDrop * 0.5,
+                          drop < minimumBarDrop || rowMean[y] < minimumBarMean else { continue }
+                    let cutoff = RowBandCandidate.bandThreshold(p20: p20, belowDrop: drop)
+                    let thickness = bandThickness(at: y, threshold: cutoff)
+                    guard (2...nmsRadius).contains(thickness) else { continue }
+                    lowerThinBandYs.append(Double(y) / Double(h))
+                }
+            }
             return DetailedGearGeometry(left: horiz.left, right: horiz.right, judgmentLineY: centerY, lowerThinBandYs: lowerThinBandYs)
         }
         return DetailedGearGeometry(left: horiz.left, right: horiz.right, judgmentLineY: nil, lowerThinBandYs: lowerThinBandYs)

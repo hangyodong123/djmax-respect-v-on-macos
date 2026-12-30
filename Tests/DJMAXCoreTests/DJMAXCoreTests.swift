@@ -3673,18 +3673,61 @@ struct DJMAXCoreTests {
     @Test("Helper scans retry incomplete reads, refresh negative results, and detect reused isolated PIDs")
     func testHelperCacheRefresh() {
         var cache = BottleManager.SteamHelperInspectionCache()
-        let live: Set<pid_t> = [101, 102, 103]
+        let live: [pid_t] = [101, 102, 103]
         cache.recordNonWine(103)
         cache.recordIsolation(102, startedAt: 42)
-        let first = cache.skippedPIDs(live: live) { _ in 42 }
-        #expect(first == [102, 103]) // 101 had an incomplete lookup.
-        let reused = cache.skippedPIDs(live: live) { _ in 43 }
-        #expect(!reused.contains(102))
-        for _ in 0..<4 { _ = cache.skippedPIDs(live: live) { _ in 43 } }
-        #expect(cache.skippedPIDs(live: live) { _ in 43 }.isEmpty)
+        let first = cache.inspectionCandidates(live: live) { _ in 42 }
+        #expect(first == [101]) // 101 had an incomplete lookup.
+        let reused = cache.inspectionCandidates(live: live) { _ in 43 }
+        #expect(reused == [101, 102])
+        for _ in 0..<4 { _ = cache.inspectionCandidates(live: live) { _ in 43 } }
+        #expect(cache.inspectionCandidates(live: live) { _ in 43 } == live)
         cache.recordIsolation(102, startedAt: 43)
-        #expect(cache.skippedPIDs(live: live) { _ in nil }.isEmpty)
+        #expect(cache.inspectionCandidates(live: live) { _ in nil } == live)
         #expect(BottleManager.processStartTime(for: getpid()) != nil)
+    }
+
+    @Test("Steam scans preserve PID order, refresh all four groups, and forget departed processes")
+    func testSteamScanCandidates() {
+        var cache = BottleManager.SteamHelperInspectionCache()
+        let known: [pid_t] = [204, 201, 202, 203]
+        for pid in known { cache.recordNonWine(pid) }
+        cache.recordIsolation(205, startedAt: 42)
+        for index in 0..<8 {
+            let live = [206] + known + [205, 207]
+            var checked: [pid_t] = []
+            let candidates = cache.inspectionCandidates(live: live) { pid in
+                checked.append(pid)
+                return 42
+            }
+            #expect(checked == [205])
+            #expect(candidates == [206, known[index % 4], 207])
+            cache.recordNonWine(known[index % 4])
+        }
+        _ = cache.inspectionCandidates(live: []) { _ in nil }
+        let returned = cache.inspectionCandidates(live: known + [205]) { _ in 42 }
+        #expect(returned == known + [205])
+    }
+
+    @Test("Wine scans read only argv[0] while Steam silent-mode checks keep all launch arguments")
+    func testWineProcessArguments() throws {
+        let executable = "/Users/test/Engines/bin/wine64"
+        let argv0 = "C:\\Program Files\\Steam\\steam.exe"
+        let data = executable + "\0\0\0" + argv0 + "\0-silent\0steamwebhelper.exe\0IGNORED=1\0"
+        let bytes = withUnsafeBytes(of: Int32(3)) { Array($0) } + Array(data.utf8)
+        let short = try #require(BottleManager.parseProcessInfo(bytes, size: bytes.count, executableOnly: true))
+        let full = try #require(BottleManager.parseProcessInfo(bytes, size: bytes.count, executableOnly: false))
+        #expect(short.execPath == executable && full.execPath == executable)
+        #expect(short.argv0 == argv0 && full.argv0 == argv0)
+        #expect(short.fullCommandLine.isEmpty)
+        #expect(full.fullCommandLine == argv0 + " -silent steamwebhelper.exe")
+        // A shorter read reuses the same allocation. Ignore the preceding process's tail.
+        let shortSize = 4 + executable.utf8.count + 3 + argv0.utf8.count + 1
+        let shortened = try #require(BottleManager.parseProcessInfo(bytes, size: shortSize, executableOnly: false))
+        #expect(shortened.fullCommandLine == argv0)
+        for size in [0, 4, 4 + executable.utf8.count, bytes.count + 1] {
+            #expect(BottleManager.parseProcessInfo(bytes, size: size, executableOnly: true) == nil)
+        }
     }
 
     @Test("Process exit waits for an in-flight Steam check before allowing priority restoration")
@@ -3775,6 +3818,35 @@ struct DJMAXCoreTests {
                 let overlay = try #require(LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: guideFrames))
                 #expect(overlay.agreedFrames == 5)
                 #expect(overlay.judgmentLineY == nil, "bar \(bar), deck \(deck)")
+            }
+        }
+    }
+
+    @Test("A persistent low-contrast lower stripe can veto an upper guide but cannot set the judgment line")
+    func testWeakLowerStripeOnlyVetoesRepeatedConflicts() throws {
+        func detect(_ frames: [CGImage]) throws -> Double? {
+            let result = try #require(LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: frames))
+            #expect(result.agreedFrames == 5)
+            return result.judgmentLineY
+        }
+        for (bar, deck): (UInt32, UInt32) in [(50, 41), (50, 42), (48, 39), (48, 40), (47, 32)] {
+            var clean: [CGImage] = []
+            var guided: [CGImage] = []
+            var upperOnly: [CGImage] = []
+            for i in 0..<5 {
+                let gap = UInt32(22 + 2 * i)
+                let guide = UInt32(150 + 5 * i)
+                clean.append(judgmentBarFrame(bar: bar, deck: deck, guide: nil, gap: gap))
+                guided.append(judgmentBarFrame(bar: bar, deck: deck, guide: guide, gap: gap))
+                upperOnly.append(judgmentBarFrame(bar: deck, deck: deck, guide: guide, gap: gap))
+            }
+            #expect(try detect(clean) == nil)
+            #expect(try detect(guided) == nil)
+            #expect(try detect(Array(guided.prefix(3) + upperOnly.suffix(2))) == nil)
+            // A legitimate upper bar must survive a short, lower flash or a flat key deck.
+            for frames in [upperOnly, Array(guided.prefix(2) + upperOnly.suffix(3))] {
+                let y = try #require(try detect(frames))
+                #expect(abs(y * 752 - 467) <= 1)
             }
         }
     }

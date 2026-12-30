@@ -280,7 +280,7 @@ final class LauncherViewModel: ObservableObject {
         )
     }
 
-    func refreshTelemetry() {
+    func refreshTelemetry(forceEngineInspection: Bool = false) {
         hardware = HardwareDetector.detectCurrentMac()
         audioTelemetry = try? AudioOptimizer.probeDefaultOutputDevice()
         syncProfiles = SyncProfileStore.loadProfiles()
@@ -288,6 +288,10 @@ final class LauncherViewModel: ObservableObject {
         let steamExe = BottleManager.steamExecutableURL(bottleRootPath: config.bottleRootPath)
         isSteamInstalled = FileManager.default.fileExists(atPath: steamExe.path)
 
+        // Launch has already resolved the engine for this session. Avoid repeating the
+        // directory walk and possible Wine --version subprocess while the game is active.
+        // Device/display refreshes above, explicit refreshes and post-game checks still run.
+        guard forceEngineInspection || !isDJMAXAudioActive || !isEngineReady else { return }
         Task.detached {
             let status = EngineManager.inspectStatus()
             await MainActor.run {
@@ -808,7 +812,7 @@ struct ContentView: View {
             }
 
             Button {
-                vm.refreshTelemetry()
+                vm.refreshTelemetry(forceEngineInspection: true)
             } label: {
                 Label("새로고침", systemImage: "arrow.clockwise")
             }

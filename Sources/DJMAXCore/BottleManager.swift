@@ -478,8 +478,9 @@ public struct BottleManager {
     /// Headless background Steam instances stay invisible after DJMAX exits and often drop `-applaunch`
     /// IPC requests after macOS sleep/wake cycles.
     public static func hasSilentBackgroundSteam() -> Bool {
+        var scratch: [UInt8] = []
         for pid in matchingProcessIDs(matching: "steam.exe") {
-            guard let info = processInfo(for: pid) else { continue }
+            guard let info = processInfo(for: pid, scratch: &scratch, executableOnly: false) else { continue }
             let tokens = info.fullCommandLine.split(whereSeparator: { $0 == " " || $0 == "\t" })
             if tokens.contains(where: { $0.caseInsensitiveCompare("-silent") == .orderedSame }) {
                 return true
@@ -588,10 +589,6 @@ public struct BottleManager {
         !matchingProcessIDs(matching: pattern).isEmpty
     }
 
-    /// Queries matching user-space PIDs natively via Darwin `libproc` + `KERN_PROCARGS2`
-    /// without spawning `/usr/bin/pgrep` subprocesses (zero `fork`/`exec` overhead during gameplay).
-    /// When `pattern` is a Windows executable (`*.exe`) or `wineserver`, matches strictly against the
-    /// process executable / `argv[0]` basename so unrelated shell/editor commands mentioning the filename
     @inline(__always)
     private static func asciiLowerByte(_ byte: UInt8) -> UInt8 {
         (byte >= 65 && byte <= 90) ? (byte &+ 32) : byte
@@ -661,7 +658,8 @@ public struct BottleManager {
             let bytesRead = proc_listpids(UInt32(PROC_UID_ONLY), uid, &pids, Int32(capacity * pidStride))
             if bytesRead > 0 {
                 let actualCount = min(Int(bytesRead) / pidStride, capacity)
-                return Array(pids.prefix(actualCount))
+                pids.removeLast(capacity - actualCount)
+                return pids
             }
         }
         let estimatedCount = proc_listallpids(nil, 0)
@@ -671,18 +669,21 @@ public struct BottleManager {
         // Note: proc_listallpids() returns the NUMBER OF PIDs (not bytes!), unlike proc_listpids().
         let pidCount = proc_listallpids(&pids, Int32(capacity * pidStride))
         guard pidCount > 0 else { return [] }
-        return Array(pids.prefix(min(Int(pidCount), capacity)))
+        pids.removeLast(capacity - min(Int(pidCount), capacity))
+        return pids
     }
 
-    /// in arguments can never cause false-positive matches or premature Watchdog recovery.
+    /// Use libproc without spawning pgrep. Wine targets match only the executable
+    /// and argv[0], so mentions in unrelated arguments cannot trigger recovery.
     public static func matchingProcessIDs(matching pattern: String) -> [Int32] {
-        matchingProcessIDs(matching: pattern, within: listCurrentUserPIDs(), skipping: nil)
+        matchingProcessIDs(matching: pattern, within: listCurrentUserPIDs())
     }
+
+    private static let enginePrefixBytes = LauncherPaths.enginesRootURL.standardizedFileURL.path.utf8.map(asciiLowerByte)
 
     private static func matchingProcessIDs(
         matching pattern: String,
         within pids: [pid_t],
-        skipping excludedPIDs: Set<Int32>?,
         onNonWineName: ((pid_t) -> Void)? = nil
     ) -> [Int32] {
         guard !pattern.isEmpty, !pids.isEmpty else { return [] }
@@ -695,10 +696,10 @@ public struct BottleManager {
         var matches: [Int32] = []
         var nameBuffer = [CChar](repeating: 0, count: 64)
         var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        let djmaxEnginesPrefixBytes: [UInt8] = LauncherPaths.enginesRootURL.standardizedFileURL.path.utf8.map(asciiLowerByte)
+        // Allocate on the first matching host and share storage only within this scan.
+        var scratch: [UInt8] = []
         for pid in pids {
             guard pid > 0, pid != selfPID else { continue }
-            if let excludedPIDs, excludedPIDs.contains(pid) { continue }
 
             // Two-stage zero-allocation pre-filter for Wine targets:
             // Stage 1: `proc_name()` reads 16-byte `p_comm` without kernel vnode path lookup, rejecting ~99% of non-Wine PIDs.
@@ -719,12 +720,12 @@ public struct BottleManager {
                 if pathLen <= 0 { continue }
                 let matchesEngineWine = pathBuffer.withUnsafeBufferPointer { ptr -> Bool in
                     guard let base = ptr.baseAddress else { return false }
-                    return pathBufferHasPrefixAndWine(base, length: Int(pathLen), prefixBytes: djmaxEnginesPrefixBytes)
+                    return pathBufferHasPrefixAndWine(base, length: Int(pathLen), prefixBytes: enginePrefixBytes)
                 }
                 if !matchesEngineWine { continue }
             }
 
-            guard let info = processInfo(for: pid) else { continue }
+            guard let info = processInfo(for: pid, scratch: &scratch, executableOnly: isExeTarget || isWineserverTarget) else { continue }
 
             if isExeTarget {
                 let lowerArgv0 = info.argv0.lowercased()
@@ -799,26 +800,33 @@ public struct BottleManager {
         }
     }
 
-    private struct NativeProcessInfo {
+    struct NativeProcessInfo {
         let execPath: String
         let argv0: String
         let fullCommandLine: String
     }
 
     /// Reads the executable path and command line (`exec_path + argv[]`) of a user-owned process via `sysctl(KERN_PROCARGS2)`.
-    private static func processInfo(for pid: pid_t) -> NativeProcessInfo? {
+    private static func processInfo(for pid: pid_t, scratch: inout [UInt8], executableOnly: Bool) -> NativeProcessInfo? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size: Int = 0
         guard sysctl(&mib, UInt32(mib.count), nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
             return nil
         }
-        var buffer = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, UInt32(mib.count), &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+        if scratch.count < size {
+            scratch = [UInt8](repeating: 0, count: size)
+        }
+        guard sysctl(&mib, UInt32(mib.count), &scratch, &size, nil, 0) == 0 else {
             return nil
         }
 
-        // Layout: [int32 argc][exec_path\0...padding\0][argv[0]\0][argv[1]\0]...
-        let argc = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
+        return parseProcessInfo(scratch, size: size, executableOnly: executableOnly)
+    }
+
+    // Layout: [int32 argc][exec_path\0...padding\0][argv[0]\0][argv[1]\0]...
+    static func parseProcessInfo(_ buffer: [UInt8], size: Int, executableOnly: Bool) -> NativeProcessInfo? {
+        guard size > MemoryLayout<Int32>.size, size <= buffer.count else { return nil }
+        let argc = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
         guard argc > 0 else { return nil }
 
         var idx = MemoryLayout<Int32>.size
@@ -828,9 +836,20 @@ public struct BottleManager {
         // Skip trailing NUL padding between exec_path and argv[0]
         while idx < size && buffer[idx] == 0 { idx += 1 }
 
-        var parts: [String] = []
+        // Recurring Wine checks need no other arguments. Avoid decoding and joining
+        // a Chromium helper's full command line on every inspection.
+        guard idx < size else { return nil }
+        let firstArgument = idx
+        while idx < size && buffer[idx] != 0 { idx += 1 }
+        let argv0 = String(decoding: buffer[firstArgument..<idx], as: UTF8.self)
+        if executableOnly {
+            return NativeProcessInfo(execPath: execPath, argv0: argv0, fullCommandLine: "")
+        }
+
+        var parts = [argv0]
         parts.reserveCapacity(Int(min(argc, 16)))
-        var parsedArgs: Int32 = 0
+        idx += 1
+        var parsedArgs: Int32 = 1
         while idx < size && parsedArgs < argc {
             let start = idx
             while idx < size && buffer[idx] != 0 { idx += 1 }
@@ -840,7 +859,6 @@ public struct BottleManager {
             idx += 1
             parsedArgs += 1
         }
-        guard let argv0 = parts.first else { return nil }
         return NativeProcessInfo(execPath: execPath, argv0: argv0, fullCommandLine: parts.joined(separator: " "))
     }
 
@@ -906,13 +924,26 @@ public struct BottleManager {
             nonWine.remove(pid)
         }
 
-        mutating func skippedPIDs(live: Set<pid_t>, startedAt: (pid_t) -> UInt64?) -> Set<pid_t> {
-            // Recheck one quarter of known non-Wine names per tick. A reused PID
-            // cannot be skipped forever, and unknown names are never cached.
-            nonWine = nonWine.filter { live.contains($0) && $0 % 4 != refreshGroup }
+        mutating func inspectionCandidates(live: [pid_t], startedAt: (pid_t) -> UInt64?) -> [pid_t] {
+            // Keep the same four rotating refresh groups. Partition the live snapshot
+            // once instead of building sets for all PIDs and their union every tick.
+            var retained = Set<pid_t>(minimumCapacity: nonWine.count)
+            var verified: [pid_t: UInt64] = [:]
+            var candidates: [pid_t] = []
+            candidates.reserveCapacity(live.count)
+            for pid in live {
+                if pid % 4 != refreshGroup && nonWine.contains(pid) {
+                    retained.insert(pid)
+                } else if let start = isolated[pid], startedAt(pid) == start {
+                    verified[pid] = start
+                } else {
+                    candidates.append(pid)
+                }
+            }
+            nonWine = retained
+            isolated = verified
             refreshGroup = (refreshGroup + 1) % 4
-            isolated = isolated.filter { live.contains($0.key) && startedAt($0.key) == $0.value }
-            return nonWine.union(isolated.keys)
+            return candidates
         }
     }
 
@@ -933,11 +964,10 @@ public struct BottleManager {
             lock.lock()
             defer { lock.unlock() }
             let livePIDs = BottleManager.listCurrentUserPIDs()
-            let skipped = cache.skippedPIDs(live: Set(livePIDs), startedAt: BottleManager.processStartTime(for:))
+            let candidates = cache.inspectionCandidates(live: livePIDs, startedAt: BottleManager.processStartTime(for:))
             let newlyMatched = BottleManager.matchingProcessIDs(
                 matching: "steamwebhelper.exe",
-                within: livePIDs,
-                skipping: skipped,
+                within: candidates,
                 onNonWineName: { self.cache.recordNonWine($0) }
             )
             var newlyIsolated: [Int32] = []
@@ -954,7 +984,7 @@ public struct BottleManager {
     }
 
     private static func matchesCurrentProcess(_ pid: pid_t, startedAt start: UInt64, pattern: String) -> Bool {
-        matchingProcessIDs(matching: pattern, within: [pid], skipping: nil).contains(pid)
+        matchingProcessIDs(matching: pattern, within: [pid]).contains(pid)
             && processStartTime(for: pid) == start
     }
 

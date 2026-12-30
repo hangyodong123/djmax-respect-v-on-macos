@@ -194,6 +194,94 @@ public struct PooledTimingSummary: Sendable, Equatable {
     }
 }
 
+/// Tunable capture-quality thresholds used to separate normal active gameplay from degraded capture FPS
+/// or sustained mid-song frame stalls without falsely invalidating isolated single-frame hiccups.
+public enum SyncCaptureQualityThresholds {
+    public static let lowCaptureFPS: Double = 45.0
+    public static let longFrameGapMs: Double = 25.0
+    public static let severeStallGapMs: Double = 500.0
+    public static let repeatedStallCount = 2
+    public static let severeP99FrameGapMs: Double = 35.0
+    public static let severeLongGapRatio: Double = 0.05
+    public static let minActivePlayGapSamples: Int = 120
+    public static let minActivePlayFPSSamples: Int = 30
+}
+
+/// Shared by the estimator, the report card and the round history. A valid
+/// baseline alone does not make a new measurement suitable for pooling.
+public enum SyncCaptureQualityIssue: Sendable, Equatable {
+    case insufficientSamples, lowFPS, highSpeed, sustainedGaps, repeatedStalls
+
+    public var explanation: String {
+        switch self {
+        case .insufficientSamples: return "실제 플레이 구간의 캡처 표본이 부족합니다."
+        case .lowFPS: return "플레이 중 평균 캡처 속도가 낮았습니다."
+        case .highSpeed: return "노트 배속에 비해 캡처 속도가 낮았습니다."
+        case .sustainedGaps: return "플레이 중 캡처 프레임 간격이 반복해서 길어졌습니다."
+        case .repeatedStalls: return "키 입력이 이어지는 동안 화면 캡처가 여러 차례 멈췄습니다."
+        }
+    }
+}
+
+/// Active-gameplay-only capture frame-interval telemetry aggregated in O(1) memory during live measurement.
+/// Excludes pre-song menus, pause screens, result screens, unfocused windows, and idle static intervals.
+public struct SyncCaptureGapStats: Sendable, Equatable {
+    /// Count of consecutive active-play frame intervals strictly below `severeStallGapMs` (500ms).
+    public let activePlayFrameIntervals: Int
+    /// Average capture FPS computed strictly across active-play intervals (`nil` when fewer than `minActivePlayFPSSamples`).
+    public let activePlayAverageFPS: Double?
+    /// Maximum frame-to-frame interval (ms) below `severeStallGapMs` during active gameplay.
+    public let activePlayMaxFrameGapMs: Double
+    /// 99th-percentile frame-to-frame interval (ms) below `severeStallGapMs` during active gameplay.
+    public let activePlayP99FrameGapMs: Double
+    /// Number of active-play intervals in `[longFrameGapMs, severeStallGapMs)` (`25ms ..< 500ms`).
+    public let activePlayLongGapCount: Int
+    /// Number of gaps of 500ms or more with continued key activity during play.
+    public let activePlaySevereStallCount: Int
+    /// Maximum severe mid-song stall (ms) observed during active gameplay (`0` if none).
+    public let activePlayMaxSevereStallMs: Double
+
+    public var activePlayLongGapRatio: Double {
+        activePlayFrameIntervals > 0
+            ? Double(activePlayLongGapCount) / Double(activePlayFrameIntervals)
+            : 0.0
+    }
+
+    public var hasSufficientGapSamples: Bool {
+        activePlayFrameIntervals >= SyncCaptureQualityThresholds.minActivePlayGapSamples
+    }
+
+    public var hasRepeatedStalls: Bool {
+        hasSufficientGapSamples && activePlaySevereStallCount >= SyncCaptureQualityThresholds.repeatedStallCount
+    }
+
+    /// True only when sustained active-play frame drops are observed across sufficient samples
+    /// (isolated single hiccups below threshold do NOT trigger this).
+    public var isSustainedFrameDropWarning: Bool {
+        guard hasSufficientGapSamples else { return false }
+        return hasRepeatedStalls || activePlayP99FrameGapMs >= SyncCaptureQualityThresholds.severeP99FrameGapMs
+            || activePlayLongGapRatio >= SyncCaptureQualityThresholds.severeLongGapRatio
+    }
+
+    public init(
+        activePlayFrameIntervals: Int,
+        activePlayAverageFPS: Double?,
+        activePlayMaxFrameGapMs: Double,
+        activePlayP99FrameGapMs: Double,
+        activePlayLongGapCount: Int,
+        activePlaySevereStallCount: Int = 0,
+        activePlayMaxSevereStallMs: Double = 0.0
+    ) {
+        self.activePlayFrameIntervals = activePlayFrameIntervals
+        self.activePlayAverageFPS = activePlayAverageFPS
+        self.activePlayMaxFrameGapMs = activePlayMaxFrameGapMs
+        self.activePlayP99FrameGapMs = activePlayP99FrameGapMs
+        self.activePlayLongGapCount = activePlayLongGapCount
+        self.activePlaySevereStallCount = activePlaySevereStallCount
+        self.activePlayMaxSevereStallMs = activePlayMaxSevereStallMs
+    }
+}
+
 public struct SyncAnalysisReport: Sendable, Equatable {
     public let sessionMode: SyncSessionMode
     public let judgmentWindow: SyncJudgmentWindow
@@ -281,13 +369,27 @@ public struct SyncAnalysisReport: Sendable, Equatable {
     public let isBaselineEnvMismatchWarning: Bool
     /// True when observed capture FPS is marginal for the measured note scroll speed (`< 4.8` expected observations/note).
     public let isHighSpeedLowFPSWarning: Bool
-    /// Average screen-capture FPS observed during the session (when provided by `LiveSyncCalibrator`).
+    /// Sustained irregular capture intervals or repeated stalls during active play.
+    public let isSustainedCaptureDropWarning: Bool
+    public let captureQualityIssue: SyncCaptureQualityIssue?
+    /// Whole-session rate, including menus, for diagnostics only.
+    public let sessionAverageFPS: Double?
+    /// Gameplay FPS when active telemetry is supplied.
     public let captureAverageFPS: Double?
+    /// Active-gameplay-only capture frame-gap statistics when collected by `LiveSyncCalibrator`.
+    public let captureGapStats: SyncCaptureGapStats?
     /// Number of matched hits falling outside the `-50ms ... +50ms` histogram window.
     public let outOfRangeHistogramCount: Int
     /// Single source of truth for whether a Step 1 `B₀` calibration is tight and reliable enough to auto-save
     /// (`ciHalfWidthMs <= 3.0`, both FAST & SLOW `>= 8`, genuine boundary-straddling interior hits, no silent/severe failures).
     public let isBaselineCalibrationReliable: Bool
+
+    public var isEligibleForAutoCenter: Bool {
+        sessionMode == .autoCenter && hasCalibratedZeroBias && captureQualityIssue == nil
+            && matchedNotes >= 80 && robustJitterMs <= 30
+            && silentLaneIndices.isEmpty && blindLaneIndices.isEmpty
+            && !isSevereDetectionFailure && !isSevereMatchFailure && !isPeriodicAmbiguityWarning
+    }
 
     public let confidence: SyncConfidenceLevel
     public let diagnosisText: String
@@ -840,6 +942,7 @@ public enum SyncEstimator {
         matchWindowMs: Double = 135.0,
         chatterThresholdMs: Double = 25.0,
         captureAverageFPS: Double? = nil,
+        captureGapStats: SyncCaptureGapStats? = nil,
         baselineCIHalfWidthMs: Double? = nil,
         baselineWasManualLock: Bool = false,
         baselineIsUnverifiedLegacy: Bool = false,
@@ -1476,9 +1579,33 @@ public enum SyncEstimator {
             let speeds = sortedArrivals.map(\.scrollSpeedPxPerSec).sorted()
             return percentile(speeds, 0.5)
         }()
+        // Use active-gameplay FPS when `captureGapStats` is provided so menu/song-select pauses never falsely
+        // degrade FPS checks; fall back to `captureAverageFPS` only when no gap stats were supplied (e.g. unit tests).
+        let effectiveQualityFPS: Double? = {
+            if let gapStats = captureGapStats {
+                return gapStats.activePlayAverageFPS
+            }
+            return captureAverageFPS
+        }()
+        let isLowCaptureFPS = (effectiveQualityFPS ?? 60.0) < SyncCaptureQualityThresholds.lowCaptureFPS
+        let isSustainedCaptureDropWarning = captureGapStats?.isSustainedFrameDropWarning ?? false
         let isHighSpeedLowFPSWarning: Bool = {
-            guard let fps = captureAverageFPS, fps > 1.0, medianScrollSpeed > 2400.0 else { return false }
+            guard let fps = effectiveQualityFPS, fps > 1.0, medianScrollSpeed > 2400.0 else { return false }
             return (fps * 270.0 / medianScrollSpeed) < 4.8
+        }()
+
+        let captureIssue: SyncCaptureQualityIssue? = {
+            if let stats = captureGapStats {
+                guard stats.activePlayFrameIntervals >= SyncCaptureQualityThresholds.minActivePlayFPSSamples,
+                      let fps = stats.activePlayAverageFPS, fps.isFinite, fps > 0 else {
+                    return .insufficientSamples
+                }
+                if stats.hasRepeatedStalls { return .repeatedStalls }
+            }
+            if isLowCaptureFPS { return .lowFPS }
+            if isHighSpeedLowFPSWarning { return .highSpeed }
+            if isSustainedCaptureDropWarning { return .sustainedGaps }
+            return nil
         }()
 
         guard !hits.isEmpty else {
@@ -1529,7 +1656,11 @@ public enum SyncEstimator {
                 isBaselineUnverifiedWarning: false,
                 isBaselineEnvMismatchWarning: false,
                 isHighSpeedLowFPSWarning: isHighSpeedLowFPSWarning,
-                captureAverageFPS: captureAverageFPS,
+                isSustainedCaptureDropWarning: isSustainedCaptureDropWarning,
+                captureQualityIssue: captureIssue,
+                sessionAverageFPS: captureAverageFPS,
+                captureAverageFPS: effectiveQualityFPS,
+                captureGapStats: captureGapStats,
                 outOfRangeHistogramCount: 0,
                 isBaselineCalibrationReliable: false,
                 confidence: .low,
@@ -1688,17 +1819,18 @@ public enum SyncEstimator {
         let hasTwoSidedCalibration = (matchedFastHits >= 8 && matchedSlowHits >= 8)
         let interiorBoundaryHits = alignedErrors.filter { abs($0) <= win + 8.0 }.count
         let mlCI = mlResult?.ciHalfWidthMs ?? 99.0
+        let hasCaptureQualityDegradation = captureIssue != nil
         let isBaselineCalibrationReliable = (mode == .calibrateBaseline)
             && biasLocked
             && silentLanes.isEmpty
             && blindLanes.isEmpty
             && !isSevereDetectionFailure
             && !isSevereMatchFailure
+            && !hasCaptureQualityDegradation
             && hasTwoSidedCalibration
             && mlCI <= 3.0
             && interiorBoundaryHits >= 6
 
-        let isLowCaptureFPS = (captureAverageFPS ?? 60.0) < 45.0
         // Fail-closed: any stored Step-2 B₀ lacking a verified CI (`baselineCIHalfWidthMs == nil`) or marked manual/legacy
         // is treated as unverified so pre-upgrade / unverified baselines can NEVER report `.high` confidence!
         let isUnverifiedStoredBaseline = (!biasLocked && fallbackZeroBiasAtTimingZeroMs != nil)
@@ -1716,7 +1848,7 @@ public enum SyncEstimator {
             }
             if mode == .calibrateBaseline {
                 if isBaselineCalibrationReliable {
-                    return (effectiveLowDetectionWarning || isLowMatchRateWarning || isLowCaptureFPS || isHighSpeedLowFPSWarning) ? .medium : .high
+                    return (effectiveLowDetectionWarning || isLowMatchRateWarning) ? .medium : .high
                 } else if biasLocked && labeledHits.count >= 6 && mlCI <= 6.0 {
                     return .medium
                 }
@@ -1728,8 +1860,7 @@ public enum SyncEstimator {
             let hasAdvisoryDegrade = effectiveLowDetectionWarning
                 || isLowMatchRateWarning
                 || isChatterSensitiveWarning
-                || isLowCaptureFPS
-                || isHighSpeedLowFPSWarning
+                || hasCaptureQualityDegradation
                 || hasWideStoredBaseline
             if hits.count >= 120 && robustJitter <= 22.0 && hasStrongZeroBias {
                 return hasAdvisoryDegrade ? .medium : .high
@@ -1758,6 +1889,10 @@ public enum SyncEstimator {
                     hits.count, matchRatio * 100.0, arrivalMatchRatio * 100.0, worstRatioPct
                 )
             }
+            if let issue = captureIssue {
+                let action = mode == .calibrateBaseline ? "기준 눈금 자동 저장을 보류했습니다." : "이번 라운드는 통합 영점에서 제외됩니다."
+                return issue.explanation + " " + action + " 안정된 상태에서 다시 측정해 주세요."
+            }
             if mode == .calibrateBaseline {
                 if isBaselineCalibrationReliable, let ml = mlResult {
                     return String(
@@ -1766,6 +1901,9 @@ public enum SyncEstimator {
                     )
                 }
                 if hasTwoSidedCalibration, let ml = mlResult {
+                    if interiorBoundaryHits < 6 {
+                        return "판정 경계 근처 노트가 부족해 자동 저장을 보류했습니다. MAX 100%와 FAST/SLOW가 섞이도록 다시 쳐 주세요."
+                    }
                     return String(
                         format: "양쪽 표본은 모였지만 경계 오차 범위(±%.1fms)가 넓어 자동 저장을 보류했습니다. 너무 극단적으로 빠르거나 늦지 않게, MAX 100%%와 FAST/SLOW 경계(±%.0fms 부근)를 걸쳐 치면 ±3ms 이내로 정밀하게 고정됩니다.",
                         ml.ciHalfWidthMs, win
@@ -1848,7 +1986,11 @@ public enum SyncEstimator {
             isBaselineUnverifiedWarning: isBaselineUnverifiedWarning,
             isBaselineEnvMismatchWarning: isBaselineEnvMismatchWarning,
             isHighSpeedLowFPSWarning: isHighSpeedLowFPSWarning,
-            captureAverageFPS: captureAverageFPS,
+            isSustainedCaptureDropWarning: isSustainedCaptureDropWarning,
+            captureQualityIssue: captureIssue,
+            sessionAverageFPS: captureAverageFPS,
+            captureAverageFPS: effectiveQualityFPS,
+            captureGapStats: captureGapStats,
             outOfRangeHistogramCount: outOfRangeCount,
             isBaselineCalibrationReliable: isBaselineCalibrationReliable,
             confidence: confidence,

@@ -1067,7 +1067,8 @@ struct DJMAXCoreTests {
             displayName: "BenQ EX2710S",
             displayRefreshHz: 165,
             measuredAudioLatencyMs: 4.0,
-            judgmentTiming: 22
+            judgmentTiming: 22,
+            isBaselineVerified: true
         )
         let bufferChanged = SyncProfileStore.resolveRecommendation(
             profiles: [baseProfile],
@@ -2363,7 +2364,8 @@ struct DJMAXCoreTests {
             displayName: "BenQ",
             displayRefreshHz: 165,
             measuredAudioLatencyMs: 19.2917,
-            judgmentTiming: 22
+            judgmentTiming: 22,
+            isBaselineVerified: true
         )
         let recForced = SyncProfileStore.resolveRecommendation(
             profiles: [v2At64],
@@ -3074,6 +3076,704 @@ struct DJMAXCoreTests {
             let rightPx = g.right * Double(gw)
             #expect(abs(leftPx - 207.0) <= 6.0)
             #expect(abs(rightPx - 436.0) <= 6.0)
+        }
+    }
+
+    @Test("Round 5 hardening: judgment-line confirmation state, profile trust true>nil>false, X/Y consensus & key-guide guard, active-play FPS/gap B0 protection, and single-flight OCR warmup")
+    func testRound5HardeningSuite() async {
+        // 1. GearLayoutConfig.hasConfirmedJudgmentLine compatibility & DFKL bypass prevention
+        let freshDefault = GearLayoutConfig()
+        #expect(freshDefault.hasConfirmedJudgmentLine == false)
+        #expect(freshDefault.hasBeenConfigured == false)
+
+        // Legacy file with ONLY DFKL key preset (`isConfigured = true`, no B₀ / no calibratedJudgmentLineY) must require Y confirmation!
+        let legacyKeyPresetOnly = GearLayoutConfig(
+            gearLeft: 0.366,
+            gearRight: 0.634,
+            judgmentLineY: 0.725,
+            isConfigured: true,
+            isJudgmentLineConfirmed: nil
+        )
+        #expect(legacyKeyPresetOnly.hasConfirmedJudgmentLine == false)
+        #expect(legacyKeyPresetOnly.hasBeenConfigured == false)
+
+        // Existing calibrated user file (`B₀` + `calibratedJudgmentLineY` present, `isJudgmentLineConfirmed == nil`) stays confirmed!
+        let existingUserLayout = GearLayoutConfig(
+            gearLeft: 0.366,
+            gearRight: 0.634,
+            judgmentLineY: 0.702,
+            calibratedCaptureZeroBiasMs: 2.037,
+            calibratedJudgmentLineY: 0.702,
+            isConfigured: true,
+            isJudgmentLineConfirmed: nil
+        )
+        #expect(existingUserLayout.hasConfirmedJudgmentLine == true)
+        #expect(existingUserLayout.hasBeenConfigured == true)
+
+        // Explicit `isJudgmentLineConfirmed == false` blocks even if gear X edges moved
+        let unconfirmedAfterAutoDetect = GearLayoutConfig(
+            gearLeft: 0.366,
+            gearRight: 0.634,
+            judgmentLineY: 0.725,
+            isConfigured: nil,
+            isJudgmentLineConfirmed: false
+        )
+        #expect(unconfirmedAfterAutoDetect.hasConfirmedJudgmentLine == false)
+        #expect(unconfirmedAfterAutoDetect.hasBeenConfigured == false)
+
+        // Explicit `isJudgmentLineConfirmed == true` confirms
+        let confirmedExplicit = GearLayoutConfig(
+            gearLeft: 0.366,
+            gearRight: 0.634,
+            judgmentLineY: 0.702,
+            isConfigured: true,
+            isJudgmentLineConfirmed: true
+        )
+        #expect(confirmedExplicit.hasConfirmedJudgmentLine == true)
+        #expect(confirmedExplicit.hasBeenConfigured == true)
+
+        // 2. Profile trust priority (`true > nil > false`) on BOTH same-device buffer change and cross-device conversion
+        let manualNilProfile = DeviceSyncProfile(
+            audioDeviceName: "외장 헤드폰",
+            audioDeviceUID: "HP-UID-1",
+            audioBackend: AudioBackendMode.macCoreASIO.rawValue,
+            latencyModelVersion: 2,
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165,
+            measuredAudioLatencyMs: 5.4,
+            judgmentTiming: 18,
+            isBaselineVerified: nil
+        )
+        // Same device + same buffer: preserves user's saved +18 directly (`.exactSaved`)
+        let sameBufRec = SyncProfileStore.resolveRecommendation(
+            profiles: [manualNilProfile],
+            audioDeviceName: "외장 헤드폰",
+            audioDeviceUID: "HP-UID-1",
+            audioBackend: .macCoreASIO,
+            currentAudioLatencyMs: 5.4,
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165
+        )
+        if case .exactSaved(let saved) = sameBufRec {
+            #expect(saved.judgmentTiming == 18)
+        } else {
+            Issue.record("Expected exactSaved for same device & same buffer")
+        }
+
+        // Same device + buffer change (5.4ms -> 8.4ms) from `nil` profile: converts to +15 AND marks temporary (`displayMatched == false`)!
+        let sameDevNilBufChange = SyncProfileStore.resolveRecommendation(
+            profiles: [manualNilProfile],
+            audioDeviceName: "외장 헤드폰",
+            audioDeviceUID: "HP-UID-1",
+            audioBackend: .macCoreASIO,
+            currentAudioLatencyMs: 8.4,
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165
+        )
+        if case .convertedFromReference(let timing, _, _, _, let matched) = sameDevNilBufChange {
+            #expect(timing == 15)
+            #expect(matched == false)
+        } else {
+            Issue.record("Expected convertedFromReference(displayMatched: false) for nil-profile buffer change")
+        }
+
+        // Cross-device conversion strictly prefers `true` > `nil` > `false` on the same display/Hz/backend
+        let olderVerified = DeviceSyncProfile(
+            audioDeviceName: "Verified DAC",
+            audioDeviceUID: "DAC-VER",
+            audioBackend: AudioBackendMode.macCoreASIO.rawValue,
+            latencyModelVersion: 2,
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165,
+            measuredAudioLatencyMs: 5.4,
+            judgmentTiming: 20,
+            isBaselineVerified: true,
+            updatedAt: Date(timeIntervalSince1970: 1_000)
+        )
+        let newerNil = DeviceSyncProfile(
+            audioDeviceName: "Manual HP",
+            audioDeviceUID: "HP-NIL",
+            audioBackend: AudioBackendMode.macCoreASIO.rawValue,
+            latencyModelVersion: 2,
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165,
+            measuredAudioLatencyMs: 5.4,
+            judgmentTiming: 12,
+            isBaselineVerified: nil,
+            updatedAt: Date(timeIntervalSince1970: 2_000)
+        )
+        let newestFalse = DeviceSyncProfile(
+            audioDeviceName: "Unverified HP",
+            audioDeviceUID: "HP-FALSE",
+            audioBackend: AudioBackendMode.macCoreASIO.rawValue,
+            latencyModelVersion: 2,
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165,
+            measuredAudioLatencyMs: 5.4,
+            judgmentTiming: 5,
+            isBaselineVerified: false,
+            updatedAt: Date(timeIntervalSince1970: 3_000)
+        )
+        let crossWithVerified = SyncProfileStore.resolveRecommendation(
+            profiles: [newestFalse, newerNil, olderVerified],
+            audioDeviceName: "New IEM",
+            audioDeviceUID: "IEM-NEW",
+            audioBackend: .macCoreASIO,
+            currentAudioLatencyMs: 8.4,
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165
+        )
+        if case .convertedFromReference(let timing, let ref, _, _, let matched) = crossWithVerified {
+            #expect(ref.audioDeviceUID == "DAC-VER")
+            #expect(timing == 17)
+            #expect(matched == true)
+        } else {
+            Issue.record("Expected explicit verified (`true`) reference to beat newer `nil` and `false`")
+        }
+
+        // Without `true`, `nil` beats `false` AND marks temporary (`displayMatched == false`)
+        let crossNilVsFalse = SyncProfileStore.resolveRecommendation(
+            profiles: [newestFalse, newerNil],
+            audioDeviceName: "New IEM",
+            audioDeviceUID: "IEM-NEW",
+            audioBackend: .macCoreASIO,
+            currentAudioLatencyMs: 8.4,
+            displayName: "BenQ EX2710S",
+            displayRefreshHz: 165
+        )
+        if case .convertedFromReference(let timing, let ref, _, _, let matched) = crossNilVsFalse {
+            #expect(ref.audioDeviceUID == "HP-NIL")
+            #expect(timing == 9)
+            #expect(matched == false)
+        } else {
+            Issue.record("Expected `nil` reference to beat `false` while marking temporary")
+        }
+
+        // 3. Judgment-line competing-band guard & 5-frame X/Y consensus separation (1280x752 gear)
+        func makeSyntheticGearFrame(hasGuideAt621: Bool, hasBarAt702: Bool) -> CGImage {
+            let gw = 1280
+            let gh = 752
+            var px = [UInt8](repeating: 45, count: gw * gh * 4)
+            let xL = 468 // ~36.6%
+            let xR = 812 // ~63.4%
+            let barY = 528 // ~70.2%
+            let guideY = 467 // ~62.1%
+            for y in 0..<gh {
+                for x in 0..<gw {
+                    let off = (y * gw + x) * 4
+                    px[off + 3] = 255
+                    if (x >= xL - 10 && x <= xL - 2) || (x >= xR + 2 && x <= xR + 10) {
+                        px[off] = 150; px[off + 1] = 150; px[off + 2] = 150
+                    } else if x >= xL && x <= xR {
+                        if y < barY + 4 {
+                            // Dark play track
+                            px[off] = 4; px[off + 1] = 4; px[off + 2] = 4
+                        } else {
+                            // Key deck below judgment bar
+                            px[off] = 36; px[off + 1] = 36; px[off + 2] = 38
+                        }
+                        if hasBarAt702 && abs(y - barY) <= 4 {
+                            px[off] = 40; px[off + 1] = 215; px[off + 2] = 240
+                        }
+                        if hasGuideAt621 && abs(y - guideY) <= 6 {
+                            px[off] = 205; px[off + 1] = 205; px[off + 2] = 210
+                        }
+                    }
+                }
+            }
+            return px.withUnsafeMutableBytes { raw in
+                let ctx = CGContext(
+                    data: raw.baseAddress,
+                    width: gw,
+                    height: gh,
+                    bitsPerComponent: 8,
+                    bytesPerRow: gw * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+                )!
+                return ctx.makeImage()!
+            }
+        }
+
+        let normalFrame = makeSyntheticGearFrame(hasGuideAt621: false, hasBarAt702: true)
+        let guideAndBarFrame = makeSyntheticGearFrame(hasGuideAt621: true, hasBarAt702: true)
+        let guideOnlyFrame = makeSyntheticGearFrame(hasGuideAt621: true, hasBarAt702: false)
+        let blankBarFrame = makeSyntheticGearFrame(hasGuideAt621: false, hasBarAt702: false)
+
+        // 3a. 5 normal frames -> detects 70.2% with 5/5 X and 5/5 Y consensus
+        let cNormal5 = LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: Array(repeating: normalFrame, count: 5))
+        #expect(cNormal5 != nil)
+        #expect(cNormal5?.agreedFrames == 5)
+        #expect(cNormal5?.judgmentLineAgreedFrames == 5)
+        if let jy = cNormal5?.judgmentLineY {
+            #expect(abs(jy - 0.702) <= 0.01)
+        } else {
+            Issue.record("Expected 70.2% judgment line on 5 clean frames")
+        }
+
+        // 3b. 5 frames where BOTH 62.1% key guide and 70.2% bar are visible -> rejects 62.1% (returns nil Y)
+        let cGuideBar5 = LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: Array(repeating: guideAndBarFrame, count: 5))
+        #expect(cGuideBar5 != nil)
+        #expect(cGuideBar5?.agreedFrames == 5)
+        #expect(cGuideBar5?.judgmentLineY == nil)
+
+        // 3c. 1 guide-only + 4 blank -> Y agreement 1 < 3 -> nil (never locks 62.1%)
+        let cGuide1 = LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: [guideOnlyFrame, blankBarFrame, blankBarFrame, blankBarFrame, blankBarFrame])
+        #expect(cGuide1 != nil)
+        #expect(cGuide1?.judgmentLineY == nil)
+
+        // 3d. 2 guide-only + 2 normal + 1 blank -> 2:2 tie and < 3 -> nil (never tie-breaks to 62.1%)
+        let cTie = LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: [guideOnlyFrame, guideOnlyFrame, normalFrame, normalFrame, blankBarFrame])
+        #expect(cTie != nil)
+        #expect(cTie?.judgmentLineY == nil)
+
+        // 3e. 2 guide-only + 3 normal -> 3/5 beats 2 -> picks 70.2%
+        let cMajority3 = LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: [guideOnlyFrame, guideOnlyFrame, normalFrame, normalFrame, normalFrame])
+        #expect(cMajority3 != nil)
+        #expect(cMajority3?.judgmentLineAgreedFrames == 3)
+        if let jy = cMajority3?.judgmentLineY {
+            #expect(abs(jy - 0.702) <= 0.01)
+        } else {
+            Issue.record("Expected 70.2% when 3 of 5 frames cleanly agree")
+        }
+
+        // 4. Active-play FPS & Capture Gap Stats protection for Step 1 B₀ auto-save
+        var b0Arrivals: [NoteArrivalEvent] = []
+        var b0Keys: [LaneKeyPressEvent] = []
+        var b0Labels: [GameJudgmentLabelEvent] = []
+        let trueB0 = 15.0
+        for i in 0..<200 {
+            let lane = i % 4
+            let tArr = 2.0 + Double(i) * 0.25
+            // Alternate near-boundary FAST (-48..-38ms) and SLOW (+38..+48ms) hits
+            let trueErrMs: Double = (i % 2 == 0)
+                ? (-48.0 + Double(i % 11))
+                : (38.0 + Double(i % 11))
+            let rawErrMs = trueErrMs - trueB0
+            let tPress = tArr + rawErrMs / 1000.0
+            b0Arrivals.append(NoteArrivalEvent(lane: lane, arrivalTimeSec: tArr, scrollSpeedPxPerSec: 4800.0, observations: 6, fitResidualPx: 0.4))
+            b0Keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tPress, isDown: true, keyCode: UInt16(lane)))
+            b0Keys.append(LaneKeyPressEvent(lane: lane, timestampSec: tPress + 0.04, isDown: false, keyCode: UInt16(lane)))
+            if trueErrMs < -41.7 && i % 4 == 0 {
+                b0Labels.append(GameJudgmentLabelEvent(timestampSec: tPress + 0.035, isFast: true, isRisingEdge: true))
+            } else if trueErrMs > 41.7 && i % 4 == 1 {
+                b0Labels.append(GameJudgmentLabelEvent(timestampSec: tPress + 0.035, isFast: false, isRisingEdge: true))
+            }
+        }
+
+        // 4a. High-speed 4800px/s at 60fps -> isHighSpeedLowFPSWarning == true AND blocks B₀ auto-save!
+        let rLowFPS = SyncEstimator.analyze(
+            arrivals: b0Arrivals,
+            keyEvents: b0Keys,
+            gameLabels: b0Labels,
+            mode: .calibrateBaseline,
+            currentInGameTiming: 0,
+            expectedLaneCount: 4,
+            captureAverageFPS: 60.0
+        )
+        #expect(rLowFPS.isHighSpeedLowFPSWarning == true)
+        #expect(rLowFPS.isBaselineCalibrationReliable == false)
+
+        // 4b. Whole-session idle avgFPS = 38fps (song-select pause) BUT active-play FPS = 119.5fps with 1 isolated 40ms hiccup -> stays reliable!
+        let cleanActiveGaps = SyncCaptureGapStats(
+            activePlayFrameIntervals: 2400,
+            activePlayAverageFPS: 119.5,
+            activePlayMaxFrameGapMs: 40.0,
+            activePlayP99FrameGapMs: 9.5,
+            activePlayLongGapCount: 1,
+            activePlaySevereStallCount: 0,
+            activePlayMaxSevereStallMs: 0
+        )
+        let rCleanActive = SyncEstimator.analyze(
+            arrivals: b0Arrivals,
+            keyEvents: b0Keys,
+            gameLabels: b0Labels,
+            mode: .calibrateBaseline,
+            currentInGameTiming: 0,
+            expectedLaneCount: 4,
+            captureAverageFPS: 38.0,
+            captureGapStats: cleanActiveGaps
+        )
+        #expect(rCleanActive.isHighSpeedLowFPSWarning == false)
+        #expect(rCleanActive.isSustainedCaptureDropWarning == false)
+        #expect(rCleanActive.isBaselineCalibrationReliable == true)
+
+        // 4c. Sustained active-play drops (p99 42ms over 300 intervals) -> blocks B₀ auto-save!
+        let badActiveGaps = SyncCaptureGapStats(
+            activePlayFrameIntervals: 300,
+            activePlayAverageFPS: 115.0,
+            activePlayMaxFrameGapMs: 85.0,
+            activePlayP99FrameGapMs: 42.0,
+            activePlayLongGapCount: 18,
+            activePlaySevereStallCount: 2,
+            activePlayMaxSevereStallMs: 780.0
+        )
+        let rSustainedDrop = SyncEstimator.analyze(
+            arrivals: b0Arrivals,
+            keyEvents: b0Keys,
+            gameLabels: b0Labels,
+            mode: .calibrateBaseline,
+            currentInGameTiming: 0,
+            expectedLaneCount: 4,
+            captureAverageFPS: 115.0,
+            captureGapStats: badActiveGaps
+        )
+        #expect(rSustainedDrop.isSustainedCaptureDropWarning == true)
+        #expect(rSustainedDrop.captureGapStats?.activePlaySevereStallCount == 2)
+        #expect(rSustainedDrop.isBaselineCalibrationReliable == false)
+
+        // 4d. Below minimum sample count (50 < 120) -> does NOT trigger sustained drop block
+        let shortActiveGaps = SyncCaptureGapStats(
+            activePlayFrameIntervals: 50,
+            activePlayAverageFPS: 118.0,
+            activePlayMaxFrameGapMs: 45.0,
+            activePlayP99FrameGapMs: 42.0,
+            activePlayLongGapCount: 5
+        )
+        #expect(shortActiveGaps.hasSufficientGapSamples == false)
+        #expect(shortActiveGaps.isSustainedFrameDropWarning == false)
+
+        // 5. Single-flight Vision OCR warmup: timeout + retry dedup, user cancel, hard-cancel non-overlap, process-wide sharing
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var count = 0
+            func inc() -> Int { lock.withLock { count += 1; return count } }
+            func value() -> Int { lock.withLock { count } }
+        }
+
+        let coord = VisionOCRWarmupCoordinator()
+        let runs1 = CounterBox()
+        let gate1 = DispatchSemaphore(value: 0)
+        coord.resetForTesting(runner: { _ in
+            _ = runs1.inc()
+            _ = gate1.wait(timeout: .now() + 2.0)
+            return .success(())
+        }, hardCancelSeconds: 5.0)
+
+        // 5a. First caller hits 60ms UI timeout -> returns `.timedOut`, does NOT mark warmed up, keeps single-flight inFlight
+        let t1 = await coord.warmupIfNeeded(timeoutSeconds: 0.06)
+        #expect(t1 == .timedOut)
+        #expect(coord.isWarmedUp == false)
+        #expect(coord.isInFlight == true)
+        #expect(runs1.value() == 1)
+
+        // 5b. Retry joins the EXACT same in-flight single-flight (no duplicate runner!) and completes when gate opens
+        let retryTask = Task { await coord.warmupIfNeeded(timeoutSeconds: 2.0) }
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        gate1.signal()
+        let t2 = await retryTask.value
+        #expect(t2 == .ready)
+        #expect(coord.isWarmedUp == true)
+        #expect(coord.isInFlight == false)
+        #expect(runs1.value() == 1)
+
+        // 5c. Subsequent call returns `.ready` immediately without re-invoking runner
+        let t3 = await coord.warmupIfNeeded(timeoutSeconds: 0.05)
+        #expect(t3 == .ready)
+        #expect(runs1.value() == 1)
+
+        // 5d. User cancellation during warmup detaches immediately with `.cancelled`
+        let runsCancel = CounterBox()
+        let gateCancel = DispatchSemaphore(value: 0)
+        coord.resetForTesting(runner: { _ in
+            _ = runsCancel.inc()
+            _ = gateCancel.wait(timeout: .now() + 2.0)
+            return .success(())
+        }, hardCancelSeconds: 5.0)
+        final class HookBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var fn: (@Sendable () -> Void)?
+            func set(_ f: @escaping @Sendable () -> Void) { lock.withLock { fn = f } }
+            func fire() { let f = lock.withLock { fn }; f?() }
+        }
+        let cancelHook = HookBox()
+        let cancelTask = Task {
+            await coord.warmupIfNeeded(timeoutSeconds: 2.0, registerCancelHook: { cancelHook.set($0) })
+        }
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        cancelHook.fire()
+        let cancelOut = await cancelTask.value
+        #expect(cancelOut == .cancelled)
+        gateCancel.signal()
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        // 5e. Hard-cancel (80ms) fires `wasHardCancelled`, prevents overlapping duplicate until runner exits, and never marks warmed up
+        let runsHard = CounterBox()
+        let gateHard = DispatchSemaphore(value: 0)
+        coord.resetForTesting(runner: { _ in
+            _ = runsHard.inc()
+            _ = gateHard.wait(timeout: .now() + 2.0)
+            return .success(())
+        }, hardCancelSeconds: 0.08)
+        let hardTask = Task { await coord.warmupIfNeeded(timeoutSeconds: 2.0) }
+        try? await Task.sleep(nanoseconds: 140_000_000)
+        // Even AFTER hard-cancel fired, runner hasn't exited yet so `isInFlight` MUST still be true (zero duplicate!)
+        #expect(coord.isInFlight == true)
+        let overlapAttempt = await coord.warmupIfNeeded(timeoutSeconds: 0.04)
+        #expect(overlapAttempt == .timedOut)
+        #expect(runsHard.value() == 1)
+        gateHard.signal()
+        let hardOut = await hardTask.value
+        if case .failed = hardOut {
+            // Expected failure because hard cancel fired before completion
+        } else {
+            Issue.record("Expected hard-cancelled warmup to report `.failed`, got \(hardOut)")
+        }
+        #expect(coord.isWarmedUp == false)
+        #expect(coord.isInFlight == false)
+
+        // 6. Lightweight `BottleManager.matchingProcessIDs` returns empty cleanly for non-existent Wine target
+        #expect(BottleManager.matchingProcessIDs(matching: "nonexistent-djmax-r5-test.exe").isEmpty)
+    }
+
+    @Test("Resetting B₀ preserves the confirmed line, including legacy layouts, without promoting key-only presets")
+    func testBaselineResetKeepsLine() throws {
+        for confirmed in [true, false, nil] as [Bool?] {
+            for previous in [2.037, nil] as [Double?] {
+                var layout = GearLayoutConfig(
+                    judgmentLineY: 0.702, calibratedCaptureZeroBiasMs: previous,
+                    isConfigured: true, isJudgmentLineConfirmed: confirmed
+                )
+                let expected = confirmed ?? (previous != nil)
+                layout.clearCalibrationPreservingJudgmentLine()
+                let persisted = try JSONDecoder().decode(GearLayoutConfig.self, from: JSONEncoder().encode(layout))
+                #expect(persisted.hasConfirmedJudgmentLine == expected)
+                #expect(persisted.judgmentLineY == 0.702)
+                #expect(persisted.calibratedCaptureZeroBiasMs == nil)
+            }
+        }
+    }
+
+    @Test("A partial capture needs three real votes, and a bright guide must not win above a dim bar")
+    func testPartialCaptureAndBrightGuide() throws {
+        func frame(guide: UInt32?, bar: UInt32?, track: UInt32 = 8) -> CGImage {
+            let width = 1280, height = 752
+            let context = CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            )!
+            let pixels = context.data!.assumingMemoryBound(to: UInt32.self)
+            for y in 0..<height {
+                var shade: UInt32 = y < 528 ? track : 32
+                if let guide, abs(y - 467) <= 3 { shade = guide }
+                if let bar, abs(y - 528) <= 3 { shade = bar }
+                for x in 0..<width {
+                    let value: UInt32 = (467..<813).contains(x) ? shade : 90
+                    pixels[y * width + x] = 0xff000000 + value * 0x010101
+                }
+            }
+            return context.makeImage()!
+        }
+        let clean = frame(guide: nil, bar: 110)
+        let blank = frame(guide: nil, bar: nil)
+        for frames in [[clean], [clean, clean], [clean, clean, blank]] {
+            let result = try #require(LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: frames))
+            #expect(result.judgmentLineY == nil)
+            #expect(result.judgmentLineAgreedFrames < 3)
+        }
+        let three = try #require(LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: [clean, clean, clean]))
+        let height = try #require(three.judgmentLineY)
+        #expect(abs(height - 0.702) < 0.005)
+        let cases: [(UInt32, UInt32?, UInt32)] = [
+            (156, nil, 8), (156, 80, 8), (200, 110, 8), (156, 110, 28), (156, 110, 32)
+        ]
+        for (guide, bar, track) in cases {
+            let image = frame(guide: guide, bar: bar, track: track)
+            let result = try #require(LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: Array(repeating: image, count: 5)))
+            #expect(result.agreedFrames == 5)
+            #expect(result.judgmentLineY == nil)
+        }
+    }
+
+    @Test("A long capture gap requires ongoing input, not a first key after a pause")
+    func testActiveInputAcrossCaptureStall() {
+        var keys = LiveSyncCalibrator.ActiveKeyRun()
+        keys.record(1.0)
+        #expect(!keys.spansStall(from: 1, to: 4.5))
+        keys.record(4.4)
+        #expect(!keys.spansStall(from: 1, to: 4.5))
+        keys.record(4.6)
+        #expect(!keys.spansStall(from: 4.5, to: 4.9))
+        #expect(keys.spansStall(from: 4.5, to: 5.0))
+        for i in 1...14 { keys.record(4.6 + Double(i) * 0.25) }
+        #expect(keys.spansStall(from: 4.5, to: 8.0))
+        #expect(!keys.spansStall(from: 4.5, to: 9.0))
+    }
+
+    @Test("Capture issues gate both baseline writes and auto-center samples, but isolated stalls remain eligible")
+    func testCaptureQualityGatesBothSteps() throws {
+        var notes: [NoteArrivalEvent] = [], keys: [LaneKeyPressEvent] = [], centered: [LaneKeyPressEvent] = []
+        var labels: [GameJudgmentLabelEvent] = []
+        for i in 0..<200 {
+            let lane = i % 4, time = 1 + Double(i) * 0.4
+            let error = (i < 100 ? -42.0 : 42.0) + Double(i % 11 - 5)
+            let press = time + (error - 35.0) / 1000
+            let normal = time + (Double(i % 9 - 4) - 35.0) / 1000
+            notes.append(.init(lane: lane, arrivalTimeSec: time, scrollSpeedPxPerSec: 4800, observations: 9, fitResidualPx: 0.2))
+            for down in [true, false] {
+                let delay = down ? 0.0 : 0.04
+                keys.append(.init(lane: lane, timestampSec: press + delay, isDown: down, keyCode: UInt16(lane)))
+                centered.append(.init(lane: lane, timestampSec: normal + delay, isDown: down, keyCode: UInt16(lane)))
+            }
+            if abs(error) > 125.0 / 3.0 && i % 2 == 0 {
+                labels.append(.init(timestampSec: press + 0.03, isFast: i < 100))
+            }
+        }
+        let cases: [(Double?, Double, Int, SyncCaptureQualityIssue?)] = [
+            (120, 9, 0, nil), (120, 9, 1, nil), (120, 9, 2, .repeatedStalls),
+            (105, 40, 0, .sustainedGaps), (40, 25, 0, .lowFPS), (60, 17, 0, .highSpeed),
+            (nil, 9, 0, .insufficientSamples)
+        ]
+        for (fps, p99, stalls, expected) in cases {
+            let stats = SyncCaptureGapStats(
+                activePlayFrameIntervals: fps == nil ? 12 : 6000, activePlayAverageFPS: fps,
+                activePlayMaxFrameGapMs: max(10, p99), activePlayP99FrameGapMs: p99,
+                activePlayLongGapCount: p99 >= 25 ? 220 : 0,
+                activePlaySevereStallCount: stalls, activePlayMaxSevereStallMs: stalls == 0 ? 0 : 3500
+            )
+            let baseline = SyncEstimator.analyze(
+                arrivals: notes, keyEvents: keys, gameLabels: labels, mode: .calibrateBaseline,
+                currentInGameTiming: 20, expectedLaneCount: 4, captureAverageFPS: 32, captureGapStats: stats
+            )
+            let round = SyncEstimator.analyze(
+                arrivals: notes, keyEvents: centered, mode: .autoCenter, currentInGameTiming: 20,
+                fallbackZeroBiasAtTimingZeroMs: 15, expectedLaneCount: 4, captureAverageFPS: 32,
+                captureGapStats: stats, baselineCIHalfWidthMs: 2.125
+            )
+            #expect(baseline.captureAverageFPS == fps)
+            #expect(baseline.sessionAverageFPS == 32)
+            #expect(baseline.captureQualityIssue == expected)
+            #expect(round.captureQualityIssue == expected)
+            #expect(baseline.isBaselineCalibrationReliable == (expected == nil))
+            #expect(round.isEligibleForAutoCenter == (expected == nil))
+            #expect(!baseline.isEligibleForAutoCenter)
+            if let expected {
+                #expect(baseline.diagnosisText.contains(expected.explanation))
+                #expect(round.diagnosisText.contains(expected.explanation))
+                #expect(!round.diagnosisText.contains("확정 저장"))
+            }
+        }
+    }
+
+    @Test("Wine executables must lie under the engine root, not a sibling with the same prefix")
+    func testWinePathBoundary() {
+        func matches(_ path: String) -> Bool {
+            path.withCString { buffer in
+                BottleManager.pathBufferHasPrefixAndWine(buffer, length: path.utf8.count, prefixBytes: Array("/tmp/engines".utf8))
+            }
+        }
+        #expect(matches("/tmp/Engines/bin/Wine64"))
+        #expect(matches("/tmp/Engines/wine"))
+        #expect(!matches("/tmp/Engines-backup/bin/wine64"))
+        #expect(!matches("/tmp/EnginesWine"))
+        #expect(!matches("/tmp/Engines/"))
+    }
+
+    @Test("Helper scans retry incomplete reads, refresh negative results, and detect reused isolated PIDs")
+    func testHelperCacheRefresh() {
+        var cache = BottleManager.SteamHelperInspectionCache()
+        let live: Set<pid_t> = [101, 102, 103]
+        cache.recordNonWine(103)
+        cache.recordIsolation(102, startedAt: 42)
+        let first = cache.skippedPIDs(live: live) { _ in 42 }
+        #expect(first == [102, 103]) // 101 had an incomplete lookup.
+        let reused = cache.skippedPIDs(live: live) { _ in 43 }
+        #expect(!reused.contains(102))
+        for _ in 0..<4 { _ = cache.skippedPIDs(live: live) { _ in 43 } }
+        #expect(cache.skippedPIDs(live: live) { _ in 43 }.isEmpty)
+        cache.recordIsolation(102, startedAt: 43)
+        #expect(cache.skippedPIDs(live: live) { _ in nil }.isEmpty)
+        #expect(BottleManager.processStartTime(for: getpid()) != nil)
+    }
+
+    @Test("Process exit waits for an in-flight Steam check before allowing priority restoration")
+    func testExitDrainsPeriodicTick() async throws {
+        final class Trace: @unchecked Sendable {
+            let input = Pipe()
+            let lock = NSLock()
+            var closed = false
+            var events: [String] = []
+            func close() {
+                lock.withLock {
+                    if closed { return }
+                    closed = true
+                    input.fileHandleForWriting.closeFile()
+                }
+            }
+            func record(_ name: String) { lock.withLock { events.append(name) } }
+        }
+        let trace = Trace()
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/cat")
+        child.standardInput = trace.input
+        child.standardOutput = FileHandle.nullDevice
+        try child.run()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { trace.close() }
+        await BottleManager.waitForProcessExit(pid: child.processIdentifier, periodicIntervalSeconds: 0.03) {
+            trace.record("start")
+            trace.close()
+            Thread.sleep(forTimeInterval: 0.12)
+            trace.record("end")
+        }
+        trace.record("restore")
+        let events = trace.lock.withLock { trace.events }
+        #expect(events == ["start", "end", "restore"])
+    }
+
+    @Test("Dim judgment bar (lum 48..53) over varying BGA gaps still blocks upper key-guide false lock")
+    func testDimJudgmentBarBlocksGuideFalseLock() {
+        let w = 1280
+        let h = 752
+        func makeFrame(hasBar: Bool, hasGuide: Bool, barLum: UInt32, guideLum: UInt32, gapLum: UInt32) -> CGImage {
+            let ctx = CGContext(
+                data: nil,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            )!
+            let p = ctx.data!.assumingMemoryBound(to: UInt32.self)
+            for y in 0..<h {
+                for x in 0..<w {
+                    var v: UInt32 = 90
+                    if 467..<813 ~= x {
+                        v = y < 474 ? 8 : (y < 528 ? gapLum : 32)
+                        if hasBar && abs(y - 528) <= 3 { v = barLum }
+                        if hasGuide && abs(y - 467) <= 3 { v = guideLum }
+                    }
+                    p[y * w + x] = 0xff000000 + v * 0x010101
+                }
+            }
+            return ctx.makeImage()!
+        }
+
+        for dim: UInt32 in [48, 50, 53, 54, 60, 80, 110] {
+            var cleanFrames: [CGImage] = []
+            var guideFrames: [CGImage] = []
+            for i in 0..<5 {
+                let guideLum = UInt32(150 + i * 5)
+                let gapLum = UInt32(22 + i * 2)
+                cleanFrames.append(makeFrame(hasBar: true, hasGuide: false, barLum: dim, guideLum: guideLum, gapLum: gapLum))
+                guideFrames.append(makeFrame(hasBar: true, hasGuide: true, barLum: dim, guideLum: guideLum, gapLum: gapLum))
+            }
+
+            let cleanConsensus = LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: cleanFrames)
+            #expect(cleanConsensus != nil)
+            #expect(cleanConsensus?.agreedFrames == 5)
+            #expect(cleanConsensus?.judgmentLineAgreedFrames == 5)
+            if let jy = cleanConsensus?.judgmentLineY {
+                #expect(abs(jy - 0.702) <= 0.01)
+            } else {
+                Issue.record("Expected 70.2% detection without guide for dim bar lum=\(dim)")
+            }
+
+            let guideConsensus = LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: guideFrames)
+            #expect(guideConsensus != nil)
+            #expect(guideConsensus?.agreedFrames == 5)
+            #expect(guideConsensus?.judgmentLineY == nil)
         }
     }
 }

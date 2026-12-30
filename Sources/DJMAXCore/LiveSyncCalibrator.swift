@@ -12,6 +12,8 @@ public enum LiveSyncError: LocalizedError {
     case gameWindowNotFound
     case invalidGearLayout(String)
     case captureFailed(String)
+    case visionWarmupTimedOut
+    case visionWarmupFailed(String)
 
     public var errorDescription: String? {
         switch self {
@@ -25,6 +27,280 @@ public enum LiveSyncError: LocalizedError {
             return "기어/키 설정이 올바르지 않습니다: \(detail)"
         case .captureFailed(let detail):
             return "화면 캡처 오류: \(detail)"
+        case .visionWarmupTimedOut:
+            return "1단계 OCR 엔진 최초 준비가 평소보다 오래 걸리고 있습니다. 백그라운드에서 계속 준비 중이니 잠시 후 다시 시작해 주세요."
+        case .visionWarmupFailed(let detail):
+            return "1단계 OCR 엔진 초기화에 실패했습니다(\(detail)). 다시 시도해 주세요."
+        }
+    }
+}
+
+public enum VisionWarmupOutcome: Sendable, Equatable {
+    case ready
+    case cancelled
+    case timedOut
+    case failed(String)
+}
+
+/// Process-wide single-flight coordinator for Vision OCR warmup.
+/// Shared across `LiveSyncCalibrator` instances so closing and reopening the calibration sheet never
+/// re-runs warmup or spawns duplicate overlapping `VNRecognizeTextRequest` compilations.
+public final class VisionOCRWarmupCoordinator: @unchecked Sendable {
+    public static let shared = VisionOCRWarmupCoordinator()
+
+    public final class CancelToken: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _wasHardCancelled = false
+        private var onCancelHandler: (() -> Void)?
+
+        public var wasHardCancelled: Bool {
+            lock.withLock { _wasHardCancelled }
+        }
+
+        public func setOnCancel(_ handler: @escaping () -> Void) {
+            let fireNow: Bool = lock.withLock {
+                if _wasHardCancelled { return true }
+                onCancelHandler = handler
+                return false
+            }
+            if fireNow { handler() }
+        }
+
+        public func triggerHardCancel() {
+            let handler: (() -> Void)? = lock.withLock {
+                guard !_wasHardCancelled else { return nil }
+                _wasHardCancelled = true
+                let h = onCancelHandler
+                onCancelHandler = nil
+                return h
+            }
+            handler?()
+        }
+    }
+
+    public typealias WarmupRunner = @Sendable (CancelToken) -> Result<Void, Error>
+
+    private struct Waiter {
+        let resume: (VisionWarmupOutcome) -> Void
+        let timeoutWorkItem: DispatchWorkItem
+    }
+
+    private let lock = NSLock()
+    private let warmupQueue = DispatchQueue(label: "org.djmaxmac.sync.vision.warmup", qos: .userInitiated)
+    private var _isWarmedUp = false
+    private var _isInFlight = false
+    private var waiters: [UUID: Waiter] = [:]
+    private var hardCancelWorkItem: DispatchWorkItem?
+    private var currentCancelToken: CancelToken?
+
+    /// Testable/configurable runner and safety timeout (defaults to real Vision OCR dummy request + 35s hard safety bound).
+    var runner: WarmupRunner = VisionOCRWarmupCoordinator.defaultVisionWarmupRunner
+    var hardCancelSeconds: Double = 35.0
+
+    public init() {}
+
+    public var isWarmedUp: Bool {
+        lock.withLock { _isWarmedUp }
+    }
+
+    public var isInFlight: Bool {
+        lock.withLock { _isInFlight }
+    }
+
+    /// Resets warmup state (intended exclusively for deterministic unit tests).
+    func resetForTesting(
+        runner: WarmupRunner? = nil,
+        hardCancelSeconds: Double = 35.0
+    ) {
+        let staleWaiters: [Waiter]
+        let oldHardCancel: DispatchWorkItem?
+        let oldToken: CancelToken?
+        (staleWaiters, oldHardCancel, oldToken) = lock.withLock {
+            let w = Array(waiters.values)
+            waiters.removeAll()
+            let hc = hardCancelWorkItem
+            hardCancelWorkItem = nil
+            let tok = currentCancelToken
+            currentCancelToken = nil
+            _isWarmedUp = false
+            _isInFlight = false
+            self.runner = runner ?? Self.defaultVisionWarmupRunner
+            self.hardCancelSeconds = hardCancelSeconds
+            return (w, hc, tok)
+        }
+        oldHardCancel?.cancel()
+        oldToken?.triggerHardCancel()
+        for w in staleWaiters {
+            w.timeoutWorkItem.cancel()
+            w.resume(.cancelled)
+        }
+    }
+
+    /// Ensures Vision OCR is warmed up via process-wide single-flight execution.
+    /// - UI `timeoutSeconds` detaches only the caller so the UI never freezes, while allowing an in-flight
+    ///   OS warmup to finish in the background instead of restarting from 0% on every retry.
+    /// - A separate `hardCancelSeconds` (default 35s) cancels a genuinely wedged Vision request while keeping
+    ///   `isInFlight == true` until the worker actually exits so duplicate overlapping requests never launch.
+    public func warmupIfNeeded(
+        timeoutSeconds: Double = 10.0,
+        registerCancelHook: ((@escaping @Sendable () -> Void) -> Void)? = nil
+    ) async -> VisionWarmupOutcome {
+        if lock.withLock({ _isWarmedUp }) {
+            return .ready
+        }
+
+        let waiterID = UUID()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<VisionWarmupOutcome, Never>) in
+            var shouldStartWorker = false
+            var workerRunner: WarmupRunner?
+            var workerToken: CancelToken?
+            var workerHardCancelSec: Double = 35.0
+            var immediateOutcome: VisionWarmupOutcome?
+
+            let timeoutWork = DispatchWorkItem { [weak self] in
+                self?.finishSingleWaiter(id: waiterID, outcome: .timedOut)
+            }
+
+            lock.withLock {
+                if _isWarmedUp {
+                    immediateOutcome = .ready
+                    return
+                }
+                waiters[waiterID] = Waiter(
+                    resume: { outcome in continuation.resume(returning: outcome) },
+                    timeoutWorkItem: timeoutWork
+                )
+                if !_isInFlight {
+                    _isInFlight = true
+                    shouldStartWorker = true
+                    workerRunner = self.runner
+                    let token = CancelToken()
+                    self.currentCancelToken = token
+                    workerToken = token
+                    workerHardCancelSec = self.hardCancelSeconds
+                }
+            }
+
+            if let immediateOutcome {
+                timeoutWork.cancel()
+                continuation.resume(returning: immediateOutcome)
+                return
+            }
+
+            registerCancelHook? { [weak self] in
+                self?.finishSingleWaiter(id: waiterID, outcome: .cancelled)
+            }
+
+            if timeoutSeconds > 0 {
+                let delay = DispatchTimeInterval.milliseconds(max(10, Int((timeoutSeconds * 1000.0).rounded())))
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay, execute: timeoutWork)
+            }
+
+            if shouldStartWorker, let activeRunner = workerRunner, let token = workerToken {
+                let hardItem = DispatchWorkItem {
+                    token.triggerHardCancel()
+                }
+                lock.withLock {
+                    self.hardCancelWorkItem = hardItem
+                }
+                if workerHardCancelSec > 0 {
+                    let hardDelay = DispatchTimeInterval.milliseconds(max(50, Int((workerHardCancelSec * 1000.0).rounded())))
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + hardDelay, execute: hardItem)
+                }
+
+                warmupQueue.async { [weak self] in
+                    let result = activeRunner(token)
+                    guard let self else { return }
+                    let outcome: VisionWarmupOutcome
+                    switch result {
+                    case .success:
+                        outcome = token.wasHardCancelled
+                            ? .failed("초기화 시간 초과로 중단되었습니다")
+                            : .ready
+                    case .failure(let err):
+                        outcome = .failed(err.localizedDescription)
+                    }
+                    self.completeWorker(outcome: outcome, token: token)
+                }
+            }
+        }
+    }
+
+    private func finishSingleWaiter(id: UUID, outcome: VisionWarmupOutcome) {
+        let waiter: Waiter? = lock.withLock {
+            waiters.removeValue(forKey: id)
+        }
+        guard let waiter else { return }
+        waiter.timeoutWorkItem.cancel()
+        waiter.resume(outcome)
+    }
+
+    private func completeWorker(outcome: VisionWarmupOutcome, token: CancelToken) {
+        let pendingWaiters: [Waiter]
+        let hardItem: DispatchWorkItem?
+        (pendingWaiters, hardItem) = lock.withLock {
+            if outcome == .ready && !token.wasHardCancelled {
+                _isWarmedUp = true
+            }
+            _isInFlight = false
+            if currentCancelToken === token {
+                currentCancelToken = nil
+            }
+            let hc = hardCancelWorkItem
+            hardCancelWorkItem = nil
+            let all = Array(waiters.values)
+            waiters.removeAll()
+            return (all, hc)
+        }
+        hardItem?.cancel()
+        for w in pendingWaiters {
+            w.timeoutWorkItem.cancel()
+            w.resume(outcome)
+        }
+    }
+
+    private static let defaultVisionWarmupRunner: WarmupRunner = { cancelToken in
+        // Synthesize a neutral 360x480 dark image matching the real Step 1 gear crop size so Vision warms up
+        // the exact `.accurate` English text recognition pipeline before the first note arrives.
+        let w = 360
+        let h = 480
+        let bpr = w * 4
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bpr,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        ) else {
+            return .failure(NSError(domain: "VisionOCRWarmup", code: -1, userInfo: [NSLocalizedDescriptionKey: "더미 이미지 버퍼 생성 실패"]))
+        }
+        ctx.setFillColor(gray: 16.0 / 255.0, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        guard let dummyCG = ctx.makeImage() else {
+            return .failure(NSError(domain: "VisionOCRWarmup", code: -1, userInfo: [NSLocalizedDescriptionKey: "더미 이미지 생성 실패"]))
+        }
+
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .accurate
+        req.recognitionLanguages = ["en-US"]
+        req.usesLanguageCorrection = false
+        req.customWords = ["FAST", "SLOW"]
+        req.minimumTextHeight = 0.012
+        cancelToken.setOnCancel {
+            req.cancel()
+        }
+        if cancelToken.wasHardCancelled {
+            return .failure(NSError(domain: "VisionOCRWarmup", code: -2, userInfo: [NSLocalizedDescriptionKey: "워밍업 시간 초과"]))
+        }
+        let handler = VNImageRequestHandler(cgImage: dummyCG, options: [:])
+        do {
+            try handler.perform([req])
+            return .success(())
+        } catch {
+            return .failure(error)
         }
     }
 }
@@ -443,10 +719,24 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     /// Auto-detects horizontal gear boundaries (`left`, `right`) AND the vertical `judgmentLineY` center
     /// by locating the full-width horizontal judgment bar right below the dark note track.
     public static func autoDetectGearGeometry(from image: CGImage) -> (left: Double, right: Double, judgmentLineY: Double?)? {
+        guard let detailed = detectGearGeometryDetailed(from: image) else { return nil }
+        return (detailed.left, detailed.right, detailed.judgmentLineY)
+    }
+
+    private struct DetailedGearGeometry {
+        let left: Double
+        let right: Double
+        let judgmentLineY: Double?
+        let lowerThinBandYs: [Double]
+    }
+
+    private static func detectGearGeometryDetailed(from image: CGImage) -> DetailedGearGeometry? {
         guard let horiz = autoDetectGearHorizontalBounds(from: image) else { return nil }
         let w = image.width
         let h = image.height
-        guard w >= 320, h >= 200 else { return (horiz.left, horiz.right, nil) }
+        guard w >= 320, h >= 200 else {
+            return DetailedGearGeometry(left: horiz.left, right: horiz.right, judgmentLineY: nil, lowerThinBandYs: [])
+        }
         guard let ctx = CGContext(
             data: nil,
             width: w,
@@ -456,7 +746,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
         ), let data = ctx.data else {
-            return (horiz.left, horiz.right, nil)
+            return DetailedGearGeometry(left: horiz.left, right: horiz.right, judgmentLineY: nil, lowerThinBandYs: [])
         }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         let bytes = data.assumingMemoryBound(to: UInt8.self)
@@ -464,7 +754,9 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         let gearW = horiz.right - horiz.left
         let x0 = max(0, Int((horiz.left + gearW * 0.05) * Double(w)))
         let x1 = min(w, Int((horiz.right - gearW * 0.05) * Double(w)))
-        guard x1 > x0 + 16 else { return (horiz.left, horiz.right, nil) }
+        guard x1 > x0 + 16 else {
+            return DetailedGearGeometry(left: horiz.left, right: horiz.right, judgmentLineY: nil, lowerThinBandYs: [])
+        }
         let xStep = max(1, (x1 - x0) / 80)
 
         let yMin = Int(Double(h) * 0.44)
@@ -507,8 +799,16 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         let trackOffLo = max(16, Int(Double(h) * 0.045))
         let trackOffHi = max(trackOffLo + 12, Int(Double(h) * 0.19))
 
-        var bestY: Int?
-        var bestScore = -Double.greatestFiniteMagnitude
+        struct RowBandCandidate {
+            let y: Int
+            let score: Double
+            let p20: Double
+            let belowDrop: Double
+            let trackP20: Double
+        }
+
+        var rawCandidates: [RowBandCandidate] = []
+        rawCandidates.reserveCapacity(scanEnd - scanStart + 1)
         for y in scanStart...scanEnd {
             let p20 = rowP20[y]
             guard p20 >= 36.0 && rowDarkFrac[y] <= 0.18 && rowMean[y] >= 48.0 else { continue }
@@ -543,16 +843,111 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             let fracY = Double(y) / Double(h)
             let positionBonus = (fracY >= 0.67 && fracY <= 0.78) ? 35.0 : 0.0
             let coverageBonus = (1.0 - rowDarkFrac[y]) * 45.0
-            // Penalize lower rows where a much brighter judgment bar already appeared above them in `y - 8%..y - 2%`
+
+            // Penalize lower key-deck stripes when a much brighter judgment bar already appeared above them in
+            // `y - 8%..y - 2%` WITH NO dark note track between them. If a genuine dark note track separates an
+            // upper floating overlay (such as a song-start key-guide box at ~62%) from the lower bar (~70%),
+            // do NOT penalize the lower bar!
             let priorBarLo = max(scanStart, y - Int(Double(h) * 0.08))
             let priorBarHi = max(priorBarLo, y - max(4, Int(Double(h) * 0.018)))
-            let priorPeakP20 = (priorBarLo..<priorBarHi).map { rowP20[$0] }.max() ?? 0.0
-            let shadowPenalty = priorPeakP20 > p20 * 1.15 ? (priorPeakP20 - p20) * 1.5 : 0.0
+            var priorPeakY: Int?
+            var priorPeakP20 = 0.0
+            for py in priorBarLo..<priorBarHi where rowP20[py] > priorPeakP20 {
+                priorPeakP20 = rowP20[py]
+                priorPeakY = py
+            }
+            var separatedByDarkTrack = false
+            if let py = priorPeakY, (y - py) >= max(8, Int(Double(h) * 0.025)) {
+                let gapLo = py + max(3, Int(Double(h) * 0.012))
+                let gapHi = y - max(3, Int(Double(h) * 0.012))
+                if gapHi > gapLo {
+                    var darkGapRows = 0
+                    for gy in gapLo..<gapHi {
+                        if rowDarkFrac[gy] >= 0.40 || rowP20[gy] <= 24.0 {
+                            darkGapRows += 1
+                        }
+                    }
+                    separatedByDarkTrack = Double(darkGapRows) / Double(gapHi - gapLo) >= 0.35
+                }
+            }
+            let shadowPenalty = (!separatedByDarkTrack && priorPeakP20 > p20 * 1.15)
+                ? (priorPeakP20 - p20) * 1.5
+                : 0.0
 
             let score = p20 * 1.35 + belowDrop * 1.45 + max(0.0, p20 - trackMedP20) * 0.55 + coverageBonus + positionBonus - shadowPenalty
-            if score > bestScore {
-                bestScore = score
-                bestY = y
+            rawCandidates.append(RowBandCandidate(y: y, score: score, p20: p20, belowDrop: belowDrop, trackP20: trackMedP20))
+        }
+
+        // Non-maximum suppression into distinct vertical horizontal-band peaks (separated by >= 3.5% height)
+        let nmsRadius = max(12, Int(Double(h) * 0.035))
+        let sortedCandidates = rawCandidates.sorted { $0.score > $1.score }
+        var distinctPeaks: [RowBandCandidate] = []
+        for cand in sortedCandidates {
+            if distinctPeaks.allSatisfy({ abs($0.y - cand.y) > nmsRadius }) {
+                distinctPeaks.append(cand)
+            }
+        }
+
+        // Reject ambiguous frames where two distinct strong full-width horizontal bands compete across a dark
+        // note track (e.g. song-start key-guide box at ~62% competing with the actual judgment bar at ~70%).
+        // This avoids hardcoding any skin-specific Y height or color while preventing key-guide false locks!
+        // A broad key-deck panel can also end in a strong edge. Only a thin
+        // stripe can challenge the winning band on edge strength alone.
+        func isThinBand(_ candidate: RowBandCandidate) -> Bool {
+            let threshold = max(36.0, candidate.p20 * 0.72)
+            var start = candidate.y
+            var end = candidate.y
+            while start > yMin && rowP20[start - 1] >= threshold { start -= 1 }
+            while end + 1 < yMax && rowP20[end + 1] >= threshold { end += 1 }
+            return end - start + 1 <= nmsRadius
+        }
+        let lowerThinBandYs: [Double] = distinctPeaks.compactMap { cand in
+            let frac = Double(cand.y) / Double(h)
+            guard frac >= 0.665, cand.belowDrop >= 10.0, isThinBand(cand) else { return nil }
+            return frac
+        }
+
+        var bestY: Int? = distinctPeaks.first?.y
+        if let top1 = distinctPeaks.first {
+            let topIsUpperZone = Double(top1.y) / Double(h) < 0.67
+            // An isolated guide can sit in the middle of an unbroken lane. Require a
+            // visible transition to the key deck for a candidate above the usual band.
+            let deckP20 = top1.p20 - top1.belowDrop
+            if topIsUpperZone && abs(deckP20 - top1.trackP20) < 10 {
+                bestY = nil
+            }
+            for rival in distinctPeaks.dropFirst() {
+                let minSep = max(18, Int(Double(h) * 0.04))
+                guard abs(top1.y - rival.y) >= minSep else { continue }
+                // A very bright overlay above the usual band (`< 67%`) can dwarf even a dim real judgment bar
+                // (e.g. lum 48..53 over a lum 32 deck -> belowDrop 16..21). When `top1` is in the upper guide zone,
+                // ANY valid thin lower bar candidate (`belowDrop >= 10`, already verified in `rawCandidates`) must
+                // participate in the ambiguity test; when `top1` is already in the normal `>= 67%` bar zone, keep
+                // the stricter `belowDrop >= 22` threshold so faint key-deck stripes below a real bar never interfere.
+                let lowerMinDrop: Double = topIsUpperZone ? 10.0 : 22.0
+                let strongLowerEdge = rival.y > top1.y && rival.belowDrop >= lowerMinDrop && isThinBand(rival)
+                guard strongLowerEdge || rival.score >= top1.score * 0.60 else { continue }
+                let upperY = min(top1.y, rival.y)
+                let lowerY = max(top1.y, rival.y)
+                let gapLo = upperY + max(4, Int(Double(h) * 0.014))
+                let gapHi = lowerY - max(4, Int(Double(h) * 0.014))
+                guard gapHi > gapLo else { continue }
+                // For an upper-zone candidate challenged by a dimmer thin lower bar, require a distinct darker
+                // valley (>= 12 lum below the dimmer band) rather than 22 lum so dim bars (lum 48..53) over
+                // mid-dark BGA gaps (lum 22..30) still register as two distinct separated bands.
+                let valleyMargin: Double = (topIsUpperZone && strongLowerEdge) ? 12.0 : 22.0
+                let gapCeiling = max(24.0, min(top1.p20, rival.p20) - valleyMargin)
+                var darkGapRows = 0
+                for gy in gapLo..<gapHi {
+                    if rowDarkFrac[gy] >= 0.40 || rowP20[gy] <= gapCeiling {
+                        darkGapRows += 1
+                    }
+                }
+                let hasDarkTrackBetween = Double(darkGapRows) / Double(gapHi - gapLo) >= 0.35
+                if hasDarkTrackBetween {
+                    bestY = nil
+                    break
+                }
             }
         }
 
@@ -570,32 +965,28 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 botY += 1
             }
             let centerY = (Double(topY + botY) * 0.5) / Double(h)
-            return (horiz.left, horiz.right, centerY)
+            return DetailedGearGeometry(left: horiz.left, right: horiz.right, judgmentLineY: centerY, lowerThinBandYs: lowerThinBandYs)
         }
-        return (horiz.left, horiz.right, nil)
+        return DetailedGearGeometry(left: horiz.left, right: horiz.right, judgmentLineY: nil, lowerThinBandYs: lowerThinBandYs)
     }
 
     /// Multi-frame consensus gear & judgment-line auto-detection: runs single-frame detection across a short
-    /// burst of frames and computes the median of the largest mutually-consistent gear cluster, eliminating
-    /// transient single-frame hit flares, long-note occlusions, and flash frames!
+    /// burst of frames and computes separate X (left/right) and Y (judgment-line) consensus clusters.
+    /// Keep the three-frame minimum even if some of the requested snapshots failed.
     public static func autoDetectConsensusGearGeometry(
         from images: [CGImage]
-    ) -> (left: Double, right: Double, judgmentLineY: Double?, agreedFrames: Int)? {
+    ) -> (left: Double, right: Double, judgmentLineY: Double?, agreedFrames: Int, judgmentLineAgreedFrames: Int)? {
         guard !images.isEmpty else { return nil }
-        var samples: [(left: Double, right: Double, jy: Double?)] = []
+        var samples: [DetailedGearGeometry] = []
         samples.reserveCapacity(images.count)
         for img in images {
-            if let g = autoDetectGearGeometry(from: img) {
-                samples.append((g.left, g.right, g.judgmentLineY))
+            if let g = detectGearGeometryDetailed(from: img) {
+                samples.append(g)
             }
         }
         guard !samples.isEmpty else { return nil }
-        if samples.count == 1 {
-            return (samples[0].left, samples[0].right, samples[0].jy, 1)
-        }
-
         // Find the largest mutually-consistent horizontal gear cluster (left & right within ±2.5% of anchor)
-        var bestCluster: [(left: Double, right: Double, jy: Double?)] = []
+        var bestCluster: [DetailedGearGeometry] = []
         for anchor in samples {
             let cluster = samples.filter {
                 abs($0.left - anchor.left) <= 0.025 && abs($0.right - anchor.right) <= 0.025
@@ -615,29 +1006,58 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         let medL = sortedL[sortedL.count / 2]
         let medR = sortedR[sortedR.count / 2]
 
-        let validJ = bestCluster.compactMap(\.jy).sorted()
-        let medJ: Double? = {
-            guard !validJ.isEmpty else { return nil }
-            if validJ.count == 1 { return validJ[0] }
-            // Prefer largest tight cluster of judgment-line heights within ±1.5%
+        let validJ = bestCluster.compactMap(\.judgmentLineY).sorted()
+        let requiredYAgreement = 3
+        let (medJ, yAgreed): (Double?, Int) = {
+            guard !validJ.isEmpty else { return (nil, 0) }
             var bestJCluster: [Double] = []
             for a in validJ {
                 let c = validJ.filter { abs($0 - a) <= 0.015 }
-                if c.count > bestJCluster.count { bestJCluster = c }
+                if c.count > bestJCluster.count {
+                    bestJCluster = c
+                }
             }
-            let src = bestJCluster.isEmpty ? validJ : bestJCluster
-            return src[src.count / 2]
+            guard !bestJCluster.isEmpty else { return (nil, 0) }
+            let winMed = bestJCluster[bestJCluster.count / 2]
+            // Measure largest competing disjoint Y cluster outside ±1.5% of winning median to reject ties (e.g. 2:2)
+            let outside = validJ.filter { abs($0 - winMed) > 0.015 }
+            var rivalCount = 0
+            for a in outside {
+                let cCount = outside.filter { abs($0 - a) <= 0.015 }.count
+                if cCount > rivalCount { rivalCount = cCount }
+            }
+            guard bestJCluster.count >= requiredYAgreement && bestJCluster.count > rivalCount else {
+                return (nil, bestJCluster.count)
+            }
+            // Multi-frame repeated lower thin-band safeguard: if the winning consensus sits above the normal
+            // judgment-bar band (`< 67%`) while a consistent thin lower band repeats across `>= 3` frames at least
+            // 4% below it, defer Y rather than auto-confirming a persistent song-start key-guide overlay!
+            if winMed < 0.67 {
+                let lowerPerFrame = bestCluster.map { sample in
+                    sample.lowerThinBandYs.filter { $0 >= winMed + 0.04 }
+                }
+                let allLowerYs = lowerPerFrame.flatMap { $0 }
+                for anchorY in allLowerYs {
+                    let agreeingFrames = lowerPerFrame.filter { frameYs in
+                        frameYs.contains { abs($0 - anchorY) <= 0.015 }
+                    }.count
+                    if agreeingFrames >= requiredYAgreement {
+                        return (nil, 0)
+                    }
+                }
+            }
+            return (winMed, bestJCluster.count)
         }()
-        return (medL, medR, medJ, bestCluster.count)
+        return (medL, medR, medJ, bestCluster.count, yAgreed)
     }
 
-    /// Captures a short multi-frame burst (~0.32s, 5 frames) of the live DJMAX window for consensus auto-detection,
+    /// Captures a short multi-frame burst (~0.40s, 5 frames) of the live DJMAX window for consensus auto-detection,
     /// returning the clearest snapshot alongside the multi-frame consensus geometry.
     public static func captureMultiFrameConsensusSnapshot(
         frameCount: Int = 5
     ) async throws -> (
         snapshot: CapturedGameSnapshot,
-        consensus: (left: Double, right: Double, judgmentLineY: Double?, agreedFrames: Int)?
+        consensus: (left: Double, right: Double, judgmentLineY: Double?, agreedFrames: Int, judgmentLineAgreedFrames: Int)?
     ) {
         let count = max(1, min(7, frameCount))
         let first = try await captureGameSnapshot()
@@ -645,7 +1065,9 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         if count > 1 {
             for _ in 1..<count {
                 try? await Task.sleep(nanoseconds: 100_000_000) // ~100ms between frames (~0.40s total burst)
-                if let next = try? await captureGameSnapshot() {
+                if let next = try? await captureGameSnapshot(),
+                   next.ownerPID == first.ownerPID, next.windowWidth == first.windowWidth,
+                   next.windowHeight == first.windowHeight {
                     images.append(next.image)
                 }
             }
@@ -683,7 +1105,29 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var keyCodeToLane: [UInt16: Int] = [:]
     private var openDownKeyCodes: Set<UInt16> = []
     private var recordedKeyDownCount = 0
-    private var lastKeyActivitySec: Double = -10
+
+    // Telemetry only. No extra key events are retained and the timestamps used
+    // for note matching are untouched. A key after a pause starts a new run.
+    struct ActiveKeyRun {
+        static let activityWindowSec = 0.50
+        private(set) var latestSec = -Double.infinity
+        private var beganSec = -Double.infinity
+
+        mutating func record(_ time: Double) {
+            guard time > latestSec else { return }
+            if time - latestSec > Self.activityWindowSec { beganSec = time }
+            latestSec = time
+        }
+
+        func spansStall(from previousFrame: Double, to currentFrame: Double) -> Bool {
+            // A key event can already be newer than a delayed capture callback.
+            // Require a continuous run reaching both sides of the missing interval.
+            currentFrame - previousFrame >= SyncCaptureQualityThresholds.severeStallGapMs / 1000
+                && latestSec > previousFrame && latestSec >= currentFrame - Self.activityWindowSec
+                && beganSec <= previousFrame + Self.activityWindowSec
+        }
+    }
+    private var keyRun = ActiveKeyRun()
 
     private var sessionGeneration: UInt64 = 0
     private var isRunningSession = false
@@ -692,6 +1136,16 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var framesProcessed = 0
     private var firstFramePtsSec: Double?
     private var lastFramePtsSec: Double?
+    // Active-gameplay-only O(1) frame-gap histogram (1ms buckets for 0..<500ms, zero per-frame allocation/sorting)
+    private var prevFramePtsForGap: Double?
+    private var prevFrameWasActivePlay = false
+    private var activePlayIntervalCount = 0
+    private var activePlayDurationSec: Double = 0
+    private var activePlayMaxGapMs: Double = 0
+    private var activePlayLongGapCount = 0
+    private var activePlaySevereStallCount = 0
+    private var activePlayMaxSevereStallMs: Double = 0
+    private var activePlayGapHistogram = [Int](repeating: 0, count: 500)
     private var lastCapturedHeight: Int = 720
     private var lastWindowSize: (width: Int, height: Int)?
     private var initialContentWidth: Int = 0
@@ -705,8 +1159,15 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var lastVisionSawFast = false
     private var lastVisionSawSlow = false
     private var isVisionBusy = false
+    private var activeGameplayVisionRequest: VNRecognizeTextRequest?
+    private var activeWarmupWaiterCancel: (@Sendable () -> Void)?
     private var observedFastCount = 0
     private var observedSlowCount = 0
+
+    /// Process-wide Vision OCR warmup readiness (shared across sheet reopenings).
+    public static var isVisionOCRWarmedUp: Bool {
+        VisionOCRWarmupCoordinator.shared.isWarmedUp
+    }
 
     private var arrivals: [NoteArrivalEvent] = []
     private var keyEvents: [LaneKeyPressEvent] = []
@@ -749,6 +1210,8 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     public func start(
         layout: GearLayoutConfig,
         enableVisionOCR: Bool = true,
+        visionWarmupTimeoutSeconds: Double = 15.0,
+        onPreparationPhaseChanged: (@Sendable (String) -> Void)? = nil,
         onGameWindowContext: (@Sendable (_ displayName: String?, _ displayRefreshHz: Int?, _ windowAspect: Double) -> Void)? = nil,
         onStreamError: (@Sendable (String) -> Void)? = nil,
         onTelemetry: @escaping @Sendable (LiveSyncTelemetry) -> Void
@@ -766,13 +1229,13 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         }
 
         // Clean up any prior session, claim a fresh generation token, AND clear prior buffers immediately
-        // BEFORE awaiting `findDJMAXWindow()` so a fast Start->Stop tap can NEVER analyze stale arrays!
+        // BEFORE awaiting Vision warmup or `findDJMAXWindow()` so a fast Start->Stop tap can NEVER analyze stale arrays!
         await cancel()
         keyLock.withLock {
             self.openDownKeyCodes.removeAll()
             self.keyEvents.removeAll()
             self.recordedKeyDownCount = 0
-            self.lastKeyActivitySec = -10
+            self.keyRun = ActiveKeyRun()
             self.isKeySessionActive = false
         }
         let myGen: UInt64 = stateLock.withLock {
@@ -785,9 +1248,58 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             self.framesProcessed = 0
             self.firstFramePtsSec = nil
             self.lastFramePtsSec = nil
+            self.prevFramePtsForGap = nil
+            self.prevFrameWasActivePlay = false
+            self.activePlayIntervalCount = 0
+            self.activePlayDurationSec = 0
+            self.activePlayMaxGapMs = 0
+            self.activePlayLongGapCount = 0
+            self.activePlaySevereStallCount = 0
+            self.activePlayMaxSevereStallMs = 0
+            self.activePlayGapHistogram = [Int](repeating: 0, count: 500)
             return self.sessionGeneration
         }
 
+        // Step 1 ONLY: pre-warm Vision OCR via process-wide single-flight before starting capture so the
+        // first note of the song never absorbs Vision's cold-start initialization latency.
+        if enableVisionOCR && !VisionOCRWarmupCoordinator.shared.isWarmedUp {
+            onPreparationPhaseChanged?("1단계 OCR 엔진 초기화 중... (최초 1회, 준비 취소 가능)")
+            let warmupOutcome = await VisionOCRWarmupCoordinator.shared.warmupIfNeeded(
+                timeoutSeconds: visionWarmupTimeoutSeconds,
+                registerCancelHook: { [weak self] cancelWaiter in
+                    guard let self else {
+                        cancelWaiter()
+                        return
+                    }
+                    let alreadyStale: Bool = self.stateLock.withLock {
+                        if self.sessionGeneration != myGen { return true }
+                        self.activeWarmupWaiterCancel = cancelWaiter
+                        return false
+                    }
+                    if alreadyStale {
+                        cancelWaiter()
+                    }
+                }
+            )
+            stateLock.withLock {
+                if self.sessionGeneration == myGen {
+                    self.activeWarmupWaiterCancel = nil
+                }
+            }
+            guard isGenerationCurrent(myGen) else { return }
+            switch warmupOutcome {
+            case .ready:
+                break
+            case .cancelled:
+                return
+            case .timedOut:
+                throw LiveSyncError.visionWarmupTimedOut
+            case .failed(let detail):
+                throw LiveSyncError.visionWarmupFailed(detail)
+            }
+        }
+
+        onPreparationPhaseChanged?("DJMAX 게임 창과 캡처 스트림을 준비 중...")
         let window = try await Self.findDJMAXWindow()
         guard isGenerationCurrent(myGen) else { return }
         let ownerPID = window.owningApplication?.processID ?? 0
@@ -806,7 +1318,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             self.openDownKeyCodes.removeAll()
             self.keyEvents.removeAll()
             self.recordedKeyDownCount = 0
-            self.lastKeyActivitySec = -10
+            self.keyRun = ActiveKeyRun()
             self.isGameFocused = true
             self.isKeySessionActive = true
         }
@@ -922,9 +1434,9 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     /// Immediately cancels any in-flight or active capture session without running analysis.
     /// If `expectedGeneration` is provided, only cancels when that exact session generation is still active.
     public func cancel(expectedGeneration: UInt64? = nil) async {
-        let cancelResult: (shouldCancel: Bool, stream: SCStream?, timer: DispatchSourceTimer?) = stateLock.withLock {
+        let cancelResult: (shouldCancel: Bool, stream: SCStream?, timer: DispatchSourceTimer?, visionReq: VNRecognizeTextRequest?, warmupCancel: (@Sendable () -> Void)?) = stateLock.withLock {
             if let expected = expectedGeneration, self.sessionGeneration != expected {
-                return (false, nil, nil)
+                return (false, nil, nil, nil, nil)
             }
             self.sessionGeneration &+= 1
             self.isRunningSession = false
@@ -934,9 +1446,15 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             self.stream = nil
             let t = self.telemetryTimer
             self.telemetryTimer = nil
-            return (true, s, t)
+            let vReq = self.activeGameplayVisionRequest
+            self.activeGameplayVisionRequest = nil
+            let wCancel = self.activeWarmupWaiterCancel
+            self.activeWarmupWaiterCancel = nil
+            return (true, s, t, vReq, wCancel)
         }
         guard cancelResult.shouldCancel else { return }
+        cancelResult.warmupCancel?()
+        cancelResult.visionReq?.cancel()
         cancelResult.timer?.cancel()
         keyLock.withLock {
             if expectedGeneration == nil || self.eventTapGeneration == expectedGeneration {
@@ -963,9 +1481,9 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         baselineEnvMismatch: Bool = false,
         expectedGeneration: UInt64? = nil
     ) async -> SyncAnalysisReport {
-        let stopResult: (shouldProceed: Bool, stream: SCStream?, timer: DispatchSourceTimer?) = stateLock.withLock {
+        let stopResult: (shouldProceed: Bool, stream: SCStream?, timer: DispatchSourceTimer?, visionReq: VNRecognizeTextRequest?, warmupCancel: (@Sendable () -> Void)?) = stateLock.withLock {
             if let expected = expectedGeneration, self.sessionGeneration != expected {
-                return (false, nil, nil)
+                return (false, nil, nil, nil, nil)
             }
             self.sessionGeneration &+= 1
             self.isRunningSession = false
@@ -975,7 +1493,11 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             self.stream = nil
             let t = self.telemetryTimer
             self.telemetryTimer = nil
-            return (true, s, t)
+            let vReq = self.activeGameplayVisionRequest
+            self.activeGameplayVisionRequest = nil
+            let wCancel = self.activeWarmupWaiterCancel
+            self.activeWarmupWaiterCancel = nil
+            return (true, s, t, vReq, wCancel)
         }
         guard stopResult.shouldProceed else {
             return SyncEstimator.analyze(
@@ -986,6 +1508,8 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 fallbackZeroBiasAtTimingZeroMs: fallbackZeroBiasAtTimingZeroMs
             )
         }
+        stopResult.warmupCancel?()
+        stopResult.visionReq?.cancel()
         stopResult.timer?.cancel()
         let activeStream = stopResult.stream
         keyLock.withLock {
@@ -1002,7 +1526,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
         // Snapshot collected events using separate non-nested locks
         let finalKeys: [LaneKeyPressEvent] = keyLock.withLock { self.keyEvents }
-        let (finalArrivals, finalLabels, laneCount, judgmentWindow, avgFPS): ([NoteArrivalEvent], [GameJudgmentLabelEvent], Int, SyncJudgmentWindow, Double?) = stateLock.withLock {
+        let (finalArrivals, finalLabels, laneCount, judgmentWindow, avgFPS, gapStats): ([NoteArrivalEvent], [GameJudgmentLabelEvent], Int, SyncJudgmentWindow, Double?, SyncCaptureGapStats) = stateLock.withLock {
             if let tr = self.tracker {
                 let h = Double(self.lastCapturedHeight)
                 let judgeY = self.layout.judgmentLineY * h
@@ -1016,7 +1540,33 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                       (t1 - t0) >= 0.5 else { return nil }
                 return Double(self.framesProcessed - 1) / (t1 - t0)
             }()
-            return (self.arrivals, self.gameLabels, self.layout.buttonMode.laneCount, self.layout.activeJudgmentWindow, fps)
+            let activeFPS: Double? = {
+                guard self.activePlayIntervalCount >= SyncCaptureQualityThresholds.minActivePlayFPSSamples,
+                      self.activePlayDurationSec >= 0.25 else { return nil }
+                return Double(self.activePlayIntervalCount) / self.activePlayDurationSec
+            }()
+            let p99Ms: Double = {
+                guard self.activePlayIntervalCount > 0 else { return 0.0 }
+                let targetRank = max(1, Int(ceil(Double(self.activePlayIntervalCount) * 0.99)))
+                var cumulative = 0
+                for bin in 0..<self.activePlayGapHistogram.count {
+                    cumulative += self.activePlayGapHistogram[bin]
+                    if cumulative >= targetRank {
+                        return min(self.activePlayMaxGapMs, Double(bin) + 0.5)
+                    }
+                }
+                return self.activePlayMaxGapMs
+            }()
+            let stats = SyncCaptureGapStats(
+                activePlayFrameIntervals: self.activePlayIntervalCount,
+                activePlayAverageFPS: activeFPS,
+                activePlayMaxFrameGapMs: self.activePlayMaxGapMs,
+                activePlayP99FrameGapMs: p99Ms,
+                activePlayLongGapCount: self.activePlayLongGapCount,
+                activePlaySevereStallCount: self.activePlaySevereStallCount,
+                activePlayMaxSevereStallMs: self.activePlayMaxSevereStallMs
+            )
+            return (self.arrivals, self.gameLabels, self.layout.buttonMode.laneCount, self.layout.activeJudgmentWindow, fps, stats)
         }
 
         return SyncEstimator.analyze(
@@ -1029,6 +1579,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             fallbackZeroBiasAtTimingZeroMs: fallbackZeroBiasAtTimingZeroMs,
             expectedLaneCount: laneCount,
             captureAverageFPS: avgFPS,
+            captureGapStats: gapStats,
             baselineCIHalfWidthMs: baselineCIHalfWidthMs,
             baselineWasManualLock: baselineWasManualLock,
             baselineIsUnverifiedLegacy: baselineIsUnverifiedLegacy,
@@ -1055,6 +1606,13 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 let focused = (app.processIdentifier == targetPID)
                 self.keyLock.withLock {
                     self.isGameFocused = focused
+                }
+                if !focused {
+                    self.stateLock.withLock {
+                        guard self.sessionGeneration == generation else { return }
+                        self.prevFrameWasActivePlay = false
+                        self.prevFramePtsForGap = nil
+                    }
                 }
             }
         }
@@ -1275,7 +1833,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 guard isGameFocused else { return }
                 openDownKeyCodes.insert(keyCode)
                 recordedKeyDownCount += 1
-                lastKeyActivitySec = max(lastKeyActivitySec, tsSec)
+                keyRun.record(tsSec)
             } else {
                 // Allow keyUp even right after focus leaves DJMAX so an already-pressed lane key
                 // closes its physical hold interval cleanly without leaking unfocused typing from other apps.
@@ -1289,7 +1847,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     // MARK: - Throttled Vision FAST/SLOW Label Cross-Check (Neural Engine)
 
     private func maybeScheduleVisionLabelScan(pixelBuffer: CVPixelBuffer, timestampSec: Double, layout: GearLayoutConfig, generation: UInt64) {
-        let lastKeyAct = keyLock.withLock { self.lastKeyActivitySec }
+        let lastKeyAct = keyLock.withLock { self.keyRun.latestSec }
 
         stateLock.lock()
         guard self.sessionGeneration == generation, enableVisionOCR else {
@@ -1333,19 +1891,34 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         }
 
         visionQueue.async { [weak self] in
+            var registeredReq: VNRecognizeTextRequest?
             defer {
                 self?.stateLock.lock()
                 if self?.sessionGeneration == generation {
                     self?.isVisionBusy = false
+                    if let r = registeredReq, self?.activeGameplayVisionRequest === r {
+                        self?.activeGameplayVisionRequest = nil
+                    }
                 }
                 self?.stateLock.unlock()
             }
+            guard let self else { return }
             let req = VNRecognizeTextRequest()
             req.recognitionLevel = .accurate
             req.recognitionLanguages = ["en-US"]
             req.usesLanguageCorrection = false
             req.customWords = ["FAST", "SLOW"]
             req.minimumTextHeight = 0.012
+            // Drop queued requests immediately if the session already ended before Vision starts,
+            // and register the live request so `cancel()` / `stopAndAnalyze()` can cancel an in-flight scan!
+            let canProceed: Bool = self.stateLock.withLock {
+                guard self.sessionGeneration == generation, self.isRunningSession else { return false }
+                self.activeGameplayVisionRequest = req
+                return true
+            }
+            guard canProceed else { return }
+            registeredReq = req
+
             let handler = VNImageRequestHandler(cgImage: croppedCG, options: [:])
             guard (try? handler.perform([req])) != nil,
                   let observations = req.results else {
@@ -1358,8 +1931,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 if text.contains("FAST") { sawFast = true }
                 if text.contains("SLOW") { sawSlow = true }
             }
-            guard let self else { return }
-            let latestKeyAct = self.keyLock.withLock { self.lastKeyActivitySec }
+            let latestKeyAct = self.keyLock.withLock { self.keyRun.latestSec }
             self.stateLock.lock()
             guard self.sessionGeneration == generation, self.isRunningSession else {
                 self.stateLock.unlock()
@@ -1466,6 +2038,12 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
         var resizeAbortCallback: (@Sendable (String) -> Void)?
         var resizeStoppedStream: SCStream?
         var resizeStoppedGen: UInt64 = 0
+        var resizeStoppedVisionReq: VNRecognizeTextRequest?
+
+        // Sample focus & recent key activity BEFORE taking `stateLock` (zero lock nesting!)
+        let (focusedNow, recentKeys) = keyLock.withLock {
+            (self.isGameFocused, self.keyRun)
+        }
 
         stateLock.lock()
         guard self.stream === stream, isRunningSession, let activeTracker = self.tracker else {
@@ -1503,11 +2081,14 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
             self.isRunningSession = false
             resizeStoppedStream = self.stream
             self.stream = nil
+            resizeStoppedVisionReq = self.activeGameplayVisionRequest
+            self.activeGameplayVisionRequest = nil
             resizeAbortCallback = self.onStreamError
             self.onStreamError = nil
             self.onTelemetry = nil
             stateLock.unlock()
 
+            resizeStoppedVisionReq?.cancel()
             stopTelemetryTimer()
             keyLock.withLock {
                 if self.eventTapGeneration == resizeStoppedGen {
@@ -1549,24 +2130,58 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
             self.lastScrollSpeed = newArrivals.last?.scrollSpeedPxPerSec
             self.lastArrivalActivitySec = max(self.lastArrivalActivitySec, ptsSec)
         }
+
+        // O(1) active-gameplay-only frame-gap telemetry: ignores pre-song wait, pause, result screens,
+        // unfocused windows, and static idle screens; tracks >= 500ms continuous mid-song stalls separately.
+        let currIsGameplay = activeTracker.isLastFrameGameplay
+        let lastActSec = max(self.lastArrivalActivitySec, recentKeys.latestSec)
+        let isCurrActivePlay = currIsGameplay && focusedNow && (ptsSec - lastActSec) <= ActiveKeyRun.activityWindowSec
+        if let prevPts = self.prevFramePtsForGap, self.prevFrameWasActivePlay, currIsGameplay, focusedNow {
+            let dt = ptsSec - prevPts
+            let stallThresholdSec = SyncCaptureQualityThresholds.severeStallGapMs / 1000.0
+            if dt > 0.0 && dt < stallThresholdSec && isCurrActivePlay {
+                self.activePlayIntervalCount += 1
+                self.activePlayDurationSec += dt
+                let dtMs = dt * 1000.0
+                if dtMs > self.activePlayMaxGapMs {
+                    self.activePlayMaxGapMs = dtMs
+                }
+                let bin = min(self.activePlayGapHistogram.count - 1, max(0, Int(dtMs.rounded(.down))))
+                self.activePlayGapHistogram[bin] += 1
+                if dtMs >= SyncCaptureQualityThresholds.longFrameGapMs {
+                    self.activePlayLongGapCount += 1
+                }
+            } else if recentKeys.spansStall(from: prevPts, to: ptsSec) {
+                let dtMs = dt * 1000.0
+                self.activePlaySevereStallCount += 1
+                if dtMs > self.activePlayMaxSevereStallMs {
+                    self.activePlayMaxSevereStallMs = dtMs
+                }
+            }
+        }
+        self.prevFramePtsForGap = ptsSec
+        self.prevFrameWasActivePlay = isCurrActivePlay
         stateLock.unlock()
 
         maybeScheduleVisionLabelScan(pixelBuffer: pixelBuffer, timestampSec: ptsSec, layout: currentLayout, generation: currentGen)
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
-        let (errCallback, stoppedGen): ((@Sendable (String) -> Void)?, UInt64) = stateLock.withLock {
-            guard self.stream === stream, self.isRunningSession else { return (nil, 0) }
+        let (errCallback, stoppedGen, stoppedVisionReq): ((@Sendable (String) -> Void)?, UInt64, VNRecognizeTextRequest?) = stateLock.withLock {
+            guard self.stream === stream, self.isRunningSession else { return (nil, 0, nil) }
             let gen = self.sessionGeneration
             self.sessionGeneration &+= 1
             self.isRunningSession = false
             self.stream = nil
+            let vReq = self.activeGameplayVisionRequest
+            self.activeGameplayVisionRequest = nil
             let cb = self.onStreamError
             self.onStreamError = nil
             self.onTelemetry = nil
-            return (cb, gen)
+            return (cb, gen, vReq)
         }
         guard let errCallback else { return }
+        stoppedVisionReq?.cancel()
         stopTelemetryTimer()
         keyLock.withLock {
             if self.eventTapGeneration == stoppedGen {

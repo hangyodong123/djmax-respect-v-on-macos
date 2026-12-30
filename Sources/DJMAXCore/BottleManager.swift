@@ -592,40 +592,136 @@ public struct BottleManager {
     /// without spawning `/usr/bin/pgrep` subprocesses (zero `fork`/`exec` overhead during gameplay).
     /// When `pattern` is a Windows executable (`*.exe`) or `wineserver`, matches strictly against the
     /// process executable / `argv[0]` basename so unrelated shell/editor commands mentioning the filename
-    /// in arguments can never cause false-positive matches or premature Watchdog recovery.
-    public static func matchingProcessIDs(matching pattern: String) -> [Int32] {
-        guard !pattern.isEmpty else { return [] }
-        let selfPID = getpid()
+    @inline(__always)
+    private static func asciiLowerByte(_ byte: UInt8) -> UInt8 {
+        (byte >= 65 && byte <= 90) ? (byte &+ 32) : byte
+    }
+
+    @inline(__always)
+    static func pathBufferHasPrefixAndWine(
+        _ buffer: UnsafePointer<CChar>,
+        length: Int,
+        prefixBytes: [UInt8]
+    ) -> Bool {
+        let prefixLen = prefixBytes.count
+        guard prefixLen > 0, length >= prefixLen + 5,
+              buffer[prefixLen] == 0x2F else { return false } // Require a child of Engines, never Engines-backup.
+        for i in 0..<prefixLen {
+            let b = asciiLowerByte(UInt8(bitPattern: buffer[i]))
+            if b != prefixBytes[i] { return false }
+        }
+        // Scan remaining bytes after engine root prefix for ASCII "wine" (0x77, 0x69, 0x6e, 0x65)
+        let limit = length - 4
+        for i in (prefixLen + 1)...limit {
+            if asciiLowerByte(UInt8(bitPattern: buffer[i])) == 0x77
+                && asciiLowerByte(UInt8(bitPattern: buffer[i + 1])) == 0x69
+                && asciiLowerByte(UInt8(bitPattern: buffer[i + 2])) == 0x6e
+                && asciiLowerByte(UInt8(bitPattern: buffer[i + 3])) == 0x65 {
+                return true
+            }
+        }
+        return false
+    }
+
+    @inline(__always)
+    private static func procNameLooksLikeWine(_ buffer: UnsafePointer<CChar>, length: Int) -> Bool {
+        // Matches ASCII "wine" (wine, wine64, wine-preloader, wineserver) or "preloader" without allocating.
+        guard length >= 4 else { return false }
+        let limit4 = length - 4
+        for i in 0...limit4 {
+            if asciiLowerByte(UInt8(bitPattern: buffer[i])) == 0x77
+                && asciiLowerByte(UInt8(bitPattern: buffer[i + 1])) == 0x69
+                && asciiLowerByte(UInt8(bitPattern: buffer[i + 2])) == 0x6e
+                && asciiLowerByte(UInt8(bitPattern: buffer[i + 3])) == 0x65 {
+                return true
+            }
+        }
+        if length >= 9 {
+            let target: [UInt8] = [0x70, 0x72, 0x65, 0x6c, 0x6f, 0x61, 0x64, 0x65, 0x72] // "preloader"
+            let limit9 = length - 9
+            for i in 0...limit9 {
+                var ok = true
+                for k in 0..<9 where asciiLowerByte(UInt8(bitPattern: buffer[i + k])) != target[k] {
+                    ok = false
+                    break
+                }
+                if ok { return true }
+            }
+        }
+        return false
+    }
+
+    private static func listCurrentUserPIDs() -> [pid_t] {
+        let pidStride = MemoryLayout<pid_t>.stride
+        let uid = getuid()
+        let estimatedUIDBytes = proc_listpids(UInt32(PROC_UID_ONLY), uid, nil, 0)
+        if estimatedUIDBytes > 0 {
+            let capacity = (Int(estimatedUIDBytes) / pidStride) + 64
+            var pids = [pid_t](repeating: 0, count: capacity)
+            let bytesRead = proc_listpids(UInt32(PROC_UID_ONLY), uid, &pids, Int32(capacity * pidStride))
+            if bytesRead > 0 {
+                let actualCount = min(Int(bytesRead) / pidStride, capacity)
+                return Array(pids.prefix(actualCount))
+            }
+        }
         let estimatedCount = proc_listallpids(nil, 0)
         guard estimatedCount > 0 else { return [] }
-
         let capacity = Int(estimatedCount) + 64
         var pids = [pid_t](repeating: 0, count: capacity)
         // Note: proc_listallpids() returns the NUMBER OF PIDs (not bytes!), unlike proc_listpids().
-        let pidCount = proc_listallpids(&pids, Int32(capacity * MemoryLayout<pid_t>.stride))
+        let pidCount = proc_listallpids(&pids, Int32(capacity * pidStride))
         guard pidCount > 0 else { return [] }
-        let actualCount = min(Int(pidCount), capacity)
+        return Array(pids.prefix(min(Int(pidCount), capacity)))
+    }
+
+    /// in arguments can never cause false-positive matches or premature Watchdog recovery.
+    public static func matchingProcessIDs(matching pattern: String) -> [Int32] {
+        matchingProcessIDs(matching: pattern, within: listCurrentUserPIDs(), skipping: nil)
+    }
+
+    private static func matchingProcessIDs(
+        matching pattern: String,
+        within pids: [pid_t],
+        skipping excludedPIDs: Set<Int32>?,
+        onNonWineName: ((pid_t) -> Void)? = nil
+    ) -> [Int32] {
+        guard !pattern.isEmpty, !pids.isEmpty else { return [] }
+        let selfPID = getpid()
 
         let lowerPattern = pattern.lowercased()
         let isExeTarget = lowerPattern.hasSuffix(".exe")
         let isWineserverTarget = (lowerPattern == "wineserver")
 
         var matches: [Int32] = []
+        var nameBuffer = [CChar](repeating: 0, count: 64)
         var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        let djmaxEnginesPrefix = LauncherPaths.enginesRootURL.standardizedFileURL.path.lowercased()
-        for i in 0..<actualCount {
-            let pid = pids[i]
+        let djmaxEnginesPrefixBytes: [UInt8] = LauncherPaths.enginesRootURL.standardizedFileURL.path.utf8.map(asciiLowerByte)
+        for pid in pids {
             guard pid > 0, pid != selfPID else { continue }
+            if let excludedPIDs, excludedPIDs.contains(pid) { continue }
 
-            // Fast pre-filter via proc_pidpath() for Wine targets:
-            // 1. Skips KERN_PROCARGS2 on ~1000 non-Wine processes.
-            // 2. Scopes all Wine priority/cleanup operations strictly to DJMAXMac's own engine tree
-            //    so CrossOver, Whisky, or other Wine bottles on the same Mac are never affected.
+            // Two-stage zero-allocation pre-filter for Wine targets:
+            // Stage 1: `proc_name()` reads 16-byte `p_comm` without kernel vnode path lookup, rejecting ~99% of non-Wine PIDs.
+            // Stage 2: `proc_pidpath()` scopes strictly to DJMAXMac's own engine tree so CrossOver/Whisky bottles are untouched.
             if isExeTarget || isWineserverTarget {
+                let nameLen = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
+                if nameLen > 0 {
+                    let isWineName = nameBuffer.withUnsafeBufferPointer { ptr -> Bool in
+                        guard let base = ptr.baseAddress else { return true }
+                        return procNameLooksLikeWine(base, length: Int(nameLen))
+                    }
+                    if !isWineName {
+                        onNonWineName?(pid)
+                        continue
+                    }
+                }
                 let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
                 if pathLen <= 0 { continue }
-                let execHint = String(decoding: pathBuffer[0..<Int(pathLen)].map { UInt8(bitPattern: $0) }, as: UTF8.self).lowercased()
-                if !execHint.contains("wine") || !execHint.hasPrefix(djmaxEnginesPrefix) { continue }
+                let matchesEngineWine = pathBuffer.withUnsafeBufferPointer { ptr -> Bool in
+                    guard let base = ptr.baseAddress else { return false }
+                    return pathBufferHasPrefixAndWine(base, length: Int(pathLen), prefixBytes: djmaxEnginesPrefixBytes)
+                }
+                if !matchesEngineWine { continue }
             }
 
             guard let info = processInfo(for: pid) else { continue }
@@ -666,56 +762,39 @@ public struct BottleManager {
         }
 
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let queue = DispatchQueue(label: "com.djmaxmac.process-watch.\(pid)", qos: .utility)
-            let stateLock = NSLock()
-            var finished = false
-            var procSource: DispatchSourceProcess?
-            var timerSource: DispatchSourceTimer?
-
-            let finishOnce: () -> Void = {
-                stateLock.lock()
-                if finished {
-                    stateLock.unlock()
-                    return
+            // Install and run both sources on one serial queue. The caller may restore
+            // priorities as soon as we resume, so any in-flight tick must have returned.
+            let queue = DispatchQueue(label: "com.djmaxmac.process-watch.\(pid)", qos: .background)
+            queue.async {
+                let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
+                var timer: DispatchSourceTimer?
+                var finished = false
+                let finishOnce: () -> Void = {
+                    guard !finished else { return }
+                    finished = true
+                    timer?.cancel()
+                    timer = nil
+                    source.cancel()
+                    continuation.resume()
                 }
-                finished = true
-                let p = procSource
-                let t = timerSource
-                procSource = nil
-                timerSource = nil
-                stateLock.unlock()
-
-                t?.cancel()
-                p?.cancel()
-                continuation.resume()
-            }
-
-            let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
-            source.setEventHandler {
-                finishOnce()
-            }
-            procSource = source
-            source.resume()
-
-            // Guard against the process exiting right before `source.resume()`
-            if kill(pid, 0) != 0 && errno == ESRCH {
-                finishOnce()
-                return
-            }
-
-            if let onPeriodicTick, periodicIntervalSeconds > 0 {
-                let timer = DispatchSource.makeTimerSource(queue: queue)
-                let interval = DispatchTimeInterval.milliseconds(Int(periodicIntervalSeconds * 1000.0))
-                timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .seconds(2))
-                timer.setEventHandler {
-                    if kill(pid, 0) != 0 && errno == ESRCH {
-                        finishOnce()
-                        return
+                source.setEventHandler(handler: finishOnce)
+                if let onPeriodicTick, periodicIntervalSeconds > 0 {
+                    let tick = DispatchSource.makeTimerSource(queue: queue)
+                    let interval = DispatchTimeInterval.milliseconds(max(1, Int(periodicIntervalSeconds * 1000.0)))
+                    tick.schedule(deadline: .now() + interval, repeating: interval, leeway: .seconds(2))
+                    tick.setEventHandler {
+                        guard !finished else { return }
+                        if kill(pid, 0) != 0 && errno == ESRCH {
+                            finishOnce()
+                            return
+                        }
+                        onPeriodicTick()
                     }
-                    onPeriodicTick()
+                    timer = tick
+                    tick.resume()
                 }
-                timerSource = timer
-                timer.resume()
+                source.resume()
+                if kill(pid, 0) != 0 && errno == ESRCH { finishOnce() }
             }
         }
     }
@@ -805,22 +884,78 @@ public struct BottleManager {
         boostWineGameProcessPriorityDetailed().logs
     }
 
-    /// Thread-safe helper tracker that remembers already-isolated `steamwebhelper.exe` PIDs
-    /// across periodic kernel-timer callbacks without Swift 6 mutable-capture races.
+    // A PID alone can refer to a different process between two timer ticks.
+    static func processStartTime(for pid: pid_t) -> UInt64? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        guard pid > 0, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+              info.pbi_pid == UInt32(pid), info.pbi_uid == getuid(),
+              info.pbi_start_tvsec > 0 else { return nil }
+        return info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+    }
+
+    struct SteamHelperInspectionCache {
+        private var nonWine: Set<pid_t> = []
+        private var refreshGroup: pid_t = 0
+        private var isolated: [pid_t: UInt64] = [:]
+
+        mutating func recordNonWine(_ pid: pid_t) { nonWine.insert(pid) }
+
+        mutating func recordIsolation(_ pid: pid_t, startedAt: UInt64) {
+            isolated[pid] = startedAt
+            nonWine.remove(pid)
+        }
+
+        mutating func skippedPIDs(live: Set<pid_t>, startedAt: (pid_t) -> UInt64?) -> Set<pid_t> {
+            // Recheck one quarter of known non-Wine names per tick. A reused PID
+            // cannot be skipped forever, and unknown names are never cached.
+            nonWine = nonWine.filter { live.contains($0) && $0 % 4 != refreshGroup }
+            refreshGroup = (refreshGroup + 1) % 4
+            isolated = isolated.filter { live.contains($0.key) && startedAt($0.key) == $0.value }
+            return nonWine.union(isolated.keys)
+        }
+    }
+
     public final class SteamHelperIsolator: @unchecked Sendable {
         private let lock = NSLock()
-        private var isolatedPIDs: Set<Int32>
+        private var cache = SteamHelperInspectionCache()
 
         public init(initialPIDs: [Int32] = []) {
-            self.isolatedPIDs = Set(initialPIDs)
+            for pid in initialPIDs {
+                if let start = BottleManager.processStartTime(for: pid) {
+                    cache.recordIsolation(pid, startedAt: start)
+                }
+            }
         }
 
         @discardableResult
         public func isolateNewlySpawned() -> [Int32] {
             lock.lock()
             defer { lock.unlock() }
-            return BottleManager.isolateNewSteamWebHelpers(alreadyIsolated: &isolatedPIDs)
+            let livePIDs = BottleManager.listCurrentUserPIDs()
+            let skipped = cache.skippedPIDs(live: Set(livePIDs), startedAt: BottleManager.processStartTime(for:))
+            let newlyMatched = BottleManager.matchingProcessIDs(
+                matching: "steamwebhelper.exe",
+                within: livePIDs,
+                skipping: skipped,
+                onNonWineName: { self.cache.recordNonWine($0) }
+            )
+            var newlyIsolated: [Int32] = []
+            for pid in newlyMatched {
+                guard let start = BottleManager.processStartTime(for: pid),
+                      BottleManager.matchesCurrentProcess(pid, startedAt: start, pattern: "steamwebhelper.exe") else { continue }
+                if BottleManager.applyTaskPolicy(arguments: ["-b", "-t", "5", "-l", "5", "-p", String(pid)]) {
+                    cache.recordIsolation(pid, startedAt: start)
+                    newlyIsolated.append(pid)
+                }
+            }
+            return newlyIsolated
         }
+    }
+
+    private static func matchesCurrentProcess(_ pid: pid_t, startedAt start: UInt64, pattern: String) -> Bool {
+        matchingProcessIDs(matching: pattern, within: [pid], skipping: nil).contains(pid)
+            && processStartTime(for: pid) == start
     }
 
     /// Isolates any newly spawned `steamwebhelper.exe` processes not yet present in `knownPIDs`
@@ -864,6 +999,9 @@ public struct BottleManager {
     public static func cleanupOrphanedWineDevices() {
         guard !isProcessRunning(matching: "wineserver") else { return }
         for pid in matchingProcessIDs(matching: "winedevice.exe") {
+            guard let start = processStartTime(for: pid) else { continue }
+            guard !isProcessRunning(matching: "wineserver") else { return }
+            guard matchesCurrentProcess(pid, startedAt: start, pattern: "winedevice.exe") else { continue }
             _ = kill(pid, SIGKILL)
         }
     }

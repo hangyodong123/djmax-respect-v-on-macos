@@ -112,7 +112,7 @@ final class SyncCalibratorViewModel: ObservableObject {
     @Published var prioritizeGearSetupFirst: Bool = false
     @Published var showGuidePopover: Bool = false
     @Published var activeStep: SyncSessionMode = .calibrateBaseline
-    @Published var autoCenterRounds: [AutoCenterRoundRecord] = [] {
+    @Published private(set) var autoCenterRounds: [AutoCenterRoundRecord] = [] {
         didSet {
             refreshPooledAutoCenterSummary()
         }
@@ -504,6 +504,7 @@ final class SyncCalibratorViewModel: ObservableObject {
             invalidateZeroBaselineForGeometryChange()
         }
         layout.judgmentLineY = newY
+        layout.isJudgmentLineConfirmed = true
         layout.isConfigured = true
     }
 
@@ -808,27 +809,33 @@ final class SyncCalibratorViewModel: ObservableObject {
                 }
             }
 
-            var detected: (left: Double, right: Double, judgmentLineY: Double?, agreedFrames: Int)?
-            if self.hasScreenPermission,
-               let burst = try? await LiveSyncCalibrator.captureMultiFrameConsensusSnapshot(frameCount: 5) {
-                guard self.autoDetectToken == detectToken, !self.isBusyMeasuring else { return }
-                self.snapshot = burst.snapshot
-                self.observedWindowSize = (burst.snapshot.windowWidth, burst.snapshot.windowHeight)
-                if let dispName = burst.snapshot.displayName, let dispHz = burst.snapshot.displayRefreshHz {
-                    self.detectedGameDisplayName = dispName
-                    self.detectedGameDisplayHz = dispHz
+            var detected: (left: Double, right: Double, judgmentLineY: Double?, agreedFrames: Int, judgmentLineAgreedFrames: Int)?
+            var didAttemptLiveBurst = false
+            if self.hasScreenPermission {
+                didAttemptLiveBurst = true
+                if let burst = try? await LiveSyncCalibrator.captureMultiFrameConsensusSnapshot(frameCount: 5) {
+                    guard self.autoDetectToken == detectToken, !self.isBusyMeasuring else { return }
+                    self.snapshot = burst.snapshot
+                    self.observedWindowSize = (burst.snapshot.windowWidth, burst.snapshot.windowHeight)
+                    if let dispName = burst.snapshot.displayName, let dispHz = burst.snapshot.displayRefreshHz {
+                        self.detectedGameDisplayName = dispName
+                        self.detectedGameDisplayHz = dispHz
+                    }
+                    if burst.snapshot.windowHeight > 0 {
+                        self.lastCapturedWindowAspect = Double(burst.snapshot.windowWidth) / Double(burst.snapshot.windowHeight)
+                    }
+                    detected = burst.consensus
                 }
-                if burst.snapshot.windowHeight > 0 {
-                    self.lastCapturedWindowAspect = Double(burst.snapshot.windowWidth) / Double(burst.snapshot.windowHeight)
-                }
-                detected = burst.consensus
             }
             guard self.autoDetectToken == detectToken, !self.isBusyMeasuring, self.layout.buttonMode == initialButtonMode else {
                 return
             }
-            if detected == nil, let img = fallbackImg,
+            // Only fall back to a cached single snapshot when live multi-frame capture could not run at all
+            // (never bypass a failed live burst with an older cached frame!).
+            if !didAttemptLiveBurst, detected == nil, let img = fallbackImg,
                let single = LiveSyncCalibrator.autoDetectGearGeometry(from: img) {
-                detected = (single.left, single.right, single.judgmentLineY, 1)
+                // Cached images can suggest X bounds, never confirm Y.
+                detected = (single.left, single.right, nil, 1, 0)
             }
 
             guard let geom = detected else {
@@ -857,6 +864,7 @@ final class SyncCalibratorViewModel: ObservableObject {
             }
 
             let wasConfigured = self.layout.hasBeenConfigured
+            let hadConfirmedJudgmentLine = self.layout.hasConfirmedJudgmentLine
             self.layout.gearLeft = geom.left
             self.layout.gearRight = geom.right
 
@@ -873,30 +881,47 @@ final class SyncCalibratorViewModel: ObservableObject {
                 } else {
                     self.layout.judgmentLineY = jy
                 }
+                self.layout.isJudgmentLineConfirmed = true
+                self.layout.isConfigured = true
+            } else if hadConfirmedJudgmentLine {
+                // Preserve previously confirmed judgment line & B₀ intact when re-detection cannot confirm Y
+                self.layout.isJudgmentLineConfirmed = true
+                self.layout.isConfigured = true
+            } else {
+                // First-time setup with unconfirmed Y (e.g. key-guide banner competing with judgment bar):
+                // explicitly record `isJudgmentLineConfirmed = false` and do NOT mark `isConfigured = true`!
+                self.layout.isJudgmentLineConfirmed = false
             }
-            self.layout.isConfigured = true
             guard self.saveLayout() else {
                 self.statusMessage = nil
                 return
             }
             self.errorMessage = nil
 
-            let frameTag = geom.agreedFrames >= 2 ? " (\(geom.agreedFrames)프레임 합의)" : ""
+            let xFrameTag = geom.agreedFrames >= 2 ? " (기어 \(geom.agreedFrames)프레임 합의)" : ""
+            let xyFrameTag = geom.agreedFrames >= 2
+                ? " (기어 \(geom.agreedFrames)·판정선 \(geom.judgmentLineAgreedFrames)프레임 합의)"
+                : ""
             let firstTimeCheckNote = wasConfigured ? "" : " 최초 설정 시 아래 미리보기에서 파란 테두리가 모든 레인을 감싸는지 확인해 주세요."
             if let note = protectedBaselineNote {
                 self.statusMessage = String(
                     format: "기어(%.1f%% ~ %.1f%%) 자동 감지 완료%@. %@",
-                    geom.left * 100, geom.right * 100, frameTag, note
+                    geom.left * 100, geom.right * 100, xFrameTag, note
                 )
             } else if let jy = geom.judgmentLineY {
                 self.statusMessage = String(
                     format: "기어(%.1f%% ~ %.1f%%) + 노란 판정선(%.1f%%) 자동 감지 완료%@!%@",
-                    geom.left * 100, geom.right * 100, jy * 100, frameTag, firstTimeCheckNote
+                    geom.left * 100, geom.right * 100, jy * 100, xyFrameTag, firstTimeCheckNote
+                )
+            } else if hadConfirmedJudgmentLine {
+                self.statusMessage = String(
+                    format: "기어 좌우 영역 자동 감지 완료 (%.1f%% ~ %.1f%%)%@. 판정선 합의가 부족해 기존 확정 판정선(%.1f%%)을 유지했습니다.",
+                    geom.left * 100, geom.right * 100, xFrameTag, self.layout.judgmentLineY * 100
                 )
             } else {
                 self.statusMessage = String(
-                    format: "기어 좌우 영역 자동 감지 완료 (%.1f%% ~ %.1f%%)%@. 노란 판정선 높이만 맞춰 주세요.%@",
-                    geom.left * 100, geom.right * 100, frameTag, firstTimeCheckNote
+                    format: "기어 좌우 영역만 자동 감지 완료 (%.1f%% ~ %.1f%%)%@. 키 가이드·이펙트가 사라진 뒤 다시 감지하거나 아래 '노란 판정선 높이' 슬라이더로 확정해 주세요.",
+                    geom.left * 100, geom.right * 100, xFrameTag
                 )
             }
         }
@@ -906,56 +931,29 @@ final class SyncCalibratorViewModel: ObservableObject {
         layout.buttonMode = .fourB
         layout.laneKeyCodes = keyCodes
         layout.secondaryCenterKeyCode = nil
-        layout.isConfigured = true
         saveLayout()
         statusMessage = "4B 레인 키를 '\(label)' 배열로 변경했습니다."
     }
 
-    func lockCurrentAsZeroBaseline(fromReport report: SyncAnalysisReport) {
-        guard report.matchedNotes >= 20, report.silentLaneIndices.isEmpty else {
-            errorMessage = "모든 레인에 충분한 노트가 매칭된 뒤 기준 눈금을 잠글 수 있습니다."
-            return
-        }
-        // Store hardware-only capture bias normalized to `판정 타이밍 조절 = 0` (`B_0 = -rawMean - T`)
-        let biasAtZero = -report.rawTrimmedMeanErrorMs - Double(reportPlayedTiming)
-        var updatedLayout = layout
-        updatedLayout.calibratedCaptureZeroBiasMs = biasAtZero
-        updatedLayout.calibratedCaptureZeroBiasCIHalfWidthMs = nil
-        updatedLayout.calibratedZeroBiasManualLock = true
-        updatedLayout.calibratedJudgmentLineY = layout.judgmentLineY
-        updatedLayout.calibratedDisplayKey = currentDisplayKey
-        if let aspect = lastCapturedWindowAspect {
-            updatedLayout.calibratedWindowAspect = aspect
-        }
-        updatedLayout.calibratedEnvSignature = currentCalibrationEnvSignature
-        updatedLayout.isConfigured = true
-        do {
-            try SyncProfileStore.saveGearLayout(updatedLayout)
-        } catch {
-            layout = SyncProfileStore.loadGearLayout()
-            statusMessage = nil
-            errorMessage = "기준 눈금 저장 실패: \(error.localizedDescription)"
-            return
-        }
-        layout = updatedLayout
-        currentInGameTiming = reportPlayedTiming
-        autoCenterRounds.removeAll()
-        roundsEnvironment = nil
-        lastSavedConvergedRoundNumber = nil
-        currentReportSavedRoundID = nil
-        lastSavedDirectTiming = nil
-        activeStep = .autoCenter
-        lastReport = nil
-        lastReportEnvironment = nil
-        errorMessage = nil
-        statusMessage = String(format: "현재 플레이의 기준 눈금(B₀ %+.1fms, 수동 잠금)을 고정했습니다. 이제 2단계 자동 중점을 시작하세요!", biasAtZero)
+    func proposedBaseline(for report: SyncAnalysisReport) -> Double {
+        let bias = report.zeroBiasLockedFromLabels ? report.captureZeroBiasMs : -report.rawTrimmedMeanErrorMs
+        return bias - Double(reportPlayedTiming)
     }
 
-    func confirmSolvedBaselineAndProceed(fromReport report: SyncAnalysisReport) {
-        let biasAtZero = report.captureZeroBiasMs - Double(reportPlayedTiming)
+    func confirmSolvedBaselineAndProceed(fromReport report: SyncAnalysisReport, allowTemporary: Bool = false) {
+        guard report.sessionMode == .calibrateBaseline,
+              report.matchedNotes >= 20, report.silentLaneIndices.isEmpty else {
+            errorMessage = "1단계에서 모든 레인에 충분한 노트가 매칭된 뒤 기준 눈금을 잠글 수 있습니다."
+            return
+        }
+        guard report.isBaselineCalibrationReliable || allowTemporary else {
+            errorMessage = "기준 눈금을 변경하지 않았습니다. 임시값을 사용하려면 교체를 확인해 주세요."
+            return
+        }
+        let biasAtZero = proposedBaseline(for: report)
         var updatedLayout = layout
         updatedLayout.calibratedCaptureZeroBiasMs = biasAtZero
-        updatedLayout.calibratedCaptureZeroBiasCIHalfWidthMs = report.zeroBiasCIHalfWidthMs
+        updatedLayout.calibratedCaptureZeroBiasCIHalfWidthMs = report.zeroBiasLockedFromLabels ? report.zeroBiasCIHalfWidthMs : nil
         updatedLayout.calibratedZeroBiasManualLock = !report.isBaselineCalibrationReliable
         updatedLayout.calibratedJudgmentLineY = layout.judgmentLineY
         updatedLayout.calibratedDisplayKey = currentDisplayKey
@@ -963,6 +961,7 @@ final class SyncCalibratorViewModel: ObservableObject {
             updatedLayout.calibratedWindowAspect = aspect
         }
         updatedLayout.calibratedEnvSignature = currentCalibrationEnvSignature
+        updatedLayout.isJudgmentLineConfirmed = true
         updatedLayout.isConfigured = true
         do {
             try SyncProfileStore.saveGearLayout(updatedLayout)
@@ -983,19 +982,15 @@ final class SyncCalibratorViewModel: ObservableObject {
         lastReport = nil
         lastReportEnvironment = nil
         errorMessage = nil
-        statusMessage = String(format: "기준 눈금(B₀ %+.1fms)이 고정되었습니다. 이제 인게임 FAST/SLOW를 끄고 2단계 자동 중점을 시작해 주세요!", biasAtZero)
+        statusMessage = report.isBaselineCalibrationReliable
+            ? String(format: "기준 눈금(B₀ %+.1fms)을 고정했습니다. 인게임 FAST/SLOW를 끄고 2단계를 시작해 주세요.", biasAtZero)
+            : String(format: "임시 B₀ %+.1fms를 저장했습니다. 2단계 결과도 임시로 표시됩니다. 안정된 환경에서 1단계를 다시 측정해 주세요.", biasAtZero)
     }
 
     func clearZeroBaseline() {
         guard !isBusyMeasuring else { return }
         var clearedLayout = layout
-        clearedLayout.calibratedCaptureZeroBiasMs = nil
-        clearedLayout.calibratedCaptureZeroBiasCIHalfWidthMs = nil
-        clearedLayout.calibratedZeroBiasManualLock = nil
-        clearedLayout.calibratedJudgmentLineY = nil
-        clearedLayout.calibratedDisplayKey = nil
-        clearedLayout.calibratedWindowAspect = nil
-        clearedLayout.calibratedEnvSignature = nil
+        clearedLayout.clearCalibrationPreservingJudgmentLine()
 
         // Persist cleared layout FIRST so disk write failures never leave UI pretending B₀ was cleared!
         do {
@@ -1043,7 +1038,8 @@ final class SyncCalibratorViewModel: ObservableObject {
         suggestedTiming: Int,
         converged: Bool,
         fromReport report: SyncAnalysisReport
-    ) -> AutoCenterRoundRecord {
+    ) -> AutoCenterRoundRecord? {
+        guard canUseAutoCenterReport(report) else { return nil }
         let reportEnv = lastReportEnvironment ?? currentEnvironmentSnapshot
         if let existingRoundsEnv = roundsEnvironment, existingRoundsEnv.environmentKey != reportEnv.environmentKey {
             autoCenterRounds.removeAll()
@@ -1085,12 +1081,12 @@ final class SyncCalibratorViewModel: ObservableObject {
     }
 
     func applyAutoCenterAdjustment(newTiming: Int, errorMs: Double, fromReport report: SyncAnalysisReport) {
-        let round = upsertCurrentReportRound(
+        guard let round = upsertCurrentReportRound(
             errorMs: errorMs,
             suggestedTiming: newTiming,
             converged: abs(errorMs) <= 1.0,
             fromReport: report
-        )
+        ) else { return }
         lastSavedConvergedRoundNumber = nil
         currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
@@ -1103,12 +1099,12 @@ final class SyncCalibratorViewModel: ObservableObject {
     }
 
     func addAutoCenterSampleKeepingTiming(errorMs: Double, suggestedTiming: Int, fromReport report: SyncAnalysisReport) {
-        let round = upsertCurrentReportRound(
+        guard let round = upsertCurrentReportRound(
             errorMs: errorMs,
             suggestedTiming: suggestedTiming,
             converged: abs(errorMs) <= 1.0,
             fromReport: report
-        )
+        ) else { return }
         lastSavedConvergedRoundNumber = nil
         currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
@@ -1123,12 +1119,12 @@ final class SyncCalibratorViewModel: ObservableObject {
         guard saveCurrentDeviceProfile(timing: timing, fromReport: report, clearReportOnSuccess: false) else {
             return
         }
-        let round = upsertCurrentReportRound(
+        guard let round = upsertCurrentReportRound(
             errorMs: errorMs,
             suggestedTiming: timing,
             converged: true,
             fromReport: report
-        )
+        ) else { return }
         lastSavedConvergedRoundNumber = round.roundNumber
     }
 
@@ -1144,7 +1140,19 @@ final class SyncCalibratorViewModel: ObservableObject {
         autoCenterRounds.removeAll { $0.id == id }
     }
 
+    private func canUseAutoCenterReport(_ report: SyncAnalysisReport) -> Bool {
+        guard report.isEligibleForAutoCenter else {
+            errorMessage = (report.captureQualityIssue?.explanation ?? "측정 품질이 충분하지 않습니다.") + " 이번 라운드를 제외했습니다. 다시 측정해 주세요."
+            return false
+        }
+        return true
+    }
+
     func savePooledAutoCenterTiming(_ summary: PooledTimingSummary) {
+        guard summary == pooledAutoCenterSummary else {
+            errorMessage = "표본 기록이 변경되었습니다. 통합 영점을 다시 확인해 주세요."
+            return
+        }
         let targetEnv = roundsEnvironment ?? currentEnvironmentSnapshot
         let existing = existingProfile(for: targetEnv)
         let savedLatencyMs: Double
@@ -1208,6 +1216,13 @@ final class SyncCalibratorViewModel: ObservableObject {
 
     func startMeasurement() {
         guard !isBusyMeasuring && !isAutoDetecting else { return }
+        guard layout.hasConfirmedJudgmentLine else {
+            isGearSetupExpanded = true
+            prioritizeGearSetupFirst = true
+            statusMessage = nil
+            errorMessage = "노란 판정선 높이가 아직 확정되지 않았습니다. 곡 플레이 중(키 가이드가 사라진 뒤) '기어 + 판정선 자동 감지'를 다시 누르거나 아래 '노란 판정선 높이' 슬라이더를 맞춰 주세요."
+            return
+        }
         if activeStep == .autoCenter && !hasLockedZeroBaseline {
             errorMessage = "먼저 1단계에서 기준 눈금(B₀)을 1회 맞춰 주세요."
             activeStep = .calibrateBaseline
@@ -1231,7 +1246,9 @@ final class SyncCalibratorViewModel: ObservableObject {
         currentReportSavedRoundID = nil
         lastSavedDirectTiming = nil
         let isBaseline = (activeStep == .calibrateBaseline)
-        statusMessage = "DJMAX 게임 창과 캡처 스트림을 준비 중..."
+        statusMessage = (isBaseline && !LiveSyncCalibrator.isVisionOCRWarmedUp)
+            ? "1단계 OCR 엔진 초기화 중... (최초 1회, 준비 취소 가능)"
+            : "DJMAX 게임 창과 캡처 스트림을 준비 중..."
         isPreparing = true
         isMeasuring = true
         activeMeasurementEnvironment = currentEnvironmentSnapshot
@@ -1239,6 +1256,12 @@ final class SyncCalibratorViewModel: ObservableObject {
         let token = measurementToken
 
         let activeLayout = layout
+        let onPhase: @Sendable (String) -> Void = { [weak self] phaseMsg in
+            Task { @MainActor [weak self] in
+                guard let self, self.measurementToken == token, self.isPreparing else { return }
+                self.statusMessage = phaseMsg
+            }
+        }
         let onTel: @Sendable (LiveSyncTelemetry) -> Void = { [weak self] t in
             Task { @MainActor [weak self] in
                 guard let self, self.measurementToken == token, self.isMeasuring else { return }
@@ -1248,6 +1271,8 @@ final class SyncCalibratorViewModel: ObservableObject {
         let onErr: @Sendable (String) -> Void = { [weak self] msg in
             Task { @MainActor [weak self] in
                 guard let self, self.measurementToken == token, self.isMeasuring else { return }
+                self.measurementToken &+= 1
+                self.activeCalibratorGeneration = nil
                 self.isPreparing = false
                 self.isMeasuring = false
                 self.isStopping = false
@@ -1281,11 +1306,12 @@ final class SyncCalibratorViewModel: ObservableObject {
                 try await self.calibrator.start(
                     layout: activeLayout,
                     enableVisionOCR: isBaseline,
+                    onPreparationPhaseChanged: onPhase,
                     onGameWindowContext: onCtx,
                     onStreamError: onErr,
                     onTelemetry: onTel
                 )
-                // If this start attempt was superseded while awaiting window/stream setup, `LiveSyncCalibrator`
+                // If this start attempt was superseded while awaiting OCR warmup or window/stream setup, `LiveSyncCalibrator`
                 // has already aborted its own stale generation without touching the new session — NEVER read
                 // `currentSessionGeneration` here or call `cancel()`, which would kill the newly restarted session!
                 guard self.measurementToken == token else { return }
@@ -1303,6 +1329,9 @@ final class SyncCalibratorViewModel: ObservableObject {
                 self.refreshPermissions()
             } catch {
                 guard self.measurementToken == token, self.isMeasuring else { return }
+                // Fully reset ALL measurement flags AND advance `measurementToken` so stale async callbacks
+                // from a timed-out/failed start can NEVER collide with a subsequent retry.
+                self.measurementToken &+= 1
                 self.activeCalibratorGeneration = nil
                 self.isPreparing = false
                 self.isMeasuring = false
@@ -1313,6 +1342,25 @@ final class SyncCalibratorViewModel: ObservableObject {
                 self.errorMessage = error.localizedDescription
                 self.statusMessage = nil
             }
+        }
+    }
+
+    func cancelPreparingMeasurement() {
+        guard isPreparing && !isStopping else { return }
+        measurementToken &+= 1
+        activeCalibratorGeneration = nil
+        isPreparing = false
+        isMeasuring = false
+        isStopping = false
+        telemetry = nil
+        activeMeasurementEnvironment = nil
+        errorMessage = nil
+        statusMessage = "측정 준비를 취소했습니다."
+        let prevCancel = pendingCancelTask
+        let cal = calibrator
+        pendingCancelTask = Task {
+            await prevCancel?.value
+            await cal.cancel()
         }
     }
 
@@ -1444,6 +1492,7 @@ final class SyncCalibratorViewModel: ObservableObject {
                     updatedLayout.calibratedWindowAspect = aspect
                 }
                 updatedLayout.calibratedEnvSignature = self.currentCalibrationEnvSignature
+                updatedLayout.isJudgmentLineConfirmed = true
                 updatedLayout.isConfigured = true
                 do {
                     try SyncProfileStore.saveGearLayout(updatedLayout)
@@ -1478,36 +1527,15 @@ final class SyncCalibratorViewModel: ObservableObject {
         fromReport report: SyncAnalysisReport? = nil,
         clearReportOnSuccess: Bool = false
     ) -> Bool {
+        if let report, !canUseAutoCenterReport(report) { return false }
         let targetEnv = (report != nil ? lastReportEnvironment : nil) ?? currentEnvironmentSnapshot
         let existing = existingProfile(for: targetEnv)
         let resolvedBiasAtZero: Double
         let resolvedMeasuredMeanMs: Double?
 
         if let report {
-            // Re-derive hardware-only B_0 using the user-confirmed `reportPlayedTiming` in case they fixed it on the report card!
-            resolvedBiasAtZero = report.zeroBiasLockedFromLabels
-                ? (report.captureZeroBiasMs - Double(reportPlayedTiming))
-                : report.captureZeroBiasAtTimingZeroMs
-            if report.isBaselineCalibrationReliable {
-                var updatedLayout = layout
-                updatedLayout.calibratedCaptureZeroBiasMs = resolvedBiasAtZero
-                updatedLayout.calibratedCaptureZeroBiasCIHalfWidthMs = report.zeroBiasCIHalfWidthMs
-                updatedLayout.calibratedZeroBiasManualLock = false
-                updatedLayout.calibratedJudgmentLineY = layout.judgmentLineY
-                updatedLayout.calibratedDisplayKey = currentDisplayKey
-                if let aspect = lastCapturedWindowAspect {
-                    updatedLayout.calibratedWindowAspect = aspect
-                }
-                updatedLayout.calibratedEnvSignature = currentCalibrationEnvSignature
-                do {
-                    try SyncProfileStore.saveGearLayout(updatedLayout)
-                    layout = updatedLayout
-                } catch {
-                    layout = SyncProfileStore.loadGearLayout()
-                    errorMessage = "기어·눈금 설정 저장 실패: \(error.localizedDescription)"
-                    return false
-                }
-            }
+            // Only eligible Step 2 reports reach this path. A profile save never changes the baseline.
+            resolvedBiasAtZero = report.captureZeroBiasAtTimingZeroMs
             let timingCorrectionShift = report.zeroBiasLockedFromLabels
                 ? 0.0
                 : Double(reportPlayedTiming - report.currentInGameTiming)
@@ -1529,13 +1557,9 @@ final class SyncCalibratorViewModel: ObservableObject {
 
         let baselineVerified: Bool?
         if let report {
-            if report.sessionMode == .autoCenter {
-                baselineVerified = !report.isBaselineUnverifiedWarning
-                    && !report.isBaselineEnvMismatchWarning
-                    && isCurrentBaselineVerified
-            } else {
-                baselineVerified = report.isBaselineCalibrationReliable
-            }
+            baselineVerified = !report.isBaselineUnverifiedWarning
+                && !report.isBaselineEnvMismatchWarning
+                && isCurrentBaselineVerified
         } else {
             // Whenever a B₀ is currently locked, ALWAYS reflect its current verification status so switching
             // from a verified B₀ to a manual-lock or unverified B₀ never inherits stale `true` from an old profile!
@@ -1630,6 +1654,7 @@ struct SyncCalibratorView: View {
     }
 
     @StateObject private var vm: SyncCalibratorViewModel
+    @State private var confirmingTemporaryBaseline = false
     let hardware: HardwareProfile
     let audioTelemetry: AudioDeviceTelemetry?
     let activeBufferFrames: UInt32
@@ -2282,16 +2307,35 @@ struct SyncCalibratorView: View {
                     .tint(isBaselineStep ? .orange : .accentColor)
                     .controlSize(.large)
                     .disabled(vm.isStopping || vm.isAutoDetecting)
+                } else if vm.isPreparing {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(isBaselineStep && !LiveSyncCalibrator.isVisionOCRWarmedUp
+                                ? "OCR 준비 중..."
+                                : "캡처 준비 중...")
+                                .font(.headline)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.secondary.opacity(0.16))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                        Button("준비 취소") {
+                            vm.cancelPreparingMeasurement()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                    }
                 } else {
                     Button {
                         vm.stopAndAnalyze()
                     } label: {
                         Label(
-                            vm.isPreparing
-                                ? "캡처 준비 중..."
-                                : (vm.isStopping
-                                    ? "분석 중..."
-                                    : (isBaselineStep ? "교정 종료 및 눈금 저장" : "측정 종료 및 영점 계산")),
+                            vm.isStopping
+                                ? "분석 중..."
+                                : (isBaselineStep ? "교정 종료 및 눈금 저장" : "측정 종료 및 영점 계산"),
                             systemImage: "stop.circle.fill"
                         )
                         .font(.headline)
@@ -2301,7 +2345,7 @@ struct SyncCalibratorView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
                     .controlSize(.large)
-                    .disabled(vm.isPreparing || vm.isStopping)
+                    .disabled(vm.isStopping)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -2635,6 +2679,45 @@ struct SyncCalibratorView: View {
 
     // MARK: - 3. Precision Analysis Report
 
+    @ViewBuilder
+    private func baselineActions(_ report: SyncAnalysisReport) -> some View {
+        if report.isBaselineCalibrationReliable {
+            Button {
+                vm.confirmSolvedBaselineAndProceed(fromReport: report)
+            } label: {
+                Label("2단계 자동 중점으로 이동", systemImage: "arrow.right.circle.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.green)
+            .controlSize(.large)
+        } else {
+            let previous = vm.layout.calibratedCaptureZeroBiasMs
+            let proposed = vm.proposedBaseline(for: report)
+            let title = previous == nil ? "임시 B₀ 저장" : "임시 B₀로 교체"
+            VStack(alignment: .trailing, spacing: 6) {
+                if let previous {
+                    Button(String(format: "기존 B₀(%+.1fms)로 2단계 진행", previous)) {
+                        vm.selectStep(.autoCenter)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                Button(title) { confirmingTemporaryBaseline = true }
+                    .tint(.orange)
+                    .disabled(report.matchedNotes < 20 || !report.silentLaneIndices.isEmpty)
+                    .alert("임시 기준 눈금을 저장할까요?", isPresented: $confirmingTemporaryBaseline) {
+                        Button(title, role: .destructive) {
+                            vm.confirmSolvedBaselineAndProceed(fromReport: report, allowTemporary: true)
+                        }
+                        Button("취소", role: .cancel) {}
+                    } message: {
+                        let change = previous.map { String(format: "기존 B₀ %+.1fms → ", $0) } ?? ""
+                        let assumption = report.zeroBiasLockedFromLabels ? "" : "이번 플레이가 정확히 정중앙이었다고 가정합니다. "
+                        Text(change + String(format: "임시 B₀ %+.1fms\n", proposed) + assumption + "2단계 결과도 임시로 표시됩니다. 안정된 환경에서 재측정을 권장합니다.")
+                    }
+            }
+        }
+    }
+
     private func analysisReportSection(_ r: SyncAnalysisReport) -> some View {
         // Single source of truth for live error, real DJMAX RATE recommendation, and margins across the ENTIRE card!
         let activeWindow = vm.effectiveJudgmentWindow(for: r)
@@ -2666,9 +2749,9 @@ struct SyncCalibratorView: View {
         let finalConvergedTiming = (isWithin1Ms || isRateOptimalAtCurrent) ? vm.reportPlayedTiming : (bracketTarget ?? vm.reportPlayedTiming)
         let isSevereLowMatch = r.isSevereMatchFailure
         let displayedMatchRatioPct = (r.detectedArrivals >= 40 ? min(r.matchRatio, r.arrivalMatchRatio) : r.matchRatio) * 100.0
-        let isAutoCenterQualityOK = r.matchedNotes >= 80 && r.robustJitterMs <= 30.0 && r.blindLaneIndices.isEmpty && !r.isSevereDetectionFailure && !r.isPeriodicAmbiguityWarning && !isSevereLowMatch
+        let isAutoCenterQualityOK = r.isEligibleForAutoCenter
         let twoSidedOK = r.isBaselineCalibrationReliable
-        let hasTwoSidedButWideCI = r.zeroBiasLockedFromLabels && !r.isBaselineCalibrationReliable && r.matchedFastLabelHits >= 8 && r.matchedSlowLabelHits >= 8
+        let hasBothLabels = r.zeroBiasLockedFromLabels && r.matchedFastLabelHits >= 8 && r.matchedSlowLabelHits >= 8
 
         let unifiedBottomDiagnosis: String = {
             if !r.silentLaneIndices.isEmpty || !r.blindLaneIndices.isEmpty || r.isSevereDetectionFailure || !r.hasCalibratedZeroBias {
@@ -2685,6 +2768,7 @@ struct SyncCalibratorView: View {
                 }
                 return r.diagnosisText
             }
+            if r.captureQualityIssue != nil { return r.diagnosisText }
             if !isAutoCenterQualityOK {
                 return "표본이 부족하거나(\(r.matchedNotes)노트) 흔들림이 큽니다(±\(String(format: "%.1f", r.robustJitterMs))ms). 1곡을 끝까지 다시 쳐 주세요."
             }
@@ -2746,7 +2830,7 @@ struct SyncCalibratorView: View {
                     .clipShape(Capsule())
             }
 
-            // Non-blocking advisory banners for low detection, low match rate, chatter sensitivity, periodic ambiguity, or low FPS
+            // Report matching and capture issues before offering actions for this round.
             if r.isLowDetectionWarning && !r.isSevereDetectionFailure && r.silentLaneIndices.isEmpty && r.blindLaneIndices.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "eye.trianglebadge.exclamationmark")
@@ -2849,12 +2933,51 @@ struct SyncCalibratorView: View {
                 .background(Color.orange.opacity(0.10))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
-            if let fps = r.captureAverageFPS, fps < 45.0 {
+            if r.captureQualityIssue == .insufficientSamples {
+                let reference = r.sessionAverageFPS.map { String(format: " 대기 시간을 포함한 전체 평균은 %.0ffps입니다.", $0) } ?? ""
+                Text("실제 플레이 구간의 캡처 속도를 확인하기에 표본이 부족합니다." + reference)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if let fps = r.captureAverageFPS, fps < SyncCaptureQualityThresholds.lowCaptureFPS {
                 HStack(spacing: 8) {
                     Image(systemName: "gauge.with.dots.needle.0percent")
                         .font(.caption)
                         .foregroundStyle(.orange)
-                    Text(String(format: "캡처 속도가 낮았습니다 (평균 %.0ffps). 고배속 곡에서는 노트가 누락될 수 있으니 저전력 모드를 끄거나 배속을 소폭 낮춰 측정해 주세요.", fps))
+                    Text(String(format: "실플레이 캡처 속도가 낮았습니다 (평균 %.0ffps). 고배속 곡에서는 노트가 누락될 수 있으니 저전력 모드를 끄거나 배속을 소폭 낮춰 측정해 주세요.", fps))
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(9)
+                .background(Color.orange.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            if let gaps = r.captureGapStats,
+               r.isSustainedCaptureDropWarning || gaps.activePlaySevereStallCount > 0 {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.badge.exclamationmark")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text({
+                        var parts: [String] = []
+                        if r.isSustainedCaptureDropWarning && !gaps.hasRepeatedStalls {
+                            parts.append(String(
+                                format: "실플레이 프레임 간격 p99 %.1fms · 25ms+ 공백 %d회(%.1f%%)",
+                                gaps.activePlayP99FrameGapMs,
+                                gaps.activePlayLongGapCount,
+                                gaps.activePlayLongGapRatio * 100.0
+                            ))
+                        }
+                        if gaps.activePlaySevereStallCount > 0 {
+                            parts.append(String(
+                                format: "500ms+ 장시간 멈춤 %d회(최대 %.0fms)",
+                                gaps.activePlaySevereStallCount,
+                                gaps.activePlayMaxSevereStallMs
+                            ))
+                        }
+                        return "플레이 중 화면 캡처 끊김이 관측되었습니다 (\(parts.joined(separator: " / "))). 1단계 B₀ 교정 중이라면 안정된 상태에서 1회 재확인을 권장합니다."
+                    }())
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2940,13 +3063,24 @@ struct SyncCalibratorView: View {
                                 Text("양쪽 경계(매칭 FAST \(r.matchedFastLabelHits)회 / SLOW \(r.matchedSlowLabelHits)회)가 충분히 모였습니다. 이제 인게임 FAST/SLOW를 끄고 2단계 자동 중점으로 넘어가세요.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                            } else if hasTwoSidedButWideCI {
+                            } else if let issue = r.captureQualityIssue {
+                                Text("캡처 품질 문제로 기준 눈금 자동 저장을 보류했습니다")
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.orange)
+                                Text(issue.explanation + " 기존 설정은 유지됩니다. 안정된 상태에서 다시 측정해 주세요.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if hasBothLabels && (r.zeroBiasCIHalfWidthMs ?? 0) > 3.0 && !isSevereLowMatch {
                                 Text(String(format: "기준 눈금 오차 범위가 넓어 자동 저장 보류 (임시 B₀ %+.1fms · 오차 %@)", liveB0, ciText))
                                     .font(.subheadline.bold())
                                     .foregroundStyle(.orange)
                                 Text("너무 극단적으로 빠르거나 늦게만 치면 경계가 정확히 잡히지 않습니다. MAX 100%와 FAST/SLOW 경계에 살짝 걸쳐 치면 정밀도 ±3ms 이내로 자동 고정됩니다(기존 기준 눈금은 보존됨).")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                            } else if hasBothLabels || isSevereLowMatch {
+                                Text(r.diagnosisText)
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
                             } else if r.zeroBiasLockedFromLabels {
                                 Text("한쪽 경계 표본이 부족합니다 (매칭 FAST \(r.matchedFastLabelHits)회 / SLOW \(r.matchedSlowLabelHits)회)")
                                     .font(.subheadline.bold())
@@ -2964,32 +3098,7 @@ struct SyncCalibratorView: View {
                             }
                         }
                         Spacer()
-                        VStack(alignment: .trailing, spacing: 6) {
-                            if twoSidedOK {
-                                Button {
-                                    vm.confirmSolvedBaselineAndProceed(fromReport: r)
-                                } label: {
-                                    Label("2단계: 자동 중점으로 이동", systemImage: "arrow.right.circle.fill")
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.green)
-                                .controlSize(.large)
-                            } else if r.zeroBiasLockedFromLabels {
-                                Button("이 눈금으로 2단계 진행") {
-                                    vm.confirmSolvedBaselineAndProceed(fromReport: r)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.orange)
-                            } else {
-                                Button("현재를 기준(0ms)으로 잠그기") {
-                                    vm.lockCurrentAsZeroBaseline(fromReport: r)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.orange)
-                                .disabled(r.matchedNotes < 20)
-                                .help("FAST/SLOW 글자가 인식되지 않을 때, 방금 친 플레이가 인게임에서 정확히 정중앙(0ms)이었다고 가정하고 수동으로 기준을 잠그는 비상용 기능입니다.")
-                            }
-                        }
+                        baselineActions(r)
                     }
 
                     HStack(spacing: 10) {
@@ -3032,7 +3141,14 @@ struct SyncCalibratorView: View {
                         .font(.title2)
                         .foregroundStyle(.orange)
                     VStack(alignment: .leading, spacing: 4) {
-                        if r.isPeriodicAmbiguityWarning {
+                        if let issue = r.captureQualityIssue {
+                            Text("이번 라운드는 통합 영점에서 제외됩니다")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.orange)
+                            Text(issue.explanation + " 안정된 상태에서 다시 측정해 주세요.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if r.isPeriodicAmbiguityWarning {
                             Text("반복 연타 위주라 위상 밀림 가능성이 있어 추천을 보류했습니다")
                                 .font(.subheadline.bold())
                                 .foregroundStyle(.orange)
@@ -3544,20 +3660,30 @@ struct SyncCalibratorView: View {
                             .font(.headline)
                             .lineLimit(1)
                         if !vm.isGearSetupExpanded {
-                            Text(String(
-                                format: "완료: %@ (%@) · 기어 %.0f~%.0f%% · 판정선 %.1f%%",
-                                vm.layout.buttonMode.rawValue,
-                                keySummary,
-                                vm.layout.gearLeft * 100,
-                                vm.layout.gearRight * 100,
-                                vm.layout.judgmentLineY * 100
-                            ))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.green)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.12))
-                            .clipShape(Capsule())
+                            if vm.layout.hasConfirmedJudgmentLine {
+                                Text(String(
+                                    format: "완료: %@ (%@) · 기어 %.0f~%.0f%% · 판정선 %.1f%%",
+                                    vm.layout.buttonMode.rawValue,
+                                    keySummary,
+                                    vm.layout.gearLeft * 100,
+                                    vm.layout.gearRight * 100,
+                                    vm.layout.judgmentLineY * 100
+                                ))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.12))
+                                .clipShape(Capsule())
+                            } else {
+                                Text("판정선 확정 필요 · 펼쳐서 확인")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.14))
+                                    .clipShape(Capsule())
+                            }
                         }
                         Spacer()
                         Text(vm.isGearSetupExpanded ? "접기" : "위치 / 키 수정")

@@ -144,6 +144,8 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
     public var calibratedCaptureZeroBiasCIHalfWidthMs: Double?
     /// True when `calibratedCaptureZeroBiasMs` was locked manually without verified two-sided FAST/SLOW boundaries.
     public var calibratedZeroBiasManualLock: Bool?
+    /// Explicit judgment-line confirmation flag. `nil` on legacy configs saved before this field existed.
+    public var isJudgmentLineConfirmed: Bool?
 
     public init(
         buttonMode: SyncButtonMode = .fourB,
@@ -161,7 +163,8 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         judgmentWindow: SyncJudgmentWindow? = nil,
         calibratedEnvSignature: String? = nil,
         calibratedCaptureZeroBiasCIHalfWidthMs: Double? = nil,
-        calibratedZeroBiasManualLock: Bool? = nil
+        calibratedZeroBiasManualLock: Bool? = nil,
+        isJudgmentLineConfirmed: Bool? = nil
     ) {
         self.buttonMode = buttonMode
         self.gearLeft = gearLeft
@@ -186,6 +189,7 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         self.calibratedEnvSignature = calibratedEnvSignature
         self.calibratedCaptureZeroBiasCIHalfWidthMs = calibratedCaptureZeroBiasCIHalfWidthMs
         self.calibratedZeroBiasManualLock = calibratedZeroBiasManualLock
+        self.isJudgmentLineConfirmed = isJudgmentLineConfirmed
     }
 
     public static func makeCalibrationEnvSignature(
@@ -251,7 +255,28 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         return map
     }
 
+    /// Whether the yellow judgment-line height has been explicitly confirmed via multi-frame consensus,
+    /// manual slider adjustment, or a previously calibrated `B₀` / calibrated judgment line record.
+    /// Intentionally does NOT infer confirmation solely from `isConfigured` (which legacy key presets also set).
+    public var hasConfirmedJudgmentLine: Bool {
+        if let isJudgmentLineConfirmed { return isJudgmentLineConfirmed }
+        return calibratedCaptureZeroBiasMs != nil || calibratedJudgmentLineY != nil
+    }
+
+    public mutating func clearCalibrationPreservingJudgmentLine() {
+        // Resolve legacy confirmation while its only evidence (the old B₀) still exists.
+        isJudgmentLineConfirmed = hasConfirmedJudgmentLine
+        calibratedCaptureZeroBiasMs = nil
+        calibratedCaptureZeroBiasCIHalfWidthMs = nil
+        calibratedZeroBiasManualLock = nil
+        calibratedJudgmentLineY = nil
+        calibratedDisplayKey = nil
+        calibratedWindowAspect = nil
+        calibratedEnvSignature = nil
+    }
+
     public var hasBeenConfigured: Bool {
+        guard hasConfirmedJudgmentLine else { return false }
         if let isConfigured { return isConfigured }
         return calibratedCaptureZeroBiasMs != nil || abs(gearLeft - 0.31) > 0.005 || abs(gearRight - 0.69) > 0.005
     }
@@ -404,6 +429,9 @@ public enum DeviceSyncRecommendation: Sendable, Equatable {
             let deltaStr = String(format: "%+.1fms", deltaMs)
             if ref.isBaselineVerified == false {
                 return "임시 환산: 판정 타이밍 \(sign) (미검증 B₀ 프로필 기준 · 오디오 \(deltaStr), 1단계 재교정 권장)"
+            }
+            if ref.isBaselineVerified == nil {
+                return "임시 환산: 판정 타이밍 \(sign) (검증 기록 없는 프로필 기준 · 오디오 \(deltaStr), 1단계 재교정 권장)"
             }
             if displayMatched {
                 return "자동 환산 추천: 판정 타이밍 \(sign) (\(ref.audioDeviceName) 대비 오디오 \(deltaStr))"
@@ -601,13 +629,13 @@ public struct SyncProfileStore {
         if let exact {
             let comparableLatency = latencyForProfileModel(exact)
             let bufferDeltaMs = comparableLatency - exact.measuredAudioLatencyMs
-            let isExactVerified = (exact.isBaselineVerified != false)
+            let isExactVerified = (exact.isBaselineVerified == true)
             // If ASIO buffer size or driver latency changed on the same device (>= 0.5ms), convert automatically!
             if abs(bufferDeltaMs) >= 0.5 {
                 let converted = exact.judgmentTiming - Int(bufferDeltaMs.rounded())
                 let clamped = max(-100, min(100, converted))
                 // If converting a legacy v1 profile across a buffer change where v1 and v2 models diverge,
-                // OR converting from an unverified B₀ profile, mark temporary (`displayMatched: false`)!
+                // OR converting from a profile without explicit verified B₀ (`nil` or `false`), mark temporary (`displayMatched: false`)!
                 let isLegacyModelDivergence = ((exact.latencyModelVersion ?? 1) < 2)
                     && (currentLegacyAudioLatencyMs != nil)
                     && abs(currentAudioLatencyMs - (currentLegacyAudioLatencyMs ?? currentAudioLatencyMs)) >= 0.5
@@ -633,18 +661,23 @@ public struct SyncProfileStore {
             return .exactSaved(exact)
         }
 
-        // Prefer a verified saved profile on the exact same display, refresh rate, and audio backend so display,
-        // backend, and verified B₀ trust all carry over cleanly; fall back to unverified only if no verified exists.
-        let verifiedProfiles = sortedProfiles.filter { $0.isBaselineVerified != false }
+        // Strict verification priority within each environment tier:
+        // explicit verified (`true`) > unrecorded manual/legacy (`nil`) > explicitly unverified (`false`).
+        let verifiedProfiles = sortedProfiles.filter { $0.isBaselineVerified == true }
+        let unrecordedProfiles = sortedProfiles.filter { $0.isBaselineVerified == nil }
+        let unverifiedProfiles = sortedProfiles.filter { $0.isBaselineVerified == false }
+
+        func pickBestReference(matching predicate: (DeviceSyncProfile) -> Bool) -> DeviceSyncProfile? {
+            verifiedProfiles.first(where: predicate)
+                ?? unrecordedProfiles.first(where: predicate)
+                ?? unverifiedProfiles.first(where: predicate)
+        }
+
         let reference: DeviceSyncProfile? =
-            verifiedProfiles.first(where: { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz && backendMatches($0) })
-            ?? sortedProfiles.first(where: { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz && backendMatches($0) })
-            ?? verifiedProfiles.first(where: { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz })
-            ?? sortedProfiles.first(where: { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz })
-            ?? verifiedProfiles.first(where: { $0.displayName == displayName })
-            ?? sortedProfiles.first(where: { $0.displayName == displayName })
-            ?? verifiedProfiles.first
-            ?? sortedProfiles.first
+            pickBestReference(matching: { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz && backendMatches($0) })
+            ?? pickBestReference(matching: { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz })
+            ?? pickBestReference(matching: { $0.displayName == displayName })
+            ?? pickBestReference(matching: { _ in true })
 
         guard let ref = reference else {
             return .uncalibrated(currentAudioLatencyMs: currentAudioLatencyMs)
@@ -659,7 +692,7 @@ public struct SyncProfileStore {
         let isLegacyCrossModel = ((ref.latencyModelVersion ?? 1) < 2)
             && (currentLegacyAudioLatencyMs != nil)
             && abs(currentAudioLatencyMs - (currentLegacyAudioLatencyMs ?? currentAudioLatencyMs)) >= 0.5
-        let isRefVerified = (ref.isBaselineVerified != false)
+        let isRefVerified = (ref.isBaselineVerified == true)
         let displayMatched = (ref.displayName == displayName && ref.displayRefreshHz == displayRefreshHz && backendMatches(ref))
             && !isLegacyCrossModel
             && isRefVerified

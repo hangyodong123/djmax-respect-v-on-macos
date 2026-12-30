@@ -3721,59 +3721,61 @@ struct DJMAXCoreTests {
         #expect(events == ["start", "end", "restore"])
     }
 
-    @Test("Dim judgment bar (lum 48..53) over varying BGA gaps still blocks upper key-guide false lock")
-    func testDimJudgmentBarBlocksGuideFalseLock() {
-        let w = 1280
-        let h = 752
-        func makeFrame(hasBar: Bool, hasGuide: Bool, barLum: UInt32, guideLum: UInt32, gapLum: UInt32) -> CGImage {
-            let ctx = CGContext(
-                data: nil,
-                width: w,
-                height: h,
-                bitsPerComponent: 8,
-                bytesPerRow: w * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-            )!
-            let p = ctx.data!.assumingMemoryBound(to: UInt32.self)
-            for y in 0..<h {
-                for x in 0..<w {
-                    var v: UInt32 = 90
-                    if 467..<813 ~= x {
-                        v = y < 474 ? 8 : (y < 528 ? gapLum : 32)
-                        if hasBar && abs(y - 528) <= 3 { v = barLum }
-                        if hasGuide && abs(y - 467) <= 3 { v = guideLum }
-                    }
-                    p[y * w + x] = 0xff000000 + v * 0x010101
-                }
-            }
-            return ctx.makeImage()!
+    private func judgmentBarFrame(bar: UInt32, deck: UInt32, guide: UInt32?, gap: UInt32) -> CGImage {
+        let w = 1280, h = 752
+        let ctx = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        )!
+        let pixels = ctx.data!.assumingMemoryBound(to: UInt32.self)
+        pixels.update(repeating: 0xff5a5a5a, count: w * h)
+        for y in 0..<h {
+            var shade: UInt32 = y < 474 ? 8 : (y < 528 ? gap : deck)
+            if abs(y - 528) <= 3 { shade = bar }
+            if let guide, abs(y - 467) <= 3 { shade = guide }
+            pixels.advanced(by: y * w + 467).update(repeating: 0xff000000 + shade * 0x010101, count: 813 - 467)
         }
+        return ctx.makeImage()!
+    }
 
-        for dim: UInt32 in [48, 50, 53, 54, 60, 80, 110] {
-            var cleanFrames: [CGImage] = []
-            var guideFrames: [CGImage] = []
-            for i in 0..<5 {
-                let guideLum = UInt32(150 + i * 5)
-                let gapLum = UInt32(22 + i * 2)
-                cleanFrames.append(makeFrame(hasBar: true, hasGuide: false, barLum: dim, guideLum: guideLum, gapLum: gapLum))
-                guideFrames.append(makeFrame(hasBar: true, hasGuide: true, barLum: dim, guideLum: guideLum, gapLum: gapLum))
+    @Test("A dim bar stays separate from the key deck at the previous 35/36 luminance boundary")
+    func testJudgmentBarDeckBoundary() throws {
+        for deck: UInt32 in [35, 36] {
+            let clean = judgmentBarFrame(bar: 50, deck: deck, guide: nil, gap: 26)
+            let bounds = try #require(LiveSyncCalibrator.autoDetectGearHorizontalBounds(from: clean))
+            let geometry = try #require(LiveSyncCalibrator.autoDetectGearGeometry(from: clean))
+            #expect(geometry.left == bounds.left && geometry.right == bounds.right)
+            let y = try #require(geometry.judgmentLineY)
+            #expect(abs(y * 752 - 528) <= 1)
+            let overlay = judgmentBarFrame(bar: 50, deck: deck, guide: 160, gap: 26)
+            let result = try #require(LiveSyncCalibrator.autoDetectGearGeometry(from: overlay))
+            #expect(result.judgmentLineY == nil)
+        }
+    }
+
+    @Test("Dim judgment bars over varying BGA gaps and deck shades block upper key-guide false locks")
+    func testDimJudgmentBarBlocksGuideFalseLock() throws {
+        for bar: UInt32 in [48, 50, 53, 54, 60, 80, 110] {
+            // Cover all 42 pairs meeting the detector's minimum contrast of 10.
+            for deck: UInt32 in [32, 35, 36, 38, 40, 42, 45] where bar >= deck + 10 {
+                var cleanFrames: [CGImage] = []
+                var guideFrames: [CGImage] = []
+                for i in 0..<5 {
+                    let guide = UInt32(150 + i * 5)
+                    let gap = UInt32(22 + i * 2)
+                    cleanFrames.append(judgmentBarFrame(bar: bar, deck: deck, guide: nil, gap: gap))
+                    guideFrames.append(judgmentBarFrame(bar: bar, deck: deck, guide: guide, gap: gap))
+                }
+                let clean = try #require(LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: cleanFrames))
+                #expect(clean.agreedFrames == 5)
+                #expect(clean.judgmentLineAgreedFrames == 5)
+                let y = try #require(clean.judgmentLineY)
+                #expect(abs(y * 752 - 528) <= 1, "bar \(bar), deck \(deck)")
+                let overlay = try #require(LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: guideFrames))
+                #expect(overlay.agreedFrames == 5)
+                #expect(overlay.judgmentLineY == nil, "bar \(bar), deck \(deck)")
             }
-
-            let cleanConsensus = LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: cleanFrames)
-            #expect(cleanConsensus != nil)
-            #expect(cleanConsensus?.agreedFrames == 5)
-            #expect(cleanConsensus?.judgmentLineAgreedFrames == 5)
-            if let jy = cleanConsensus?.judgmentLineY {
-                #expect(abs(jy - 0.702) <= 0.01)
-            } else {
-                Issue.record("Expected 70.2% detection without guide for dim bar lum=\(dim)")
-            }
-
-            let guideConsensus = LiveSyncCalibrator.autoDetectConsensusGearGeometry(from: guideFrames)
-            #expect(guideConsensus != nil)
-            #expect(guideConsensus?.agreedFrames == 5)
-            #expect(guideConsensus?.judgmentLineY == nil)
         }
     }
 }

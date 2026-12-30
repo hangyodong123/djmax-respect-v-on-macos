@@ -555,6 +555,14 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     /// Attempts to auto-detect the dark play gear horizontal boundaries (`gearLeft`, `gearRight`) from a gameplay snapshot.
     /// Rejects outer window margins/sidebars and prefers the pitch-black interior gear bounded by side rails.
     public static func autoDetectGearHorizontalBounds(from image: CGImage) -> (left: Double, right: Double)? {
+        withGearPixels(from: image, detectHorizontalBounds)
+    }
+
+    // Share one BGRA conversion across both axes. The context owns the bytes for the duration of the scan.
+    private static func withGearPixels<Result>(
+        from image: CGImage,
+        _ scan: (UnsafePointer<UInt8>, Int, Int) -> Result?
+    ) -> Result? {
         let w = image.width
         let h = image.height
         guard w >= 320, h >= 200 else { return nil }
@@ -569,8 +577,14 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         ) else { return nil }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         guard let data = ctx.data else { return nil }
-        let bytes = data.assumingMemoryBound(to: UInt8.self)
+        return withExtendedLifetime(ctx) {
+            scan(data.assumingMemoryBound(to: UInt8.self), w, h)
+        }
+    }
 
+    private static func detectHorizontalBounds(
+        _ bytes: UnsafePointer<UInt8>, width w: Int, height h: Int
+    ) -> (left: Double, right: Double)? {
         // Compute low-percentile vertical luminance across y = 8%..65% of window height so long notes,
         // COMBO digits, and bright key beams don't break the dark lane span while preserving gear side rails.
         let y0 = Int(Double(h) * 0.08)
@@ -731,26 +745,13 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     }
 
     private static func detectGearGeometryDetailed(from image: CGImage) -> DetailedGearGeometry? {
-        guard let horiz = autoDetectGearHorizontalBounds(from: image) else { return nil }
-        let w = image.width
-        let h = image.height
-        guard w >= 320, h >= 200 else {
-            return DetailedGearGeometry(left: horiz.left, right: horiz.right, judgmentLineY: nil, lowerThinBandYs: [])
-        }
-        guard let ctx = CGContext(
-            data: nil,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-        ), let data = ctx.data else {
-            return DetailedGearGeometry(left: horiz.left, right: horiz.right, judgmentLineY: nil, lowerThinBandYs: [])
-        }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        let bytes = data.assumingMemoryBound(to: UInt8.self)
+        withGearPixels(from: image, detectGearGeometry)
+    }
 
+    private static func detectGearGeometry(
+        _ bytes: UnsafePointer<UInt8>, width w: Int, height h: Int
+    ) -> DetailedGearGeometry? {
+        guard let horiz = detectHorizontalBounds(bytes, width: w, height: h) else { return nil }
         let gearW = horiz.right - horiz.left
         let x0 = max(0, Int((horiz.left + gearW * 0.05) * Double(w)))
         let x1 = min(w, Int((horiz.right - gearW * 0.05) * Double(w)))
@@ -805,10 +806,18 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             let p20: Double
             let belowDrop: Double
             let trackP20: Double
+
+            // Keep the key deck outside a dim stripe even when it exceeds the absolute
+            // brightness floor. Use the same local midpoint for thickness and centering.
+            var bandThreshold: Double {
+                max(36.0, p20 * 0.72, p20 - belowDrop * 0.5)
+            }
         }
 
         var rawCandidates: [RowBandCandidate] = []
         rawCandidates.reserveCapacity(scanEnd - scanStart + 1)
+        var trackP20Vals: [Double] = []
+        trackP20Vals.reserveCapacity(trackOffHi - trackOffLo)
         for y in scanStart...scanEnd {
             let p20 = rowP20[y]
             guard p20 >= 36.0 && rowDarkFrac[y] <= 0.18 && rowMean[y] >= 48.0 else { continue }
@@ -828,8 +837,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             let aStart = max(yMin, y - trackOffHi)
             let aEnd = max(aStart + 1, y - trackOffLo)
             var trackDarkSum = 0.0
-            var trackP20Vals: [Double] = []
-            trackP20Vals.reserveCapacity(aEnd - aStart)
+            trackP20Vals.removeAll(keepingCapacity: true)
             for ay in aStart..<aEnd {
                 trackDarkSum += rowDarkFrac[ay]
                 trackP20Vals.append(rowP20[ay])
@@ -894,7 +902,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         // A broad key-deck panel can also end in a strong edge. Only a thin
         // stripe can challenge the winning band on edge strength alone.
         func isThinBand(_ candidate: RowBandCandidate) -> Bool {
-            let threshold = max(36.0, candidate.p20 * 0.72)
+            let threshold = candidate.bandThreshold
             var start = candidate.y
             var end = candidate.y
             while start > yMin && rowP20[start - 1] >= threshold { start -= 1 }
@@ -907,14 +915,14 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             return frac
         }
 
-        var bestY: Int? = distinctPeaks.first?.y
+        var bestPeak = distinctPeaks.first
         if let top1 = distinctPeaks.first {
             let topIsUpperZone = Double(top1.y) / Double(h) < 0.67
             // An isolated guide can sit in the middle of an unbroken lane. Require a
             // visible transition to the key deck for a candidate above the usual band.
             let deckP20 = top1.p20 - top1.belowDrop
             if topIsUpperZone && abs(deckP20 - top1.trackP20) < 10 {
-                bestY = nil
+                bestPeak = nil
             }
             for rival in distinctPeaks.dropFirst() {
                 let minSep = max(18, Int(Double(h) * 0.04))
@@ -945,16 +953,16 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 }
                 let hasDarkTrackBetween = Double(darkGapRows) / Double(gapHi - gapLo) >= 0.35
                 if hasDarkTrackBetween {
-                    bestY = nil
+                    bestPeak = nil
                     break
                 }
             }
         }
 
-        if let peakY = bestY {
+        if let bestPeak {
             // Refine to the geometric vertical center of the contiguous bright judgment-bar band around `peakY`
-            let peakP20 = rowP20[peakY]
-            let bandThresh = max(36.0, peakP20 * 0.72)
+            let peakY = bestPeak.y
+            let bandThresh = bestPeak.bandThreshold
             let maxHalfBand = max(3, Int(Double(h) * 0.018))
             var topY = peakY
             while topY > scanStart && (peakY - topY) < maxHalfBand && rowP20[topY - 1] >= bandThresh && rowDarkFrac[topY - 1] <= 0.18 {
@@ -1187,7 +1195,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     }
 
     deinit {
-        stopTelemetryTimer()
+        telemetryTimer?.cancel()
         stopKeyEventTap()
     }
 
@@ -1419,6 +1427,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         let committed: Bool = stateLock.withLock {
             guard self.sessionGeneration == myGen else { return false }
             self.stream = scStream
+            startTelemetryTimerLocked(forGeneration: myGen)
             return true
         }
         guard committed else {
@@ -1427,8 +1436,6 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             try? await scStream.stopCapture()
             return
         }
-
-        startTelemetryTimer(forGeneration: myGen)
     }
 
     /// Immediately cancels any in-flight or active capture session without running analysis.
@@ -1637,8 +1644,9 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
     // MARK: - Telemetry Timer
 
-    private func startTelemetryTimer(forGeneration gen: UInt64) {
-        stopTelemetryTimer()
+    // Publish the stream and its running timer together under stateLock. A cancelled start
+    // must never stop a newer session's timer or release a suspended dispatch source.
+    private func startTelemetryTimerLocked(forGeneration gen: UInt64) {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
         timer.setEventHandler { [weak self] in
@@ -1663,25 +1671,8 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 cb?(snapshot)
             }
         }
-        let installed: Bool = stateLock.withLock {
-            guard self.sessionGeneration == gen, self.isRunningSession else { return false }
-            self.telemetryTimer = timer
-            return true
-        }
-        if installed {
-            timer.resume()
-        } else {
-            timer.cancel()
-        }
-    }
-
-    private func stopTelemetryTimer() {
-        let timer: DispatchSourceTimer? = stateLock.withLock {
-            let t = self.telemetryTimer
-            self.telemetryTimer = nil
-            return t
-        }
-        timer?.cancel()
+        telemetryTimer = timer
+        timer.resume()
     }
 
     // MARK: - CGEventTap Key Timestamp Capture
@@ -1891,18 +1882,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         }
 
         visionQueue.async { [weak self] in
-            var registeredReq: VNRecognizeTextRequest?
-            defer {
-                self?.stateLock.lock()
-                if self?.sessionGeneration == generation {
-                    self?.isVisionBusy = false
-                    if let r = registeredReq, self?.activeGameplayVisionRequest === r {
-                        self?.activeGameplayVisionRequest = nil
-                    }
-                }
-                self?.stateLock.unlock()
-            }
-            guard let self else { return }
+            guard let self, self.isGenerationCurrent(generation) else { return }
             let req = VNRecognizeTextRequest()
             req.recognitionLevel = .accurate
             req.recognitionLanguages = ["en-US"]
@@ -1917,7 +1897,13 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
                 return true
             }
             guard canProceed else { return }
-            registeredReq = req
+            defer {
+                self.stateLock.withLock {
+                    guard self.sessionGeneration == generation, self.activeGameplayVisionRequest === req else { return }
+                    self.isVisionBusy = false
+                    self.activeGameplayVisionRequest = nil
+                }
+            }
 
             let handler = VNImageRequestHandler(cgImage: croppedCG, options: [:])
             guard (try? handler.perform([req])) != nil,
@@ -2003,9 +1989,6 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
         let ptsSec = CMTimeGetSeconds(pts)
         guard ptsSec.isFinite && ptsSec > 0 else { return }
 
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]]
         let frameInfo = attachments?.first
         // Ignore non-complete ScreenCaptureKit status frames (.blank, .idle, .suspended, .started)
@@ -2016,6 +1999,8 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
             return
         }
 
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
         let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
@@ -2034,11 +2019,6 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
             let safeScale = max(0.5, scale)
             return (Int((Double(rect.width) * safeScale).rounded()), Int((Double(rect.height) * safeScale).rounded()))
         }()
-
-        var resizeAbortCallback: (@Sendable (String) -> Void)?
-        var resizeStoppedStream: SCStream?
-        var resizeStoppedGen: UInt64 = 0
-        var resizeStoppedVisionReq: VNRecognizeTextRequest?
 
         // Sample focus & recent key activity BEFORE taking `stateLock` (zero lock nesting!)
         let (focusedNow, recentKeys) = keyLock.withLock {
@@ -2076,42 +2056,16 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
             }
         }
         if didResize {
-            resizeStoppedGen = self.sessionGeneration
-            self.sessionGeneration &+= 1
-            self.isRunningSession = false
-            resizeStoppedStream = self.stream
-            self.stream = nil
-            resizeStoppedVisionReq = self.activeGameplayVisionRequest
-            self.activeGameplayVisionRequest = nil
-            resizeAbortCallback = self.onStreamError
-            self.onStreamError = nil
-            self.onTelemetry = nil
+            let interrupted = detachInterruptedSessionLocked()
             stateLock.unlock()
-
-            resizeStoppedVisionReq?.cancel()
-            stopTelemetryTimer()
-            keyLock.withLock {
-                if self.eventTapGeneration == resizeStoppedGen {
-                    self.isKeySessionActive = false
-                }
-            }
-            stopKeyEventTap(expectedGeneration: resizeStoppedGen)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let isIdle: Bool = self.stateLock.withLock { !self.isRunningSession }
-                if isIdle {
-                    self.stopFocusObserver()
-                }
-            }
-            if let stoppedStream = resizeStoppedStream {
-                Task { try? await stoppedStream.stopCapture() }
-            }
-            resizeAbortCallback?("측정 중 게임 창 크기가 변경되어 측정을 중단했습니다. 창 크기를 고정한 뒤 다시 시작해 주세요.")
+            cleanUpInterruptedSession(interrupted)
+            Task { try? await stream.stopCapture() }
+            interrupted.onError?("측정 중 게임 창 크기가 변경되어 측정을 중단했습니다. 창 크기를 고정한 뒤 다시 시작해 주세요.")
             return
         }
 
         let currentGen = self.sessionGeneration
-        let currentLayout = self.layout
+        let visionLayout = enableVisionOCR ? layout : nil
         self.lastCapturedHeight = h
         let newArrivals = activeTracker.processBGRAFrame(
             baseAddress: base,
@@ -2163,26 +2117,50 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
         self.prevFrameWasActivePlay = isCurrActivePlay
         stateLock.unlock()
 
-        maybeScheduleVisionLabelScan(pixelBuffer: pixelBuffer, timestampSec: ptsSec, layout: currentLayout, generation: currentGen)
+        // Step 2 never runs Vision. Avoid re-locking key and capture state on every frame.
+        if let visionLayout {
+            maybeScheduleVisionLabelScan(pixelBuffer: pixelBuffer, timestampSec: ptsSec, layout: visionLayout, generation: currentGen)
+        }
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
-        let (errCallback, stoppedGen, stoppedVisionReq): ((@Sendable (String) -> Void)?, UInt64, VNRecognizeTextRequest?) = stateLock.withLock {
-            guard self.stream === stream, self.isRunningSession else { return (nil, 0, nil) }
-            let gen = self.sessionGeneration
-            self.sessionGeneration &+= 1
-            self.isRunningSession = false
-            self.stream = nil
-            let vReq = self.activeGameplayVisionRequest
-            self.activeGameplayVisionRequest = nil
-            let cb = self.onStreamError
-            self.onStreamError = nil
-            self.onTelemetry = nil
-            return (cb, gen, vReq)
+        let interrupted = stateLock.withLock { () -> InterruptedSession? in
+            guard self.stream === stream, isRunningSession else { return nil }
+            return detachInterruptedSessionLocked()
         }
-        guard let errCallback else { return }
-        stoppedVisionReq?.cancel()
-        stopTelemetryTimer()
+        guard let interrupted else { return }
+        cleanUpInterruptedSession(interrupted)
+        interrupted.onError?("화면 캡처가 중단되었습니다 (게임 창이 닫혔거나 최소화되었을 수 있습니다): \(error.localizedDescription)")
+    }
+
+    private struct InterruptedSession {
+        let generation: UInt64
+        let timer: DispatchSourceTimer?
+        let visionRequest: VNRecognizeTextRequest?
+        let onError: (@Sendable (String) -> Void)?
+    }
+
+    // Detach only this generation's resources before releasing stateLock. The error
+    // callback is optional and must never determine whether cleanup runs.
+    private func detachInterruptedSessionLocked() -> InterruptedSession {
+        let interrupted = InterruptedSession(
+            generation: sessionGeneration, timer: telemetryTimer,
+            visionRequest: activeGameplayVisionRequest, onError: onStreamError
+        )
+        sessionGeneration &+= 1
+        isRunningSession = false
+        stream = nil
+        telemetryTimer = nil
+        activeGameplayVisionRequest = nil
+        onStreamError = nil
+        onTelemetry = nil
+        return interrupted
+    }
+
+    private func cleanUpInterruptedSession(_ interrupted: InterruptedSession) {
+        interrupted.timer?.cancel()
+        interrupted.visionRequest?.cancel()
+        let stoppedGen = interrupted.generation
         keyLock.withLock {
             if self.eventTapGeneration == stoppedGen {
                 self.isKeySessionActive = false
@@ -2190,12 +2168,7 @@ extension LiveSyncCalibrator: SCStreamOutput, SCStreamDelegate {
         }
         stopKeyEventTap(expectedGeneration: stoppedGen)
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            let isIdle: Bool = self.stateLock.withLock { !self.isRunningSession }
-            if isIdle {
-                self.stopFocusObserver()
-            }
+            self?.stopFocusObserver(expectedGeneration: stoppedGen)
         }
-        errCallback("화면 캡처가 중단되었습니다 (게임 창이 닫혔거나 최소화되었을 수 있습니다): \(error.localizedDescription)")
     }
 }

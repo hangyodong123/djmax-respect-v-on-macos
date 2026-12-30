@@ -52,10 +52,14 @@ Apple Silicon(M1~M4) 맥북에서 [DJMAX RESPECT V](https://store.steampowered.c
 
 **지원 환경**: Apple Silicon Mac (M1~M4), macOS 14.0+, 정품 Steam DJMAX RESPECT V
 
-1. [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest)에서 **DJMAX-Launcher-v0.2.6.dmg**를 내려받아 **Applications** 폴더로 옮깁니다.
+1. [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest)에서 **DJMAX-Launcher-v0.2.7.dmg**를 내려받아 **Applications** 폴더로 옮깁니다.
 2. 앱을 열고 화면 순서대로 클릭합니다.
    - **원클릭 엔진 설치** → **원클릭 Steam 설치** → **Steam 열기**로 게임 설치 → **DJMAX RESPECT V 실행**
 3. 내장 SSD 용량이 부족하면 런처의 **저장 폴더 변경 (외장 SSD)...** 버튼으로 게임 폴더만 외장 SSD에 연결할 수 있습니다.
+
+**기존 사용자**는 DJMAX와 Wine에서 실행한 Steam을 완전히 종료한 뒤 앱을 교체하세요. 기존 공식 엔진 `v0.2.0`을 사용 중이면 **엔진 업데이트**를 한 번 눌러 주세요. 검증된 엔진을 내려받아 MacCoreASIO 드라이버와 기존 Bottle의 등록된 DLL을 갱신합니다. 게임, Steam, 저장한 영점 설정은 그대로 유지됩니다. 직접 빌드한 드라이버가 감지되면 업데이트를 중단합니다.
+
+[변경 이력](CHANGELOG.md)
 
 > [!NOTE]
 > 무료 오픈소스 앱이라 처음 실행 시 macOS 보안 경고가 뜰 수 있습니다. **시스템 설정 > 개인정보 보호 및 보안 > 확인 없이 열기**를 누르거나 터미널에 아래 명령을 한 번 입력해 주세요.

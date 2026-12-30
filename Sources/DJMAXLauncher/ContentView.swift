@@ -350,9 +350,10 @@ final class LauncherViewModel: ObservableObject {
     }
 
     /// One-click prebuilt custom engine installer from GitHub Releases (no Homebrew or terminal required).
-    func installPrebuiltEngine() {
+    func installPrebuiltEngine(upgrade: Bool = false) {
         guard !isBusy && !isGameRunning else { return }
-        saveConfig()
+        let bottle = upgrade ? URL(fileURLWithPath: config.bottleRootPath, isDirectory: true) : nil
+        if !upgrade { saveConfig() }
         isBusy = true
         engineInstallPhase = "저지연 엔진 다운로드 준비 중..."
         engineInstallFraction = 0.02
@@ -366,7 +367,7 @@ final class LauncherViewModel: ObservableObject {
         }
         Task { [weak self] in
             do {
-                let logs = try await EngineManager.downloadAndInstallPrebuiltEngine(progress: onProgress)
+                let logs = try await EngineManager.downloadAndInstallPrebuiltEngine(upgradingBottle: bottle, progress: onProgress)
                 guard let self else { return }
                 logs.forEach { self.appendLog($0) }
             } catch {
@@ -1155,6 +1156,18 @@ struct ContentView: View {
                         }
                         .disabled(vm.isBusy)
                     }
+                }
+            }
+
+            if vm.engineStatus?.patchedWineAvailable == true,
+               PrebuiltEngineRelease.supportsASIOUpdate(from: vm.engineStatus?.prebuiltEngineTag) {
+                HStack {
+                    Text("MacCoreASIO 업데이트가 있습니다. DJMAX와 Steam 종료 후 진행해 주세요.")
+                        .font(.caption)
+                    Spacer()
+                    Button("엔진 업데이트") { vm.installPrebuiltEngine(upgrade: true) }
+                        .disabled(vm.isBusy || vm.isGameRunning)
+                        .help("검증된 엔진을 내려받아 기존 MacCoreASIO 드라이버만 교체합니다. 게임과 영점 설정은 유지됩니다.")
                 }
             }
 

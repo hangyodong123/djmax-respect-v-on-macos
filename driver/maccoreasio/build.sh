@@ -35,6 +35,9 @@ echo "==> [2/2] Building x86_64-windows/maccoreasio.dll (Wine Builtin COM IASIO 
   -lntdll -lole32 -ladvapi32 -luuid -lkernel32 \
   -o "$BUILD_DIR/maccoreasio.dll"
 
+# Wine import library debug sections can embed absolute paths from the build host.
+x86_64-w64-mingw32-strip --strip-debug "$BUILD_DIR/maccoreasio.dll"
+
 echo "==> Installing MacCoreASIO into $WINE_DIR/lib/wine/..."
 cp -f "$BUILD_DIR/maccoreasio.so" "$WINE_DIR/lib/wine/x86_64-unix/maccoreasio.so"
 chmod 755 "$WINE_DIR/lib/wine/x86_64-unix/maccoreasio.so"

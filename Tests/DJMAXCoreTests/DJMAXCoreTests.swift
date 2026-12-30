@@ -313,15 +313,58 @@ struct DJMAXCoreTests {
 
     @Test("PrebuiltEngineRelease resolves pinned GitHub Release URLs and parses SHA-256 checksums")
     func testPrebuiltEngineReleaseMetadata() {
-        let rel = PrebuiltEngineRelease.pinned(tag: "v0.2.0")
-        #expect(rel.archiveURL.absoluteString == "https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/download/v0.2.0/djmax-mac-engine-v0.2.0.tar.xz")
-        #expect(rel.checksumURL.absoluteString == "https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/download/v0.2.0/djmax-mac-engine-v0.2.0.tar.xz.sha256")
+        let rel = PrebuiltEngineRelease.pinned()
+        #expect(rel.tag == "v0.2.7")
+        #expect(PrebuiltEngineRelease.pinned(tag: "v0.2.0").pinnedSHA256 == nil)
+        #expect(rel.archiveURL.absoluteString == "https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/download/v0.2.7/djmax-mac-engine-v0.2.7.tar.xz")
+        #expect(rel.checksumURL.absoluteString == "https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/download/v0.2.7/djmax-mac-engine-v0.2.7.tar.xz.sha256")
         #expect(rel.pinnedSHA256 == PrebuiltEngineRelease.defaultPinnedSHA256)
         #expect(rel.pinnedSHA256?.count == 64)
 
-        let validLine = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0  djmax-mac-engine-v0.2.0.tar.xz\n"
+        let validLine = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0  djmax-mac-engine-v0.2.7.tar.xz\n"
         #expect(PrebuiltEngineRelease.parseSHA256Checksum(from: validLine) == "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0")
         #expect(PrebuiltEngineRelease.parseSHA256Checksum(from: "not-a-hash file.tar.xz") == nil)
+    }
+
+    @Test("Only the previous prebuilt engine is eligible for the ASIO update")
+    func testLegacyEngineUpdateEligibility() {
+        #expect(PrebuiltEngineRelease.supportsASIOUpdate(from: "v0.2.0"))
+        for tag: String? in [nil, "local", "v0.2.7", "v0.3.0"] {
+            #expect(!PrebuiltEngineRelease.supportsASIOUpdate(from: tag))
+        }
+    }
+
+    @Test("ASIO update can resume, leaves an unprovisioned Bottle alone and rejects custom or linked DLLs")
+    func testLegacyASIOUpdateGuards() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let current = root.appendingPathComponent("current")
+        let verified = root.appendingPathComponent("verified")
+        let bottle = root.appendingPathComponent("bottle")
+        let dll = "lib/wine/x86_64-windows/maccoreasio.dll"
+        let system = bottle.appendingPathComponent("drive_c/windows/system32/maccoreasio.dll")
+        for engine in [current, verified] {
+            for path in [dll, "lib/wine/x86_64-unix/maccoreasio.so"] {
+                let url = engine.appendingPathComponent(path)
+                try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data(path.utf8).write(to: url)
+            }
+        }
+        func update() throws {
+            try EngineManager.updateLegacyASIO(engine: current, bottle: bottle, verifiedEngine: verified)
+        }
+        try update()
+        #expect(!fm.fileExists(atPath: bottle.path))
+        try fm.createDirectory(at: system.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let custom = Data("custom build".utf8)
+        try custom.write(to: system)
+        #expect(throws: EngineManagerError.self) { try update() }
+        #expect(try Data(contentsOf: system) == custom)
+        try fm.removeItem(at: system)
+        try fm.createSymbolicLink(at: system, withDestinationURL: current.appendingPathComponent(dll))
+        #expect(throws: EngineManagerError.self) { try update() }
+        #expect(try fm.destinationOfSymbolicLink(atPath: system.path) == current.appendingPathComponent(dll).path)
     }
 
     @Test("Archive entry validator rejects path traversal and absolute paths")

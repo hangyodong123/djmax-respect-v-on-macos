@@ -52,10 +52,14 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 
 **Requirements**: Apple Silicon Mac (M1 to M4), macOS 14.0+, official Steam copy of DJMAX RESPECT V
 
-1. Download **DJMAX-Launcher-v0.2.6.dmg** from [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest) and drag **DJMAX Launcher.app** into **Applications**.
+1. Download **DJMAX-Launcher-v0.2.7.dmg** from [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest) and drag **DJMAX Launcher.app** into **Applications**.
 2. Open the app and click through in order:
    - **One-Click Engine Install** → **One-Click Steam Install** → install game in **Open Steam** → **Launch DJMAX RESPECT V**
 3. Low on internal SSD space? Use **Change Storage Folder (External SSD)...** inside the launcher.
+
+**Upgrading an existing installation** — Quit DJMAX and Steam running under Wine before replacing the app. If the launcher detects the official `v0.2.0` engine, click **엔진 업데이트** (Update Engine) once. The launcher downloads the verified engine, updates MacCoreASIO and refreshes the registered DLL in your existing Bottle. Steam, games and saved calibration settings stay in place. The update stops if it finds a custom driver.
+
+[Release notes](CHANGELOG.md)
 
 > [!NOTE]
 > Because this is a free unsigned open-source app, macOS Gatekeeper may warn on first launch. Click **System Settings > Privacy & Security > Open Anyway**, or run once in Terminal:

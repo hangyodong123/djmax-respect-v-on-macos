@@ -3,15 +3,19 @@ import CryptoKit
 
 public struct PrebuiltEngineRelease: Sendable, Equatable {
     public static let defaultRepo = "hangyodong123/djmax-respect-v-on-macos"
-    public static let defaultTag = "v0.2.0"
-    /// Verified SHA-256 of the published `djmax-mac-engine-v0.2.0.tar.xz` release artifact (with bundled LGPL/MIT notices),
+    public static let defaultTag = "v0.2.7"
+    /// Verified SHA-256 of the published `djmax-mac-engine-v0.2.7.tar.xz` release artifact (with bundled LGPL/MIT notices),
     /// pinned in source so even a compromised release asset + sidecar checksum file cannot pass verification.
-    public static let defaultPinnedSHA256 = "362525ff6a4ecefa94a3165279d8de930dc77e3ef9a84b915997bc671f05d981"
+    public static let defaultPinnedSHA256 = "1096c1a83f438380309d975617bd9d9a0cd53272669d0617995e6fd146c5e31c"
 
     public let tag: String
     public let archiveURL: URL
     public let checksumURL: URL
     public let pinnedSHA256: String?
+
+    public static func supportsASIOUpdate(from installedTag: String?) -> Bool {
+        installedTag == "v0.2.0" && defaultTag == "v0.2.7"
+    }
 
     public init(tag: String, archiveURL: URL, checksumURL: URL, pinnedSHA256: String? = nil) {
         self.tag = tag
@@ -62,6 +66,7 @@ public struct EngineStatus: Codable, Sendable, Equatable {
     public let baselineWineBinaryPath: String?
     public let patchedWineAvailable: Bool
     public let patchedWineBinaryPath: String?
+    public let prebuiltEngineTag: String?
     public let dxmtAvailable: Bool
     public let dxmtVersion: String?
     public let winemetalIntegrated: Bool
@@ -76,6 +81,8 @@ public enum EngineManagerError: LocalizedError {
     case checksumMismatch(expected: String, actual: String)
     case unsafeArchiveEntry(String)
     case rosettaRequired
+    case engineInUse
+    case unsupportedASIOUpgrade(String)
 
     public var errorDescription: String? {
         switch self {
@@ -95,6 +102,10 @@ public enum EngineManagerError: LocalizedError {
             return "압축 파일에 허용되지 않는 경로가 포함되어 설치를 중단했습니다: \(entry)"
         case .rosettaRequired:
             return "Rosetta 2가 필요합니다. 터미널에서 `softwareupdate --install-rosetta --agree-to-license`를 실행한 뒤 다시 시도해 주세요."
+        case .engineInUse:
+            return "DJMAX와 Wine에서 실행한 Steam을 완전히 종료하고 잠시 후 다시 시도해 주세요."
+        case .unsupportedASIOUpgrade(let name):
+            return "기존 설치 파일을 확인할 수 없어 업데이트를 중단했습니다 (\(name))."
         }
     }
 }
@@ -108,9 +119,11 @@ public struct EngineManager {
 
         let manifestURL = LauncherPaths.enginesRootURL.appendingPathComponent("manifest.json")
         var dxmtVer: String?
+        var prebuiltTag: String?
         if let data = try? Data(contentsOf: manifestURL),
            let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             dxmtVer = dict["dxmt_tag"] as? String
+            prebuiltTag = dict["engine_release"] as? String
         }
 
         let winemetalIntegrated: Bool = {
@@ -128,6 +141,7 @@ public struct EngineManager {
             baselineWineBinaryPath: baselineBin,
             patchedWineAvailable: patchedBin != nil,
             patchedWineBinaryPath: patchedBin,
+            prebuiltEngineTag: prebuiltTag,
             dxmtAvailable: dxmtExists,
             dxmtVersion: dxmtVer,
             winemetalIntegrated: winemetalIntegrated
@@ -252,15 +266,85 @@ public struct EngineManager {
 
     // MARK: - One-Click Prebuilt Engine Installer
 
+    private static func requireIdleLegacyEngine() throws {
+        let manifest = LauncherPaths.enginesRootURL.appendingPathComponent("manifest.json")
+        let installed = try JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [String: Any]
+        guard PrebuiltEngineRelease.supportsASIOUpdate(from: installed?["engine_release"] as? String) else {
+            throw EngineManagerError.unsupportedASIOUpgrade("manifest.json")
+        }
+        if ["wineserver", "steam.exe", "steamwebhelper.exe", "DJMAX RESPECT V.exe"].contains(where: {
+            BottleManager.isProcessRunning(matching: $0)
+        }) {
+            throw EngineManagerError.engineInUse
+        }
+    }
+
+    // The two official engine archives differ only in the ASIO pair. Keep the
+    // existing engine tree and update the registered Bottle copy in the same pass.
+    static func updateLegacyASIO(engine: URL, bottle: URL, verifiedEngine: URL) throws {
+        let dll = "lib/wine/x86_64-windows/maccoreasio.dll"
+        let so = "lib/wine/x86_64-unix/maccoreasio.so"
+        let oldDLL = "12e8fe92409b2b6b3ccee9fcd6e5e1a0ea1e7d598eea658fb1e3ab79185a7fd4"
+        let oldSO = "b549eda57fe34d28a429df9a60bc8007a36646d5df337b0447045f116d1a9527"
+        let systemDLL = bottle.appendingPathComponent("drive_c/windows/system32/maccoreasio.dll")
+        var files = [(engine.appendingPathComponent(so), so, oldSO),
+                     (engine.appendingPathComponent(dll), dll, oldDLL)]
+        let fm = FileManager.default
+        if fm.fileExists(atPath: systemDLL.path) || (try? fm.destinationOfSymbolicLink(atPath: systemDLL.path)) != nil {
+            files.append((systemDLL, dll, oldDLL))
+        }
+        var changes: [(url: URL, old: Data, new: Data, mode: Int)] = []
+        for (url, relative, legacyHash) in files {
+            let source = verifiedEngine.appendingPathComponent(relative)
+            let attrs = try fm.attributesOfItem(atPath: url.path)
+            guard attrs[.type] as? FileAttributeType == .typeRegular,
+                  let size = attrs[.size] as? NSNumber, size.intValue < 2_000_000,
+                  let permissions = attrs[.posixPermissions] as? NSNumber else {
+                throw EngineManagerError.unsupportedASIOUpgrade(url.lastPathComponent)
+            }
+            let new = try Data(contentsOf: source)
+            let old = try Data(contentsOf: url)
+            guard !new.isEmpty else { throw EngineManagerError.unsupportedASIOUpgrade(source.lastPathComponent) }
+            if old == new { continue }
+            guard SHA256.hash(data: old).map({ String(format: "%02x", $0) }).joined() == legacyHash else {
+                throw EngineManagerError.unsupportedASIOUpgrade(url.lastPathComponent)
+            }
+            changes.append((url, old, new, permissions.intValue & 0o777))
+        }
+        // Validate every destination before changing any of them. A retry can
+        // safely resume if a previous run stopped between atomic replacements.
+        var written = 0
+        do {
+            for change in changes {
+                try change.new.write(to: change.url, options: .atomic)
+                written += 1
+                try fm.setAttributes([.posixPermissions: change.mode], ofItemAtPath: change.url.path)
+            }
+        } catch {
+            for change in changes.prefix(written).reversed() {
+                try? change.old.write(to: change.url, options: .atomic)
+                try? fm.setAttributes([.posixPermissions: change.mode], ofItemAtPath: change.url.path)
+            }
+            throw error
+        }
+    }
+
     /// Downloads the verified prebuilt custom DJMAX Wine + DXMT + MacCoreASIO engine archive
     /// from GitHub Releases, validates its SHA-256 checksum, extracts cleanly with native macOS `tar`,
     /// strips quarantine flags, and installs into `~/Library/Application Support/DJMAXMac/Engines/wine-djmax-patched`.
     public static func downloadAndInstallPrebuiltEngine(
         release: PrebuiltEngineRelease = .pinned(),
+        upgradingBottle: URL? = nil,
         progress: @escaping @Sendable (EngineInstallProgress) -> Void
     ) async throws -> [String] {
         var logs: [String] = []
         let fm = FileManager.default
+        if upgradingBottle != nil {
+            guard release == .pinned() else {
+                throw EngineManagerError.unsupportedASIOUpgrade(release.tag)
+            }
+            try requireIdleLegacyEngine()
+        }
 
         progress(EngineInstallProgress(phase: "Rosetta 2 확인 중...", fraction: 0.02))
         if !isRosettaAvailable() {
@@ -398,6 +482,35 @@ public struct EngineManager {
 
         progress(EngineInstallProgress(phase: "macOS 실행 권한 및 엔진 마무리 중...", fraction: 0.94))
         let targetDir = LauncherPaths.patchedWineRootURL
+        if let upgradingBottle {
+            // Steam could have been started during download or extraction.
+            try requireIdleLegacyEngine()
+            try updateLegacyASIO(engine: targetDir, bottle: upgradingBottle, verifiedEngine: extractedRoot)
+            logs.append("[MacCoreASIO] 기존 엔진과 Bottle의 드라이버 업데이트 완료")
+        } else {
+            try installExtractedEngine(extractedRoot, into: targetDir)
+        }
+
+        let manifest: [String: String] = [
+            "engine_release": release.tag,
+            "engine_archive": archiveName,
+            "dxmt_tag": "v0.81",
+            "installed_at": ISO8601DateFormatter().string(from: Date())
+        ]
+        let manifestData = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
+        try manifestData.write(to: enginesDir.appendingPathComponent("manifest.json"), options: .atomic)
+
+        try? fm.removeItem(at: archiveFile)
+        let wineBinPath = targetDir.appendingPathComponent("bin/wine").path
+        let ver = queryWineVersion(binaryPath: wineBinPath) ?? "wine-11.0"
+        progress(EngineInstallProgress(phase: "엔진 설치 완료 (\(ver))", fraction: 1.0))
+        logs.append("[엔진] 커스텀 저지연 엔진 설치 완료: \(ver) + DXMT v0.81 + MacCoreASIO")
+        return logs
+    }
+
+    private static func installExtractedEngine(_ extractedRoot: URL, into targetDir: URL) throws {
+        let fm = FileManager.default
+        let enginesDir = targetDir.deletingLastPathComponent()
         let backupDir = enginesDir.appendingPathComponent(".backup-patched-\(UUID().uuidString)", isDirectory: true)
         var movedOldToBackup = false
         if fm.fileExists(atPath: targetDir.path) {
@@ -423,23 +536,6 @@ public struct EngineManager {
         xattrProc.standardError = FileHandle.nullDevice
         try? xattrProc.run()
         xattrProc.waitUntilExit()
-
-        let manifest: [String: String] = [
-            "engine_release": release.tag,
-            "engine_archive": archiveName,
-            "dxmt_tag": "v0.81",
-            "installed_at": ISO8601DateFormatter().string(from: Date())
-        ]
-        if let manifestData = try? JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys]) {
-            try? manifestData.write(to: enginesDir.appendingPathComponent("manifest.json"), options: .atomic)
-        }
-
-        try? fm.removeItem(at: archiveFile)
-        let wineBinPath = targetDir.appendingPathComponent("bin/wine").path
-        let ver = queryWineVersion(binaryPath: wineBinPath) ?? "wine-11.0"
-        progress(EngineInstallProgress(phase: "엔진 설치 완료 (\(ver))", fraction: 1.0))
-        logs.append("[엔진] 커스텀 저지연 엔진 설치 완료: \(ver) + DXMT v0.81 + MacCoreASIO")
-        return logs
     }
 
     /// Rejects archive entries that could escape the extraction root via absolute paths or `..` traversal.

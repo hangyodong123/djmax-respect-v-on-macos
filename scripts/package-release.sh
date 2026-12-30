@@ -4,44 +4,78 @@ set -euo pipefail
 # Packages GitHub Release artifacts:
 #   1. dist/DJMAX-Launcher-<version>.dmg (+ .sha256) — always ad-hoc signed for public release
 #   2. dist/djmax-mac-engine-<version>.tar.xz (+ .sha256) — sanitized & relocatable (skipped with --dmg-only)
-VERSION="${1:-v0.2.0}"
+# For an engine update, run --engine-only first, pin the resulting SHA-256 in
+# PrebuiltEngineRelease, then run --dmg-only without regenerating the archive.
+VERSION="${1:-v0.2.7}"
 DMG_ONLY="${DJMAX_SKIP_ENGINE_ARCHIVE:-0}"
+ENGINE_ONLY=0
 for arg in "${@:2}"; do
-  if [ "$arg" = "--dmg-only" ]; then
-    DMG_ONLY="1"
-  fi
+  case "$arg" in
+    --dmg-only) DMG_ONLY=1 ;;
+    --engine-only) ENGINE_ONLY=1 ;;
+    *) echo "Unknown option: $arg" >&2; exit 2 ;;
+  esac
 done
+if [ "$ENGINE_ONLY" = 1 ] && [ "$DMG_ONLY" = 1 ]; then
+  echo "Choose either --engine-only or --dmg-only." >&2
+  exit 2
+fi
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 ENGINE_SRC="${DJMAX_ENGINE_SRC:-$HOME/Library/Application Support/DJMAXMac/Engines/wine-djmax-patched}"
 STAGING_ROOT="$(mktemp -d /tmp/djmax-release-XXXXXX)"
 trap 'rm -rf "$STAGING_ROOT"' EXIT
+mkdir -p "$DIST_DIR"
 
-echo "==> [1/4] Building Release app bundle via scripts/package-app.sh (ad-hoc signed for public release)..."
-DJMAX_CODESIGN_ADHOC=1 DJMAX_SKIP_APPLICATIONS_SYNC=1 "$ROOT_DIR/scripts/package-app.sh"
-
-echo "==> [2/4] Creating drag-and-drop DMG (DJMAX-Launcher-${VERSION}.dmg)..."
-DMG_STAGE="$STAGING_ROOT/dmg"
-mkdir -p "$DMG_STAGE"
-cp -R "$DIST_DIR/DJMAX Launcher.app" "$DMG_STAGE/DJMAX Launcher.app"
-ln -s /Applications "$DMG_STAGE/Applications"
-xattr -cr "$DMG_STAGE/DJMAX Launcher.app" 2>/dev/null || true
-
-CODESIGN_INFO="$(codesign -dvv "$DMG_STAGE/DJMAX Launcher.app" 2>&1 || true)"
-if ! printf '%s\n' "$CODESIGN_INFO" | grep -Fq "Signature=adhoc"; then
-  echo "ERROR: Public DMG app bundle must be ad-hoc signed (Signature=adhoc)." >&2
-  exit 1
+ENGINE_OUT="$DIST_DIR/djmax-mac-engine-${VERSION}.tar.xz"
+if [ "$ENGINE_ONLY" != 1 ] && [ -f "$ENGINE_OUT" ]; then
+  # Preserve the exact archive pinned by the launcher when packaging a DMG again.
+  ENGINE_MANAGER="$ROOT_DIR/Sources/DJMAXCore/EngineManager.swift"
+  if grep -Fq "static let defaultTag = \"$VERSION\"" "$ENGINE_MANAGER"; then
+    SHA="$(shasum -a 256 "$ENGINE_OUT" | awk '{print $1}')"
+    if ! grep -Fq "static let defaultPinnedSHA256 = \"$SHA\"" "$ENGINE_MANAGER"; then
+      echo "ERROR: Local engine archive does not match the SHA-256 pinned in EngineManager.swift" >&2
+      exit 1
+    fi
+    (cd "$DIST_DIR" && shasum -a 256 -c "$(basename "$ENGINE_OUT").sha256")
+    DMG_ONLY=1
+  fi
 fi
 
-DMG_OUT="$DIST_DIR/DJMAX-Launcher-${VERSION}.dmg"
-rm -f "$DMG_OUT" "$DMG_OUT.sha256"
-hdiutil create \
-  -volname "DJMAX Mac Launcher" \
-  -srcfolder "$DMG_STAGE" \
-  -ov -format UDZO -imagekey zlib-level=9 \
-  "$DMG_OUT" >/dev/null
-(cd "$DIST_DIR" && shasum -a 256 "$(basename "$DMG_OUT")" > "$(basename "$DMG_OUT").sha256")
-echo "    Created: $DMG_OUT ($(du -h "$DMG_OUT" | awk '{print $1}'))"
+if [ "$ENGINE_ONLY" != 1 ]; then
+  echo "==> [1/4] Building Release app bundle via scripts/package-app.sh (ad-hoc signed for public release)..."
+  DJMAX_CODESIGN_ADHOC=1 DJMAX_SKIP_APPLICATIONS_SYNC=1 "$ROOT_DIR/scripts/package-app.sh"
+
+  echo "==> [2/4] Creating drag-and-drop DMG (DJMAX-Launcher-${VERSION}.dmg)..."
+  DMG_STAGE="$STAGING_ROOT/dmg"
+  mkdir -p "$DMG_STAGE"
+  cp -R "$DIST_DIR/DJMAX Launcher.app" "$DMG_STAGE/DJMAX Launcher.app"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  xattr -cr "$DMG_STAGE/DJMAX Launcher.app" 2>/dev/null || true
+
+  CODESIGN_INFO="$(codesign -dvv "$DMG_STAGE/DJMAX Launcher.app" 2>&1 || true)"
+  if ! printf '%s\n' "$CODESIGN_INFO" | grep -Fq "Signature=adhoc"; then
+    echo "ERROR: Public DMG app bundle must be ad-hoc signed (Signature=adhoc)." >&2
+    exit 1
+  fi
+
+  codesign --verify --deep --strict "$DMG_STAGE/DJMAX Launcher.app"
+  APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$DMG_STAGE/DJMAX Launcher.app/Contents/Info.plist")"
+  if [ "$VERSION" != "v$APP_VERSION" ]; then
+    echo "ERROR: Release tag $VERSION does not match app version $APP_VERSION" >&2
+    exit 1
+  fi
+
+  DMG_OUT="$DIST_DIR/DJMAX-Launcher-${VERSION}.dmg"
+  rm -f "$DMG_OUT" "$DMG_OUT.sha256"
+  hdiutil create \
+    -volname "DJMAX Mac Launcher" \
+    -srcfolder "$DMG_STAGE" \
+    -ov -format UDZO -imagekey zlib-level=9 \
+    "$DMG_OUT" >/dev/null
+  (cd "$DIST_DIR" && shasum -a 256 "$(basename "$DMG_OUT")" > "$(basename "$DMG_OUT").sha256")
+  echo "    Created: $DMG_OUT ($(du -h "$DMG_OUT" | awk '{print $1}'))"
+fi
 
 if [ "$DMG_ONLY" = "1" ]; then
   echo "==> [3/4] Skipping engine archive (--dmg-only)."
@@ -138,7 +172,6 @@ TXT
 # Smoke-test the sanitized copy before compressing
 "$ENGINE_STAGE/bin/wine" --version >/dev/null
 
-ENGINE_OUT="$DIST_DIR/djmax-mac-engine-${VERSION}.tar.xz"
 rm -f "$ENGINE_OUT" "$ENGINE_OUT.sha256"
 if command -v xz >/dev/null 2>&1; then
   COPYFILE_DISABLE=1 tar -cf - -C "$STAGING_ROOT/engine" wine-djmax-patched | xz -6 -T0 > "$ENGINE_OUT"
@@ -149,4 +182,7 @@ fi
 echo "    Created: $ENGINE_OUT ($(du -h "$ENGINE_OUT" | awk '{print $1}'))"
 
 echo "==> [4/4] Release artifacts ready in $DIST_DIR:"
-ls -lh "$DMG_OUT" "$DMG_OUT.sha256" "$ENGINE_OUT" "$ENGINE_OUT.sha256"
+ls -lh "$ENGINE_OUT" "$ENGINE_OUT.sha256"
+if [ "$ENGINE_ONLY" != 1 ]; then
+  ls -lh "$DMG_OUT" "$DMG_OUT.sha256"
+fi

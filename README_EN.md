@@ -4,7 +4,7 @@
 
 ![DJMAX Mac Launcher Main Screen](docs/img/launcher-main.png)
 
-| Precision Sync Calibrator (Multi-Song Pooled Zero-Point) | Timing Offset & Real DJMAX RATE Report (`ms`) |
+| Precision Sync Calibrator (Multi-Song Pooled Zero-Point) | Timing Offset & Accuracy Report (`ms`) |
 |---|---|
 | ![Multi-Song Pooled Zero-Point Calibrator](docs/img/sync-calibrator-pooled.png) | ![Precision Sync Analysis Report](docs/img/sync-calibrator-result.png) |
 
@@ -21,8 +21,8 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 |---|---|---|
 | **Audio Latency (ASIO)** | Delayed key sounds and clock drift over longer tracks | Built-in **MacCoreASIO** selectable directly in `F10 > SOUND` (plays alongside Discord and YouTube) |
 | **Frame Pacing** | Notifications, HDR switching, and BGA load cause micro-stutters | Blocks compositing interruptions for steady **240fps / 400fps** Direct scanout with hardware-accelerated BGA |
-| **Input & Judgment** | IME glitches, App Nap, and Steam background CPU load | Direct fastpath for normal keys and Left/Right Shift, auto-locked English (`ABC`) input, lightweight PID-delta monitor (`< 1ms`) isolating Steam helpers to E-cores |
-| **Sync Calibrator** | Manual trial-and-error whenever switching speakers, earphones, or monitors | 2-step boundary baseline (`B₀` CI-verified), multi-song pooled zero-point, real DJMAX RATE (`Normal/Hard/Max`) simulation, and per-device/buffer auto-conversion (`1ms`/step) |
+| **Input & Judgment** | IME glitches, App Nap, and Steam background CPU load | Direct fastpath for normal keys and Left/Right Shift, auto-locked English (`ABC`) input, Steam helpers isolated to E-cores |
+| **Sync Calibrator** | Manual trial-and-error whenever switching speakers, earphones, or monitors | Measures per-note `ms` offset during play to recommend optimal timing and auto-converts saved profiles when switching outputs or buffers |
 
 ---
 
@@ -30,25 +30,21 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 
 ![Real macOS In-Game Gameplay Demo](docs/img/gameplay-demo.gif)
 
-| Cross Destiny (feat. Moreen) (4B SC 5) | BORDERLINE (4B SC 7) |
+| Cross Destiny (feat. Moreen) (4B SC 5) | To. Jealousy (feat. uyu) (4B SC 9) |
 |---|---|
-| ![Cross Destiny 4B SC 5 100.00% PERFECT PLAY](docs/img/result-cross-destiny-pp.jpg) | ![BORDERLINE 4B SC 7 99.99% MAX COMBO](docs/img/result-borderline.jpg) |
+| ![Cross Destiny 4B SC 5 100.00% PERFECT PLAY](docs/img/result-cross-destiny-pp.jpg) | ![To. Jealousy 4B SC 9 99.96% MAX COMBO](docs/img/result-to-jealousy.jpg) |
 
-| To. Jealousy (feat. uyu) (4B SC 9) | 섈로우 킵 보스 ~RVNBAEK Remix~ (4B SC 11) |
+| 섈로우 킵 보스 \~RVNBAEK Remix\~ (4B SC 11) | 백야 \~Kapoo Remix\~ (4B SC 12) |
 |---|---|
-| ![To. Jealousy 4B SC 9 99.96% MAX COMBO](docs/img/result-to-jealousy.jpg) | ![섈로우 킵 보스 ~RVNBAEK Remix~ 4B SC 11 99.96% MAX COMBO](docs/img/result-shallow-keep-boss.jpg) |
+| ![섈로우 킵 보스 RVNBAEK Remix 4B SC 11 99.96% MAX COMBO](docs/img/result-shallow-keep-boss.jpg) | ![백야 Kapoo Remix 4B SC 12 99.91% MAX COMBO](docs/img/result-white-night.jpg) |
 
-| 백야 ~Kapoo Remix~ (4B SC 12) | PARALLAX TRACE (feat. H1AH) (4B SC 12) |
+| PARALLAX TRACE (feat. H1AH) (4B SC 12) | INTEGRAL ELEMENT (4B SC 14) |
 |---|---|
-| ![백야 ~Kapoo Remix~ 4B SC 12 99.91% MAX COMBO](docs/img/result-white-night.jpg) | ![PARALLAX TRACE 4B SC 12 99.93% MAX COMBO](docs/img/result-parallax-trace.jpg) |
+| ![PARALLAX TRACE 4B SC 12 99.93% MAX COMBO](docs/img/result-parallax-trace.jpg) | ![INTEGRAL ELEMENT 4B SC 14 99.52% MAX COMBO](docs/img/result-integral-element.jpg) |
 
-| INTEGRAL ELEMENT (4B SC 14) |
-|:-:|
-| <img src="docs/img/result-integral-element.jpg" alt="INTEGRAL ELEMENT 4B SC 14 99.52% MAX COMBO" width="460" /> |
-
-- **Tested Machine**: MacBook Pro (M4 Pro, 48GB / macOS 14+, supports M1 to M4 Apple Silicon)
+- **Tested Machine**: MacBook Pro (M4 Pro / macOS 14+, supports M1 to M4 Apple Silicon)
 - **Built-In Display (120Hz + Built-In Speakers)**: 42-minute continuous play held **239.8 to 240.0 FPS** with no stutters or thermal throttling
-- **External Monitor (165Hz + Wired Earphones)**: `Unlimited` Windowed held ~**400 FPS** Direct (`p99 3.79ms`); multi-song pooled calibration converged to **`+18`** (`Cross Destiny SC 5` `100.00% PERFECT PLAY`, `BORDERLINE SC 7` `99.99%`, `섈로우 킵 보스 SC 11` `99.96%`, `PARALLAX TRACE SC 12` `99.93%`, `INTEGRAL ELEMENT SC 14` `99.52% MAX COMBO`)
+- **External Monitor (165Hz + Wired Earphones)**: `Unlimited` Windowed held ~**400 FPS** Direct (`p99 3.79ms`), calibrated to **`+18`** with the Sync Calibrator
 
 ---
 
@@ -61,9 +57,8 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
    - **One-Click Engine Install** → **One-Click Steam Install** → install game in **Open Steam** → **Launch DJMAX RESPECT V**
 3. Low on internal SSD space? Use **Change Storage Folder (External SSD)...** inside the launcher.
 
-**Upgrading an existing installation** — Quit DJMAX and Steam running under Wine before replacing the app. If the launcher detects the official `v0.2.0` engine, click **엔진 업데이트** (Update Engine) once. The launcher downloads the verified engine, updates MacCoreASIO and refreshes the registered DLL in your existing Bottle. Steam, games and saved calibration settings stay in place. The update stops if it finds a custom driver.
-
-[Release notes](CHANGELOG.md)
+> [!TIP]
+> **Upgrading an existing installation**: Quit DJMAX and Steam completely before replacing the app, then click **엔진 업데이트** (Update Engine) once if shown. Installed games and saved calibration profiles stay intact. ([Release notes](CHANGELOG.md))
 
 > [!NOTE]
 > Because this is a free unsigned open-source app, macOS Gatekeeper may warn on first launch. Click **System Settings > Privacy & Security > Open Anyway**, or run once in Terminal:
@@ -94,16 +89,16 @@ cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
 
 Frame cap and Judgment Timing vary depending on your display refresh rate and audio output latency:
 
-| Category | Built-In Setup (120Hz ProMotion + Built-In Speakers + External Keyboard) | Desk Setup (External 144Hz+ Monitor + Wired Earphones + External Keyboard) |
+| Category | Built-In Setup (120Hz ProMotion + Built-In Speakers) | Desk Setup (External 144Hz+ Monitor + Wired Earphones) |
 |---|---|---|
-| **Audio Latency** | ~`18 – 27 ms` (`MacCoreASIO 64`) | ~`4 – 5.5 ms` (`MacCoreASIO 64`, much lower over wired audio) |
-| **DISPLAY (`F10`)** | `Windowed`, 16:9 matching monitor (`1280×720`, `1600×900`, `1920×1080`; `1280×800` for 16:10), Anti-Aliasing `Off`, **`120 fps`** (cool) or **`240 fps`** (lowest latency) | `Windowed`, 16:9 Windowed, Anti-Aliasing `Off`, **`Unlimited`** or **`240 fps`** |
+| **Audio Latency** | `~18–27 ms` (`MacCoreASIO 64`) | `~4–5.5 ms` (`MacCoreASIO 64`) |
+| **DISPLAY (`F10`)** | `Windowed`, 16:9 (`1280×720`–`1920×1080`), Anti-Aliasing `Off`, **`120`** or **`240 fps`** | `Windowed`, 16:9 Windowed, Anti-Aliasing `Off`, **`Unlimited`** or **`240 fps`** |
 | **SOUND (`F10`)** | `[ASIO] DJMAX Mac CoreASIO`, Buffer `Min (64)`, Background Sound `OFF` | Same |
 | **CONTROL (`F10`)** | `Input Rate 1000 (1ms)`, Vibration `OFF` | Same |
-| **GAME (`F10`)** | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing around `+2`** (example), Note Output `0ms` | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing around `+18`** (example), Note Output `0ms` |
+| **GAME (`F10`)** | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing `+2`** (example), Note Output `0ms` | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing `+18`** (example), Note Output `0ms` |
 
 > [!TIP]
-> The Judgment Timing values above are reference examples; your true optimal value depends on your headphones, display, and personal timing. Use the built-in **Sync Calibrator** below to measure and save your exact profile.
+> Optimal Judgment Timing varies by earphones, display, and personal timing. Treat the numbers above as examples and calibrate your exact setup with the **Sync Calibrator** below.
 
 <details>
 <summary><b>📸 View In-Game Settings Screenshots (DISPLAY / GAME / SOUND / CONTROL)</b></summary>
@@ -127,21 +122,17 @@ Frame cap and Judgment Timing vary depending on your display refresh rate and au
 Switching from MacBook built-in speakers to wired earphones or an external monitor shifts audio and display timing enough to throw off your previous Judgment Timing. Click **Sync Calibrator** in the launcher header to measure exact per-note `ms` timing error in the background (zero overlay, keeping `Direct` scanout intact).
 
 > [!NOTE]
-> The 2-step boundary calibration, real DJMAX RATE (`100%/90%/.../1%/BREAK`) recommendation, and Auto-Center workflow are inspired by [DmJudge](https://github.com/rne123/DmJudge), implemented natively for macOS (Swift / `ScreenCaptureKit` / `CGEventTap` / `Vision`) with permission from the original author.
+> The 2-step boundary calibration and Auto-Center workflow are inspired by [DmJudge](https://github.com/rne123/DmJudge), implemented natively for macOS (Swift) with permission from the original author.
 
-| 1. Grant Permissions (One-Time) | 2. Multi-Frame Gear & Line Auto-Detect | 3. Step 1: Baseline (`B₀`) Locked |
+| 1. Grant Permissions (One-Time) | 2. Gear & Judgment Line Auto-Detect | 3. Step 1: Baseline (`B₀`) Locked |
 |---|---|---|
 | ![Permission Setup Gate](docs/img/sync-calibrator-permissions.png) | ![Gear and Judgment Line Auto-Detect](docs/img/sync-calibrator-gear.jpg) | ![Step 1 Baseline Calibration Locked](docs/img/sync-calibrator-baseline.png) |
 
 1. **Grant Permissions (One-Time)**: Allow macOS `Screen Recording` and `Input Monitoring` permissions in the **Sync Calibrator** sheet and reopen the launcher.
-2. **Gear, Judgment Line & Key Setup (One-Time)**: Select your button mode (`4B/5B/6B/8B`) and lane keys (e.g. `DFJK` / `DFKL`), then click **Capture Game Snapshot → Auto-Detect Gear & Judgment Line** on a gameplay screen (after the opening key-guide overlay disappears).
-   - Uses 5-frame multi-frame consensus with upper key-guide conflict protection so ambiguous overlays never falsely lock the judgment line.
-3. **Step 1 — One-Time Baseline (`B₀`) Calibration**: Enable in-game `FAST/SLOW`, pick an easy chart (`MX 10` or below, without side tracks recommended), and play **1 song slightly fast (`20+ FAST`) followed by 1 song slightly slow (`20+ SLOW`)** in one session.
-   - **First-Time (Starting at `0`) Tip**: If you don't know your ideal timing yet, mute game audio during Step 1 and visually hit slightly above (FAST) and below (SLOW) the yellow judgment line to gather clean two-sided samples.
-   - Pre-warms the Vision OCR engine once per process (with instant cancel support) and auto-locks `B₀` only when boundary precision (`<= ±3ms`) and active-play capture quality pass verification. Display, resolution, refresh-rate, or frame-cap changes trigger a non-blocking re-calibration banner.
-4. **Step 2 — Auto-Center & Multi-Song Pooled Zero-Point**: Turn in-game `FAST/SLOW` OFF and play comfortable charts at your natural rhythm.
-   - Save directly when within `±5ms`, or keep the same setting and accumulate **2 to 5 different songs** to average out per-song chart sync variance into one **Pooled Zero-Point** (outlier/duplicate rounds can be removed individually, and degraded-capture rounds are automatically excluded).
-   - Supports `Normal (±41.7ms)`, `Hard (±31.25ms)`, and `Max (±20.83ms)` modes with real DJMAX RATE scoring, and automatically converts verified profiles (`1ms`/step) when switching audio outputs or ASIO buffer sizes.
+2. **Gear, Judgment Line & Key Setup (One-Time)**: Select your button mode (`4B/5B/6B/8B`) and lane keys (`DFJK` / `DFKL`, etc.), then click **Capture Game Snapshot → Auto-Detect Gear & Judgment Line** on a gameplay screen. *(Wait until the opening key-guide disappears for clean detection.)*
+3. **Step 1 — One-Time Baseline (`B₀`) Calibration**: Turn in-game `FAST/SLOW` ON, pick an easy chart (`MX 10` or below), and play **1 song slightly fast (`20+ FAST`) followed by 1 song slightly slow (`20+ SLOW`)** in one session.
+   - *If you don't know your ideal timing yet, mute game audio during Step 1 and visually hit slightly above (FAST) and below (SLOW) the yellow judgment line.*
+4. **Step 2 — Auto-Center & Multi-Song Pooled Zero-Point**: Turn in-game `FAST/SLOW` OFF and play at your normal difficulty. Save directly when within `±5ms`, or accumulate **2 to 5 different songs** to average out per-song chart variance into one pooled zero-point. *(Saved profiles automatically convert audio latency deltas at `1ms` per step when switching outputs or buffers.)*
 
 ---
 

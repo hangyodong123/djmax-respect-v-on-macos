@@ -4,9 +4,9 @@
 
 ![DJMAX Mac Launcher Main Screen](docs/img/launcher-main.png)
 
-| Precision Sync Calibrator (Gear, Judgment Line & Keys) | Timing Offset Analysis Report (`ms`) |
+| Precision Sync Calibrator (Multi-Song Pooled Zero-Point) | Timing Offset & Real DJMAX RATE Report (`ms`) |
 |---|---|
-| ![Gear and Judgment Line Auto-Detect](docs/img/sync-calibrator-gear.jpg) | ![Precision Sync Analysis Report](docs/img/sync-calibrator-result.png) |
+| ![Multi-Song Pooled Zero-Point Calibrator](docs/img/sync-calibrator-pooled.png) | ![Precision Sync Analysis Report](docs/img/sync-calibrator-result.png) |
 
 A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampowered.com/app/960170/DJMAX_RESPECT_V/) on Apple Silicon Macs (M1 to M4) with low-latency audio, stable high-FPS scrolling, and consistent rhythm-game judgment.
 
@@ -21,8 +21,8 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 |---|---|---|
 | **Audio Latency (ASIO)** | Delayed key sounds and clock drift over longer tracks | Built-in **MacCoreASIO** selectable directly in `F10 > SOUND` (plays alongside Discord and YouTube) |
 | **Frame Pacing** | Notifications, HDR switching, and BGA load cause micro-stutters | Blocks compositing interruptions for steady **240fps / 400fps** Direct scanout with hardware-accelerated BGA |
-| **Input & Judgment** | IME glitches, App Nap, and Steam background CPU load | Direct fastpath for normal keys and Left/Right Shift, auto-locked English (`ABC`) input, Steam isolated to E-cores |
-| **Sync Calibrator** | Manual trial-and-error whenever switching speakers, earphones, or monitors | Measures per-note `ms` offset and FAST/SLOW ratio during play (no overlay) and auto-converts per-device profiles (`1ms`/step) |
+| **Input & Judgment** | IME glitches, App Nap, and Steam background CPU load | Direct fastpath for normal keys and Left/Right Shift, auto-locked English (`ABC`) input, lightweight PID-delta monitor (`< 1ms`) isolating Steam helpers to E-cores |
+| **Sync Calibrator** | Manual trial-and-error whenever switching speakers, earphones, or monitors | 2-step boundary baseline (`B₀` CI-verified), multi-song pooled zero-point, real DJMAX RATE (`Normal/Hard/Max`) simulation, and per-device/buffer auto-conversion (`1ms`/step) |
 
 ---
 
@@ -86,13 +86,16 @@ cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
 
 Frame cap and Judgment Timing vary depending on your display refresh rate and audio output latency:
 
-| Category | Built-In Setup (120Hz ProMotion + Built-In Speakers + External Keyboard) | Desk Setup (External 165Hz Monitor + Wired Earphones + External Keyboard) |
+| Category | Built-In Setup (120Hz ProMotion + Built-In Speakers + External Keyboard) | Desk Setup (External 144Hz+ Monitor + Wired Earphones + External Keyboard) |
 |---|---|---|
-| **Audio Latency** | ~`18.0 ms` (`MacCoreASIO 64`) | ~`4.0 ms` (`MacCoreASIO 64`, ~14ms lower) |
-| **DISPLAY (`F10`)** | `Windowed`, `1800 × 1013`, Anti-Aliasing `Off`, **`240 fps`** | `Windowed`, Anti-Aliasing `Off`, **`Unlimited`** (~400 FPS) |
+| **Audio Latency** | ~`18 – 27 ms` (`MacCoreASIO 64`) | ~`4 – 5.5 ms` (`MacCoreASIO 64`, much lower over wired audio) |
+| **DISPLAY (`F10`)** | `Windowed`, 16:9 matching monitor (`1280×720`, `1600×900`, `1920×1080`; `1280×800` for 16:10), Anti-Aliasing `Off`, **`120 fps`** (cool) or **`240 fps`** (lowest latency) | `Windowed`, 16:9 Windowed, Anti-Aliasing `Off`, **`Unlimited`** or **`240 fps`** |
 | **SOUND (`F10`)** | `[ASIO] DJMAX Mac CoreASIO`, Buffer `Min (64)`, Background Sound `OFF` | Same |
 | **CONTROL (`F10`)** | `Input Rate 1000 (1ms)`, Vibration `OFF` | Same |
-| **GAME (`F10`)** | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing `+2`**, Note Output `0ms` | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing `+22`**, Note Output `0ms` |
+| **GAME (`F10`)** | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing around `+2`** (example), Note Output `0ms` | `BGA OFF` (or `ON`), Opening `OFF`, **Judgment Timing around `+18 to +22`** (example), Note Output `0ms` |
+
+> [!TIP]
+> The Judgment Timing values above are reference examples; your true optimal value depends on your headphones, display, and personal timing. Use the built-in **Sync Calibrator** below to measure and save your exact profile.
 
 <details>
 <summary><b>📸 View In-Game Settings Screenshots (DISPLAY / GAME / SOUND / CONTROL)</b></summary>
@@ -113,19 +116,24 @@ Frame cap and Judgment Timing vary depending on your display refresh rate and au
 
 ## Precision Sync Calibrator
 
-Switching from MacBook built-in speakers (`18ms`) to wired earphones (`4ms`) or an external monitor shifts audio and display timing enough to throw off your previous Judgment Timing. Click **Sync Calibrator** in the launcher header to measure exact per-note `ms` timing error in the background (zero overlay, keeping `Direct` scanout intact).
+Switching from MacBook built-in speakers to wired earphones or an external monitor shifts audio and display timing enough to throw off your previous Judgment Timing. Click **Sync Calibrator** in the launcher header to measure exact per-note `ms` timing error in the background (zero overlay, keeping `Direct` scanout intact).
 
 > [!NOTE]
-> The 2-step boundary zero-point calibration and Auto-Center convergence workflow is inspired by [DmJudge](https://github.com/rne123/DmJudge), implemented natively for macOS (Swift / `ScreenCaptureKit` / `CGEventTap`) with permission from the original author.
+> The 2-step boundary calibration, real DJMAX RATE (`100%/90%/.../1%/BREAK`) recommendation, and Auto-Center workflow are inspired by [DmJudge](https://github.com/rne123/DmJudge), implemented natively for macOS (Swift / `ScreenCaptureKit` / `CGEventTap` / `Vision`) with permission from the original author.
 
-| 1. Grant Permissions (One-Time) | 2. Auto-Detect Gear, Line & Keys | 3. Auto-Center (`<= 1ms` Convergence) |
+| 1. Grant Permissions (One-Time) | 2. Multi-Frame Gear & Line Auto-Detect | 3. Step 1: Baseline (`B₀`) Locked |
 |---|---|---|
-| ![Permission Setup Gate](docs/img/sync-calibrator-permissions.png) | ![Gear and Judgment Line Auto-Detect](docs/img/sync-calibrator-gear.jpg) | ![Auto-Center Convergence Report](docs/img/sync-calibrator-result.png) |
+| ![Permission Setup Gate](docs/img/sync-calibrator-permissions.png) | ![Gear and Judgment Line Auto-Detect](docs/img/sync-calibrator-gear.jpg) | ![Step 1 Baseline Calibration Locked](docs/img/sync-calibrator-baseline.png) |
 
-1. Grant macOS `Screen Recording` and `Input Monitoring` permissions once and reopen the launcher.
-2. Select your button mode and lane keys (e.g. `DFJK` / `DFKL`), then click **Capture Game Snapshot → Auto-Detect Gear & Judgment Line** on a gameplay screen (one-time setup).
-3. **Step 1 — One-Time Baseline (`B₀`) Calibration**: Enable in-game `FAST/SLOW`, pick an easy chart (`SC 5` or below / `MX 12` or below), and play 1 song intentionally fast (`20+ FAST`) followed by 1 song intentionally slow (`20+ SLOW`) in one session to lock the exact hardware capture offset.
-4. **Step 2 — Auto-Center**: Turn in-game `FAST/SLOW` OFF, play 1 to 3 comfortable charts, apply the recommended timing in-game, and click the one-click round sync button until you converge within `1ms`. Saved device profiles automatically convert hardware audio latency deltas (`1ms` per step) when switching outputs.
+1. **Grant Permissions (One-Time)**: Allow macOS `Screen Recording` and `Input Monitoring` permissions in the **Sync Calibrator** sheet and reopen the launcher.
+2. **Gear, Judgment Line & Key Setup (One-Time)**: Select your button mode (`4B/5B/6B/8B`) and lane keys (e.g. `DFJK` / `DFKL`), then click **Capture Game Snapshot → Auto-Detect Gear & Judgment Line** on a gameplay screen (after the opening key-guide overlay disappears).
+   - Uses 5-frame multi-frame consensus with upper key-guide conflict protection so ambiguous overlays never falsely lock the judgment line.
+3. **Step 1 — One-Time Baseline (`B₀`) Calibration**: Enable in-game `FAST/SLOW`, pick an easy chart (`MX 10` or below, without side tracks recommended), and play **1 song slightly fast (`20+ FAST`) followed by 1 song slightly slow (`20+ SLOW`)** in one session.
+   - **First-Time (Starting at `0`) Tip**: If you don't know your ideal timing yet, mute game audio during Step 1 and visually hit slightly above (FAST) and below (SLOW) the yellow judgment line to gather clean two-sided samples.
+   - Pre-warms the Vision OCR engine once per process (with instant cancel support) and auto-locks `B₀` only when boundary precision (`<= ±3ms`) and active-play capture quality pass verification. Display, resolution, refresh-rate, or frame-cap changes trigger a non-blocking re-calibration banner.
+4. **Step 2 — Auto-Center & Multi-Song Pooled Zero-Point**: Turn in-game `FAST/SLOW` OFF and play comfortable charts at your natural rhythm.
+   - Save directly when within `±5ms`, or keep the same setting and accumulate **2 to 5 different songs** to average out per-song chart sync variance into one **Pooled Zero-Point** (outlier/duplicate rounds can be removed individually, and degraded-capture rounds are automatically excluded).
+   - Supports `Normal (±41.7ms)`, `Hard (±31.25ms)`, and `Max (±20.83ms)` modes with real DJMAX RATE scoring, and automatically converts verified profiles (`1ms`/step) when switching audio outputs or ASIO buffer sizes.
 
 ---
 
@@ -157,8 +165,8 @@ Switching from MacBook built-in speakers (`18ms`) to wired earphones (`4ms`) or 
 
 #### Audio, Display & Process Isolation
 - **DXMT**: `d3d11.preferredMaxFrameRate=0` and `dxgi.forceSDR=True` preserve Metal `Direct` presentation
-- **MacCoreASIO (`driver/maccoreasio/`)**: Lock-free SPSC ring buffer, unified `mach_continuous_time` clock, pre-start priming, underrun resync
-- **WatchdogGuard**: Prioritizes game and `wineserver` on P-cores, isolates `steamwebhelper` to E-cores, and auto-restores macOS settings on exit or crash
+- **MacCoreASIO (`driver/maccoreasio/`)**: Expanded lock-free SPSC ring buffer (handles large 4096-frame callbacks cleanly), unified `mach_continuous_time` clock, pre-start priming, underrun resync
+- **WatchdogGuard**: Prioritizes game and `wineserver` on P-cores, isolates `steamwebhelper` via lightweight UID/PID-delta sweeps (`< 1ms`) to E-cores, and auto-restores macOS settings on exit or crash
 
 #### CLI Diagnostics (`djmax-cli`)
 ```bash

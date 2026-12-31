@@ -52,7 +52,7 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 
 **Requirements**: Apple Silicon Mac (M1 to M4), macOS 14.0+, official Steam copy of DJMAX RESPECT V
 
-1. Download **DJMAX-Launcher-v0.2.8.dmg** from [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest) and drag **DJMAX Launcher.app** into **Applications**.
+1. Download **DJMAX-Launcher-v0.2.9.dmg** from [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest) and drag **DJMAX Launcher.app** into **Applications**.
 2. Open the app and click through in order:
    - **One-Click Engine Install** → **One-Click Steam Install** → install game in **Open Steam** → **Launch DJMAX RESPECT V**
 3. Low on internal SSD space? Use **Change Storage Folder (External SSD)...** inside the launcher.
@@ -69,7 +69,7 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 ### In-game song pack purchases
 
 1. Open Steam from the launcher. Enable the Steam Overlay under **Settings → In Game** and **Library → DJMAX RESPECT V → Properties → General**, then select **Steam → Exit**.
-2. Click **결제용 실행…** (Launch for purchase) in the bottom bar and confirm. This allows the overlay for this Steam session only. Launching the game does not authorize a transaction.
+2. In the bottom bar, click **Steam 결제용 열기** (Open Steam for purchases) to the left of **Steam 열기** and confirm. This allows the overlay for this Steam session only. Launching the game does not authorize a transaction.
 3. Check the overlay with `Shift+Tab` (default) in the game. Review and authorize purchases in Steam.
 4. After the game exits, the launcher asks the checkout Steam client to exit. If Steam remains open, exit it manually. The next normal game launch blocks the overlay again.
 
@@ -128,7 +128,7 @@ Frame cap and Judgment Timing vary depending on your display refresh rate and au
 
 ## Precision Sync Calibrator
 
-Switching from MacBook built-in speakers to wired earphones or an external monitor shifts audio and display timing enough to throw off your previous Judgment Timing. Click **Sync Calibrator** in the launcher header to measure exact per-note `ms` timing error in the background (zero overlay, keeping `Direct` scanout intact).
+Switching from MacBook built-in speakers to wired earphones or an external monitor shifts audio and display timing enough to throw off your previous Judgment Timing. Click **Sync Calibrator** in the launcher header to measure exact per-note `ms` timing error in the background without adding a game overlay.
 
 > [!NOTE]
 > The 2-step boundary calibration and Auto-Center workflow are inspired by [DmJudge](https://github.com/rne123/DmJudge), implemented natively for macOS (Swift) with permission from the original author.
@@ -138,10 +138,14 @@ Switching from MacBook built-in speakers to wired earphones or an external monit
 | ![Permission Setup Gate](docs/img/sync-calibrator-permissions.png) | ![Gear and Judgment Line Auto-Detect](docs/img/sync-calibrator-gear.jpg) | ![Step 1 Baseline Calibration Locked](docs/img/sync-calibrator-baseline.png) |
 
 1. **Grant Permissions (One-Time)**: Allow macOS `Screen Recording` and `Input Monitoring` permissions in the **Sync Calibrator** sheet and reopen the launcher.
-2. **Gear, Judgment Line & Key Setup (One-Time)**: Select your button mode (`4B/5B/6B/8B`) and lane keys (`DFJK` / `DFKL`, etc.), then click **Capture Game Snapshot → Auto-Detect Gear & Judgment Line** on a gameplay screen. *(Wait until the opening key-guide disappears for clean detection.)*
-3. **Step 1 — One-Time Baseline (`B₀`) Calibration**: Turn in-game `FAST/SLOW` ON, pick an easy chart (`MX 10` or below), and play **1 song slightly fast (`20+ FAST`) followed by 1 song slightly slow (`20+ SLOW`)** in one session.
+2. **Gear, Judgment Line & Key Setup**: Select your button mode (`4B/5B/6B/8B`) and lane keys (`DFJK` / `DFKL`, etc.), then click **Capture Game Snapshot → Auto-Detect Gear & Judgment Line** on a gameplay screen. *(Wait until the opening key-guide disappears for clean detection.)*
+3. **Step 1 — Per-Display Baseline (`B₀`) Calibration**: Turn in-game `FAST/SLOW` ON, pick an easy chart (`MX 10` or below), and play **1 song slightly fast (`20+ FAST`) followed by 1 song slightly slow (`20+ SLOW`)** in one session.
    - *If you don't know your ideal timing yet, mute game audio during Step 1 and visually hit slightly above (FAST) and below (SLOW) the yellow judgment line.*
 4. **Step 2 — Auto-Center & Multi-Song Pooled Zero-Point**: Turn in-game `FAST/SLOW` OFF and play at your normal difficulty. Save directly when within `±5ms`, or accumulate **2 to 5 different songs** to average out per-song chart variance into one pooled zero-point. *(Saved profiles automatically convert audio latency deltas at `1ms` per step when switching outputs or buffers.)*
+
+> **Using multiple displays**  The launcher stores the judgment line and `B₀` by macOS display identifier and maximum refresh rate. A short identifier distinguishes matching models. For first-time migration of a name-only profile, connect only the original screen if multiple displays have the same name. If an adapter does not provide a unique identifier, moving ports may create a new screen entry. Confirm the line and run Step 1 on each new screen. **이 화면 눈금 초기화** resets only the current screen’s baseline and leaves saved timing values intact.
+>
+> **현재 값 저장** saves the timing for the current audio device and display. The launcher loads the corresponding baseline and timing recommendation when you switch screens. Set the in-game judgment timing manually under **F10 → GAME**.
 
 ---
 
@@ -154,6 +158,7 @@ Switching from MacBook built-in speakers to wired earphones or an external monit
 
 - **Low Power Mode OFF**: Turn off in `System Settings > Battery` to keep 120Hz ProMotion active.
 - **Sticky Keys & Slow Keys OFF**: Turn off in `System Settings > Accessibility > Keyboard` for clean Shift side-track inputs.
+- **Background windows** — In Advanced Settings, enable **게임 실행 시 다른 앱 창 숨기기** to reveal **게임 복귀 시 다시 연 앱도 숨기기**. The latter is off by default. Enable it before opening Steam to hide apps you switched to when you return to the game. This hides all windows of each affected app across displays. It skips purchase sessions on return. Builds, downloads, or video playback may continue in hidden apps.
 - **Automatic Do Not Disturb (Apple Shortcuts)**: Create two 1-action shortcuts in the **Shortcuts** app and enable Focus Mode Automation in Advanced Settings:
   1. `DJMAX 방해금지 켜기` → **Set Focus** → Turn **Do Not Disturb On** until **Turned Off**
   2. `DJMAX 방해금지 끄기` → **Set Focus** → Turn **Do Not Disturb Off**
@@ -172,19 +177,25 @@ Switching from MacBook built-in speakers to wired earphones or an external monit
 - `04-winemac-raw-key-fastpath.patch`: Direct fastpath for normal keys and Left/Right Shift, cached IME state, and in-process `NSActivityLatencyCritical`
 
 #### Audio, Display & Process Isolation
-- **DXMT**: `d3d11.preferredMaxFrameRate=0` and `dxgi.forceSDR=True` preserve Metal `Direct` presentation
+- **DXMT**: `d3d11.preferredMaxFrameRate=0` and `dxgi.forceSDR=True` are the recommended settings. Check the actual presentation mode in the Metal HUD
 - **MacCoreASIO (`driver/maccoreasio/`)**: Expanded lock-free SPSC ring buffer (handles large 4096-frame callbacks cleanly), unified `mach_continuous_time` clock, pre-start priming, underrun resync
-- **WatchdogGuard**: Prioritizes game and `wineserver` on P-cores, isolates `steamwebhelper` via lightweight UID/PID-delta sweeps (`< 1ms`) to E-cores, and auto-restores macOS settings on exit or crash
+- **WatchdogGuard**: Prioritizes game and `wineserver` on P-cores, checks for new `steamwebhelper` processes every 20 seconds and lowers their scheduling priority, and auto-restores macOS settings on exit or crash
 
 #### CLI Diagnostics (`djmax-cli`)
+
+Only one launcher or CLI process can manage a game session at a time. Read-only diagnostics remain available during gameplay.
+
 ```bash
 CLI="/Applications/DJMAX Launcher.app/Contents/Resources/djmax-cli"
 
 "$CLI" doctor        # Check engine, CoreAudio latency, disk space, accessibility keys
 "$CLI" audio-probe   # Measure active output device buffer & stream latency (ms)
 "$CLI" hud-report    # Analyze Metal HUD frame intervals (p50/p95/p99/p99.9/max)
+"$CLI" hud-report --hz 165  # Compare Present intervals and paired GPU times with a fixed 165 Hz display
 "$CLI" recover       # Manually restore macOS audio & input settings after a crash
 ```
+
+Use the fixed monitor refresh rate for `--hz`. The command reads an existing log after gameplay. Long Present intervals can include menus and loading and do not measure missed display refreshes. Check `Direct` or `Composited` separately at the top of the HUD while playing.
 
 </details>
 

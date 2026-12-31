@@ -108,6 +108,42 @@ public enum MacKeyCodeMapper {
     }
 }
 
+/// Only the optical reference and its line belong to a display. Lane keys,
+/// button mode and horizontal gear bounds remain shared across displays.
+private struct DisplayCalibration: Codable, Sendable, Equatable {
+    let judgmentLineY: Double
+    let confirmed: Bool
+    let biasMs: Double?
+    let calibratedLineY: Double?
+    let windowAspect: Double?
+    var environment: String?
+    let ciHalfWidthMs: Double?
+    let manual: Bool?
+
+    init(_ layout: GearLayoutConfig) {
+        judgmentLineY = layout.judgmentLineY
+        confirmed = layout.hasConfirmedJudgmentLine
+        biasMs = layout.calibratedCaptureZeroBiasMs
+        calibratedLineY = layout.calibratedJudgmentLineY
+        windowAspect = layout.calibratedWindowAspect
+        environment = layout.calibratedEnvSignature
+        ciHalfWidthMs = layout.calibratedCaptureZeroBiasCIHalfWidthMs
+        manual = layout.calibratedZeroBiasManualLock
+    }
+
+    func apply(to layout: inout GearLayoutConfig, displayKey: String) {
+        layout.judgmentLineY = judgmentLineY
+        layout.isJudgmentLineConfirmed = confirmed
+        layout.calibratedCaptureZeroBiasMs = biasMs
+        layout.calibratedDisplayKey = biasMs == nil ? nil : displayKey
+        layout.calibratedJudgmentLineY = calibratedLineY
+        layout.calibratedWindowAspect = windowAspect
+        layout.calibratedEnvSignature = environment
+        layout.calibratedCaptureZeroBiasCIHalfWidthMs = ciHalfWidthMs
+        layout.calibratedZeroBiasManualLock = manual
+    }
+}
+
 /// Normalized (0.0...1.0) geometry of the DJMAX play gear and judgment line inside the captured game window.
 /// Storing normalized coordinates ensures layout survives 1x/2x Retina scaling and window resizing cleanly.
 public struct GearLayoutConfig: Codable, Sendable, Equatable {
@@ -125,11 +161,11 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
     /// Optional secondary key code for the shared center lane (Lane 3 / index 2) in 5B mode (e.g., `F` + `J`).
     public var secondaryCenterKeyCode: UInt16?
     /// Locked capture-to-game zero-point bias (ms) learned from FAST/SLOW ML calibration or manual reference lock.
-    /// Shared across audio devices on this Mac/gear skin so ScreenCaptureKit pipeline lag is permanently canceled.
+    /// Shared across audio devices for the selected display and refresh rate.
     public var calibratedCaptureZeroBiasMs: Double?
     /// Exact `judgmentLineY` when `calibratedCaptureZeroBiasMs` was locked, so even slow slider drags detect total drift.
     public var calibratedJudgmentLineY: Double?
-    /// Display key (`"<displayName>|<refreshHz>Hz"`) where `calibratedCaptureZeroBiasMs` was calibrated.
+    /// Display key (hardware identity or legacy name, plus refresh rate) where `calibratedCaptureZeroBiasMs` was calibrated.
     public var calibratedDisplayKey: String?
     /// Game window aspect ratio (`width / height`) when `calibratedCaptureZeroBiasMs` was calibrated.
     public var calibratedWindowAspect: Double?
@@ -146,6 +182,51 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
     public var calibratedZeroBiasManualLock: Bool?
     /// Explicit judgment-line confirmation flag. `nil` on legacy configs saved before this field existed.
     public var isJudgmentLineConfirmed: Bool?
+
+    // Optional for legacy JSON. The top-level calibration fields remain a
+    // projection of the currently selected screen for older app versions.
+    fileprivate var displayCalibrations: [String: DisplayCalibration]?
+    public fileprivate(set) var selectedDisplayKey: String?
+
+    public static func displayKey(name: String, refreshHz: Int, uid: String? = nil) -> String {
+        let identity = uid.map { "display:" + $0 } ?? name
+        return "\(identity)|\(refreshHz)Hz"
+    }
+
+    fileprivate var legacyDisplayKey: String? {
+        if let key = calibratedDisplayKey, !key.isEmpty { return key }
+        guard let signature = calibratedEnvSignature else { return nil }
+        let parts = signature.split(separator: "|", omittingEmptySubsequences: false)
+        guard parts.count >= 4 else { return nil }
+        return parts.dropLast(2).joined(separator: "|")
+    }
+
+    fileprivate mutating func importLegacyCalibration() {
+        guard displayCalibrations == nil else { return }
+        displayCalibrations = [:]
+        if let key = legacyDisplayKey {
+            let legacy = DisplayCalibration(self)
+            displayCalibrations?[key] = legacy
+        }
+    }
+
+    fileprivate mutating func selectDisplay(_ key: String) {
+        // A legacy value with no display identity can only be adopted once,
+        // as an unverified reference. Never infer B₀ from a timing profile.
+        let unassigned = displayCalibrations == nil && legacyDisplayKey == nil && calibratedCaptureZeroBiasMs != nil
+        importLegacyCalibration()
+        selectedDisplayKey = key
+        if let saved = displayCalibrations?[key] {
+            saved.apply(to: &self, displayKey: key)
+        } else if unassigned {
+            calibratedDisplayKey = key
+            calibratedZeroBiasManualLock = true
+        } else {
+            clearCalibrationPreservingJudgmentLine()
+            // A different screen's Y is only a starting point for the slider.
+            if displayCalibrations?.isEmpty == false { isJudgmentLineConfirmed = false }
+        }
+    }
 
     public init(
         buttonMode: SyncButtonMode = .fourB,
@@ -195,11 +276,12 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
     public static func makeCalibrationEnvSignature(
         displayName: String,
         displayRefreshHz: Int,
+        displayUID: String? = nil,
         targetRefreshRate: Int,
         windowSize: (width: Int, height: Int)?
     ) -> String {
         let sizePart = windowSize.map { "\($0.width)x\($0.height)" } ?? "unknown"
-        return "\(displayName)|\(displayRefreshHz)Hz|fps\(targetRefreshRate)|\(sizePart)"
+        return "\(displayKey(name: displayName, refreshHz: displayRefreshHz, uid: displayUID))|fps\(targetRefreshRate)|\(sizePart)"
     }
 
     /// Returns a human-readable mismatch reason if display, refresh rate, FPS cap, or known window size
@@ -208,22 +290,24 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
         savedSignature: String?,
         displayName: String,
         displayRefreshHz: Int,
+        displayUID: String? = nil,
         targetRefreshRate: Int,
         windowSize: (width: Int, height: Int)?
     ) -> String? {
         guard let saved = savedSignature, !saved.isEmpty else { return nil }
         let parts = saved.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
         guard parts.count >= 4 else { return nil }
-        let savedDisplay = parts[0]
-        let savedHz = parts[1]
-        let savedFPS = parts[2]
-        let savedSize = parts[3]
+        let savedDisplay = parts.dropLast(3).joined(separator: "|")
+        let savedHz = parts[parts.count - 3]
+        let savedFPS = parts[parts.count - 2]
+        let savedSize = parts[parts.count - 1]
 
         let curHz = "\(displayRefreshHz)Hz"
         let curFPS = "fps\(targetRefreshRate)"
         var diffs: [String] = []
-        if savedDisplay != displayName || savedHz != curHz {
-            diffs.append("모니터/주사율(\(savedDisplay) \(savedHz) → \(displayName) \(curHz))")
+        if savedDisplay + "|" + savedHz != displayKey(name: displayName, refreshHz: displayRefreshHz, uid: displayUID) {
+            let previous = savedDisplay.hasPrefix("display:") ? "이전 화면" : savedDisplay
+            diffs.append("모니터/주사율(\(previous) \(savedHz) → \(displayName) \(curHz))")
         }
         if savedFPS != curFPS {
             let oldLabel = savedFPS == "fps0" ? "제한 없음" : savedFPS.replacingOccurrences(of: "fps", with: "") + "Hz"
@@ -307,7 +391,8 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
             audioDeviceUID: audioDeviceUID,
             audioBackend: audioBackend,
             displayName: displayName,
-            displayRefreshHz: displayRefreshHz
+            displayRefreshHz: displayRefreshHz,
+            displayUID: displayUID
         )
     }
 
@@ -320,6 +405,7 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
     public let latencyModelVersion: Int?
     public let displayName: String
     public let displayRefreshHz: Int
+    public fileprivate(set) var displayUID: String?
     /// Effective CoreAudio hardware output latency (device + stream + safety + active buffer/queue) in ms.
     public var measuredAudioLatencyMs: Double
     /// Confirmed in-game `판정 타이밍 조절` integer (1 step = 1 ms; positive compensates FAST).
@@ -342,6 +428,7 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
         latencyModelVersion: Int? = nil,
         displayName: String,
         displayRefreshHz: Int,
+        displayUID: String? = nil,
         measuredAudioLatencyMs: Double,
         judgmentTiming: Int,
         noteOutputTimingMs: Int = 0,
@@ -358,6 +445,7 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
         self.latencyModelVersion = latencyModelVersion
         self.displayName = displayName
         self.displayRefreshHz = displayRefreshHz
+        self.displayUID = displayUID
         self.measuredAudioLatencyMs = measuredAudioLatencyMs
         self.judgmentTiming = judgmentTiming
         self.noteOutputTimingMs = noteOutputTimingMs
@@ -374,8 +462,10 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
         audioDeviceUID: String? = nil,
         audioBackend: String? = nil,
         displayName: String,
-        displayRefreshHz: Int
+        displayRefreshHz: Int,
+        displayUID: String? = nil
     ) -> String {
+        let key = GearLayoutConfig.displayKey(name: displayName, refreshHz: displayRefreshHz, uid: displayUID)
         let backendSuffix: String = {
             if let backend = audioBackend, !backend.isEmpty, backend != AudioBackendMode.macCoreASIO.rawValue {
                 return "|\(backend)"
@@ -385,14 +475,15 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
         // When a persistent CoreAudio hardware UID is present, use it as the canonical identity
         // so renaming an audio device (e.g. Bluetooth / USB DAC rename) updates in place without duplicates!
         if let uid = audioDeviceUID, !uid.isEmpty {
-            return "uid:\(uid)|\(displayName)|\(displayRefreshHz)Hz\(backendSuffix)"
+            return "uid:\(uid)|\(key)\(backendSuffix)"
         }
-        return "\(audioDeviceName)|\(displayName)|\(displayRefreshHz)Hz\(backendSuffix)"
+        return "\(audioDeviceName)|\(key)\(backendSuffix)"
     }
 
     /// Legacy key without UID/backend suffix for seamless backward-compatible matching of pre-v2 saved profiles.
     public var legacyProfileKey: String {
-        "\(audioDeviceName)|\(displayName)|\(displayRefreshHz)Hz"
+        Self.makeProfileKey(audioDeviceName: audioDeviceName, displayName: displayName,
+                            displayRefreshHz: displayRefreshHz, displayUID: displayUID)
     }
 }
 
@@ -471,7 +562,8 @@ public struct SyncProfileStore {
     }
 
     public static func upsertProfile(_ profile: DeviceSyncProfile, at url: URL = profilesFileURL) throws -> [DeviceSyncProfile] {
-        var all = loadProfiles(from: url)
+        var all = FileManager.default.fileExists(atPath: url.path)
+            ? try JSONDecoder().decode([DeviceSyncProfile].self, from: Data(contentsOf: url)) : []
         let profileBackend = profile.audioBackend ?? AudioBackendMode.macCoreASIO.rawValue
         // Deduplicate any existing rows sharing the same canonical key (including legacy renamed same-UID rows)
         if let firstIdx = all.firstIndex(where: { $0.id == profile.id }) {
@@ -499,20 +591,42 @@ public struct SyncProfileStore {
         return all
     }
 
-    public static func loadGearLayout(from url: URL = gearLayoutFileURL) -> GearLayoutConfig {
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode(GearLayoutConfig.self, from: data),
-              decoded.isValid else {
-            return GearLayoutConfig()
+    public static func loadGearLayout(
+        forDisplayKey key: String? = nil, from url: URL = gearLayoutFileURL
+    ) -> GearLayoutConfig {
+        var layout = GearLayoutConfig()
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(GearLayoutConfig.self, from: data), decoded.isValid {
+            layout = decoded
         }
-        return decoded
+        if let key { layout.selectDisplay(key) }
+        return layout
     }
 
     public static func saveGearLayout(_ layout: GearLayoutConfig, to url: URL = gearLayoutFileURL) throws {
+        var stored = layout
+        if let key = layout.selectedDisplayKey {
+            // Reload the other screens from disk so a second launcher window
+            // cannot overwrite a newer calibration with its stale copy.
+            if FileManager.default.fileExists(atPath: url.path) {
+                var existing = try JSONDecoder().decode(GearLayoutConfig.self, from: Data(contentsOf: url))
+                existing.importLegacyCalibration()
+                stored.displayCalibrations = existing.displayCalibrations
+            }
+            guard layout.isValid, layout.calibratedDisplayKey == key ||
+                    (layout.calibratedDisplayKey == nil && layout.calibratedCaptureZeroBiasMs == nil) else {
+                throw LiveSyncError.invalidGearLayout("기어 설정 또는 교정 모니터가 현재 화면과 일치하지 않습니다.")
+            }
+            stored.displayCalibrations?[key] = DisplayCalibration(layout)
+        }
+        try writeGearLayout(stored, to: url)
+    }
+
+    private static func writeGearLayout(_ stored: GearLayoutConfig, to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(layout)
+        let data = try encoder.encode(stored)
         try data.write(to: url, options: .atomic)
     }
 
@@ -564,6 +678,67 @@ public struct SyncProfileStore {
         return (Double(totalFrames) / rate) * 1000.0
     }
 
+    public static func exactProfile(
+        profiles: [DeviceSyncProfile], audioDeviceName: String, audioDeviceUID: String?,
+        audioBackend: AudioBackendMode, displayName: String, displayRefreshHz: Int, displayUID: String?
+    ) -> DeviceSyncProfile? {
+        let target = DeviceSyncProfile.makeProfileKey(audioDeviceName: audioDeviceName, audioDeviceUID: audioDeviceUID,
+            audioBackend: audioBackend.rawValue, displayName: displayName, displayRefreshHz: displayRefreshHz, displayUID: displayUID)
+        let legacy = DeviceSyncProfile.makeProfileKey(audioDeviceName: audioDeviceName,
+            displayName: displayName, displayRefreshHz: displayRefreshHz, displayUID: displayUID)
+        return profiles.filter { $0.id == target }.max { $0.updatedAt < $1.updatedAt }
+            ?? profiles.filter {
+                $0.audioDeviceUID == nil && ($0.audioBackend ?? AudioBackendMode.macCoreASIO.rawValue) == audioBackend.rawValue
+                    && $0.legacyProfileKey == legacy
+            }.max { $0.updatedAt < $1.updatedAt }
+    }
+
+    /// Bind a name-only record just once. When two identical screens are
+    /// already present we cannot tell which one owns pre-upgrade measurements.
+    public static func bindLegacyDisplays(_ screens: [MonitorIdentity],
+                                         gearURL: URL = gearLayoutFileURL, profilesURL: URL = profilesFileURL) throws {
+        let unique = Dictionary(grouping: screens, by: \.name).compactMapValues { group in
+            group.count == 1 ? group[0].uid : nil
+        }
+        guard !unique.isEmpty else { return }
+        if FileManager.default.fileExists(atPath: gearURL.path) {
+            var layout = try JSONDecoder().decode(GearLayoutConfig.self, from: Data(contentsOf: gearURL))
+            layout.importLegacyCalibration()
+            let records = layout.displayCalibrations ?? [:]
+            for (old, var record) in records {
+                guard let separator = old.lastIndex(of: "|"), let uid = unique[String(old[..<separator])] else { continue }
+                let key = "display:" + uid + old[separator...]
+                guard layout.displayCalibrations?[key] == nil else { continue }
+                if let signature = record.environment, signature.hasPrefix(old + "|") {
+                    record.environment = key + signature.dropFirst(old.count)
+                }
+                layout.displayCalibrations?[old] = nil
+                layout.displayCalibrations?[key] = record
+                if layout.selectedDisplayKey == old || (layout.selectedDisplayKey == nil && layout.legacyDisplayKey == old) {
+                    layout.selectedDisplayKey = key
+                    record.apply(to: &layout, displayKey: key)
+                }
+            }
+            if records != layout.displayCalibrations {
+                try writeGearLayout(layout, to: gearURL)
+            }
+        }
+        if FileManager.default.fileExists(atPath: profilesURL.path) {
+            var profiles = try JSONDecoder().decode([DeviceSyncProfile].self, from: Data(contentsOf: profilesURL))
+            var ids = Set(profiles.map(\.id))
+            var changed = false
+            for index in profiles.indices where profiles[index].displayUID == nil {
+                var profile = profiles[index]
+                guard let uid = unique[profile.displayName] else { continue }
+                profile.displayUID = uid
+                guard ids.insert(profile.id).inserted else { continue }
+                profiles[index] = profile
+                changed = true
+            }
+            if changed { try saveProfiles(profiles, to: profilesURL) }
+        }
+    }
+
     /// Resolves either the exact saved sync profile for the current Audio + Display pair,
     /// or converts from the best reference profile using the exact 1 step = 1 ms DJMAX judgment rule.
     public static func resolveRecommendation(
@@ -576,7 +751,8 @@ public struct SyncProfileStore {
         isAudioLatencyKnown: Bool = true,
         observedBufferDivergesFromRequested: Bool = false,
         displayName: String,
-        displayRefreshHz: Int
+        displayRefreshHz: Int,
+        displayUID: String? = nil
     ) -> DeviceSyncRecommendation {
         let currentBackendRaw = audioBackend.rawValue
         func backendMatches(_ p: DeviceSyncProfile) -> Bool {
@@ -591,33 +767,13 @@ public struct SyncProfileStore {
 
         // Sort newest-first so any pre-existing duplicate UID entries on disk always resolve to the latest calibration
         let sortedProfiles = profiles.sorted(by: { $0.updatedAt > $1.updatedAt })
-        let targetKey = DeviceSyncProfile.makeProfileKey(
-            audioDeviceName: audioDeviceName,
-            audioDeviceUID: audioDeviceUID,
-            audioBackend: currentBackendRaw,
-            displayName: displayName,
-            displayRefreshHz: displayRefreshHz
-        )
-        let legacyKey = DeviceSyncProfile.makeProfileKey(
-            audioDeviceName: audioDeviceName,
-            displayName: displayName,
-            displayRefreshHz: displayRefreshHz
-        )
-        let exact: DeviceSyncProfile? =
-            sortedProfiles.first(where: { $0.id == targetKey })
-            ?? (audioDeviceUID.flatMap { uid in
-                sortedProfiles.first(where: {
-                    $0.audioDeviceUID == uid
-                        && backendMatches($0)
-                        && $0.displayName == displayName
-                        && $0.displayRefreshHz == displayRefreshHz
-                })
-            })
-            ?? sortedProfiles.first(where: {
-                $0.audioDeviceUID == nil
-                    && backendMatches($0)
-                    && $0.legacyProfileKey == legacyKey
-            })
+        let exact = exactProfile(profiles: sortedProfiles, audioDeviceName: audioDeviceName, audioDeviceUID: audioDeviceUID,
+                                 audioBackend: audioBackend, displayName: displayName, displayRefreshHz: displayRefreshHz,
+                                 displayUID: displayUID)
+        func sameScreen(_ p: DeviceSyncProfile) -> Bool {
+            if let displayUID { return p.displayUID == displayUID }
+            return p.displayUID == nil && p.displayName == displayName
+        }
 
         if !isAudioLatencyKnown {
             if let exact {
@@ -674,10 +830,10 @@ public struct SyncProfileStore {
         }
 
         let reference: DeviceSyncProfile? =
-            pickBestReference(matching: { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz && backendMatches($0) })
-            ?? pickBestReference(matching: { $0.displayName == displayName && $0.displayRefreshHz == displayRefreshHz })
-            ?? pickBestReference(matching: { $0.displayName == displayName })
-            ?? pickBestReference(matching: { _ in true })
+            pickBestReference(matching: { sameScreen($0) && $0.displayRefreshHz == displayRefreshHz && backendMatches($0) })
+            ?? pickBestReference(matching: { sameScreen($0) && $0.displayRefreshHz == displayRefreshHz })
+            ?? pickBestReference(matching: { sameScreen($0) })
+            ?? pickBestReference(matching: { $0.displayName != displayName })
 
         guard let ref = reference else {
             return .uncalibrated(currentAudioLatencyMs: currentAudioLatencyMs)
@@ -693,7 +849,7 @@ public struct SyncProfileStore {
             && (currentLegacyAudioLatencyMs != nil)
             && abs(currentAudioLatencyMs - (currentLegacyAudioLatencyMs ?? currentAudioLatencyMs)) >= 0.5
         let isRefVerified = (ref.isBaselineVerified == true)
-        let displayMatched = (ref.displayName == displayName && ref.displayRefreshHz == displayRefreshHz && backendMatches(ref))
+        let displayMatched = (sameScreen(ref) && ref.displayRefreshHz == displayRefreshHz && backendMatches(ref))
             && !isLegacyCrossModel
             && isRefVerified
         return .convertedFromReference(

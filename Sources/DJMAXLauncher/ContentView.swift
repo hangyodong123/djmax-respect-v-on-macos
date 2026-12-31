@@ -23,18 +23,23 @@ final class LauncherViewModel: ObservableObject {
     @Published var showSyncCalibratorSheet: Bool = false
     @Published var syncProfiles: [DeviceSyncProfile] = []
     /// Display hosting the running `DJMAX RESPECT V` window (resolves dual-monitor main-banner mismatch).
+    @Published var detectedGameDisplayUID: String?
     @Published var detectedGameDisplayName: String?
     @Published var detectedGameDisplayHz: Int?
+    private var displayProbeToken: UInt64 = 0
     /// Frozen launch config snapshot captured when DJMAX starts so mid-game Low Power Mode or PlayMode
     /// toggles never desync the calibrator's active buffer/FPS/backend view from the running Wine process.
     @Published var activeSessionConfig: LauncherConfig?
     @Published var consoleLogs: [String] = []
+    private var sessionLease: LauncherLease?
+    var ownsSession: Bool { sessionLease != nil }
     private var activeActivityToken: NSObjectProtocol?
     private var powerStateObserver: NSObjectProtocol?
     private var screenParamObserver: NSObjectProtocol?
     private var launcherActiveObserver: NSObjectProtocol?
     private var audioDeviceObserver: AudioOutputDeviceObserver?
     private var appActivationObserver: NSObjectProtocol?
+    private var gameplayWindows: GameplayWindows?
 
     init() {
         let detected = HardwareDetector.detectCurrentMac()
@@ -46,7 +51,7 @@ final class LauncherViewModel: ObservableObject {
             loaded.applyPlayMode(loaded.playMode, hardware: detected)
         }
         self.config = loaded
-        self.syncProfiles = SyncProfileStore.loadProfiles()
+        bindLegacyDisplays()
         try? LauncherPaths.saveConfig(loaded)
 
         appendLog("하드웨어 자동 감지 완료: \(detected.summaryText)")
@@ -78,12 +83,15 @@ final class LauncherViewModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.detectedGameDisplayUID = nil
                 self.detectedGameDisplayName = nil
                 self.detectedGameDisplayHz = nil
+                self.bindLegacyDisplays()
                 self.probeRunningGameDisplay()
                 let updated = HardwareDetector.detectCurrentMac()
                 guard updated.displayName != self.hardware.displayName
-                    || updated.displayMaxRefreshHz != self.hardware.displayMaxRefreshHz else {
+                    || updated.displayMaxRefreshHz != self.hardware.displayMaxRefreshHz
+                    || updated.displayUID != self.hardware.displayUID else {
                     return
                 }
                 self.hardware = updated
@@ -186,6 +194,19 @@ final class LauncherViewModel: ObservableObject {
         }
     }
 
+    private func bindLegacyDisplays() {
+        do {
+            try SyncProfileStore.bindLegacyDisplays(HardwareDetector.connectedDisplays())
+            syncProfiles = SyncProfileStore.loadProfiles()
+        } catch {
+            appendLog("[화면] 기존 모니터 설정을 연결하지 못했습니다. \(error.localizedDescription)")
+        }
+    }
+
+    var activeSyncDisplayUID: String? {
+        detectedGameDisplayName == nil ? hardware.displayUID : detectedGameDisplayUID
+    }
+
     var activeSyncDisplayName: String {
         detectedGameDisplayName ?? hardware.displayName
     }
@@ -196,13 +217,21 @@ final class LauncherViewModel: ObservableObject {
 
     /// Lightweight metadata-only probe of DJMAX's host monitor (zero pixel capture, never triggers OS prompts).
     func probeRunningGameDisplay() {
+        displayProbeToken &+= 1
+        // The sheet probes its own window and freezes the display while measuring.
+        // Do not enumerate ScreenCaptureKit windows a second time behind it.
+        guard !showSyncCalibratorSheet else { return }
+        let token = displayProbeToken
         Task { [weak self] in
+            guard self?.displayProbeToken == token, self?.showSyncCalibratorSheet == false else { return }
             let ctx = await LiveSyncCalibrator.probeGameWindowContext()
-            guard let self else { return }
+            guard let self, self.displayProbeToken == token, !self.showSyncCalibratorSheet else { return }
             if let name = ctx?.displayName, let hz = ctx?.displayRefreshHz {
+                self.detectedGameDisplayUID = ctx?.displayUID
                 self.detectedGameDisplayName = name
                 self.detectedGameDisplayHz = hz
             } else if !self.isGameRunning {
+                self.detectedGameDisplayUID = nil
                 self.detectedGameDisplayName = nil
                 self.detectedGameDisplayHz = nil
             }
@@ -229,15 +258,22 @@ final class LauncherViewModel: ObservableObject {
     }
 
     var activeSyncBufferFrames: UInt32 {
-        (activeSessionConfig ?? effectiveLaunchConfig(for: config)).latencyPreset.audioPeriodFrames
+        (activeSessionConfig ?? config).latencyPreset.audioPeriodFrames
     }
 
     var activeSyncTargetRefreshRate: Int {
-        (activeSessionConfig ?? effectiveLaunchConfig(for: config)).targetRefreshRate
+        (activeSessionConfig ?? config).targetRefreshRate
     }
 
     var activeSyncAudioBackend: AudioBackendMode {
-        (activeSessionConfig ?? effectiveLaunchConfig(for: config)).audioBackend
+        if let activeSessionConfig { return activeSessionConfig.audioBackend }
+        // Rendering the banner must not recursively search both Wine trees.
+        // Launch still resolves the actual binary and freezes the session.
+        if config.engineTrack == .djmaxPatched, let status = engineStatus,
+           !status.patchedWineAvailable, status.baselineWineAvailable {
+            return .tunedCoreAudioWASAPI
+        }
+        return config.audioBackend
     }
 
     var currentSyncRecommendation: DeviceSyncRecommendation {
@@ -278,7 +314,8 @@ final class LauncherViewModel: ObservableObject {
             isAudioLatencyKnown: audioTelemetry != nil,
             observedBufferDivergesFromRequested: observedBufferDiverges,
             displayName: activeSyncDisplayName,
-            displayRefreshHz: activeSyncDisplayRefreshHz
+            displayRefreshHz: activeSyncDisplayRefreshHz,
+            displayUID: activeSyncDisplayUID
         )
     }
 
@@ -302,6 +339,15 @@ final class LauncherViewModel: ObservableObject {
         }
     }
 
+    /// Hold this through the last disk mutation, including detached setup tasks.
+    private func acquireMaintenanceLease() -> LauncherLease? {
+        do { return try LauncherLease.beginSession() }
+        catch {
+            launchNotice = error.localizedDescription
+            return nil
+        }
+    }
+
     func chooseExternalLibraryFolder() {
         guard !isBusy && !isGameRunning else {
             appendLog("[Storage 안내] 게임 또는 Steam 실행 중에는 라이브러리 경로를 변경할 수 없습니다. 종료 후 다시 시도해 주세요.")
@@ -314,6 +360,8 @@ final class LauncherViewModel: ObservableObject {
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let selectedURL = panel.url {
+            guard let lease = acquireMaintenanceLease() else { return }
+            defer { withExtendedLifetime(lease) {} }
             let target = selectedURL.appendingPathComponent("DJMAXSteamApps", isDirectory: true)
             let bottleURL = URL(fileURLWithPath: config.bottleRootPath, isDirectory: true)
             do {
@@ -334,6 +382,8 @@ final class LauncherViewModel: ObservableObject {
             appendLog("[Storage 안내] 게임 또는 Steam 실행 중에는 라이브러리 경로를 변경할 수 없습니다. 종료 후 다시 시도해 주세요.")
             return
         }
+        guard let lease = acquireMaintenanceLease() else { return }
+        defer { withExtendedLifetime(lease) {} }
         let internalPath = LauncherPaths.defaultSteamLibraryURL.path
         let bottleURL = URL(fileURLWithPath: config.bottleRootPath, isDirectory: true)
         do {
@@ -353,7 +403,7 @@ final class LauncherViewModel: ObservableObject {
 
     /// One-click prebuilt custom engine installer from GitHub Releases (no Homebrew or terminal required).
     func installPrebuiltEngine(upgrade: Bool = false) {
-        guard !isBusy && !isGameRunning else { return }
+        guard !isBusy && !isGameRunning, let lease = acquireMaintenanceLease() else { return }
         let bottle = upgrade ? URL(fileURLWithPath: config.bottleRootPath, isDirectory: true) : nil
         if !upgrade { saveConfig() }
         isBusy = true
@@ -368,6 +418,7 @@ final class LauncherViewModel: ObservableObject {
             }
         }
         Task { [weak self] in
+            defer { withExtendedLifetime(lease) {} }
             do {
                 let logs = try await EngineManager.downloadAndInstallPrebuiltEngine(upgradingBottle: bottle, progress: onProgress)
                 guard let self else { return }
@@ -384,13 +435,14 @@ final class LauncherViewModel: ObservableObject {
 
     /// One-click initial setup: ensures Bottle is provisioned and installs Steam if missing.
     func setupBottleAndSteam() {
-        guard !isBusy else { return }
+        guard !isBusy && !isGameRunning, let lease = acquireMaintenanceLease() else { return }
         saveConfig()
         isBusy = true
         let snapshot = config
         appendLog("전용 Bottle 최적화 세팅 및 정품 Steam 설치 시작...")
 
         Task {
+            defer { withExtendedLifetime(lease) {} }
             do {
                 let bottleLogs = try await Task.detached {
                     try BottleManager.provisionBottle(config: snapshot)
@@ -408,13 +460,14 @@ final class LauncherViewModel: ObservableObject {
     }
 
     func initializeBottleOnly() {
-        guard !isBusy else { return }
+        guard !isBusy && !isGameRunning, let lease = acquireMaintenanceLease() else { return }
         saveConfig()
         isBusy = true
         let snapshot = config
         appendLog("Bottle 최적화 레지스트리 및 DXMT 설정 재적용 중...")
 
         Task.detached {
+            defer { withExtendedLifetime(lease) {} }
             do {
                 let logs = try BottleManager.provisionBottle(config: snapshot)
                 await MainActor.run {
@@ -441,9 +494,14 @@ final class LauncherViewModel: ObservableObject {
                 launchNotice = BottleManagerError.overlaySessionConflict.localizedDescription
                 return
             }
-        } else {
-            saveConfig()
         }
+        do {
+            sessionLease = try LauncherLease.beginSession()
+        } catch {
+            launchNotice = error.localizedDescription
+            return
+        }
+        if mode != .purchase { saveConfig() }
         isPurchaseSession = mode == .purchase
         isGameRunning = true
         // Resolve the real engine track & backend ONCE up front and freeze for BOTH direct and Steam-only launches
@@ -476,7 +534,7 @@ final class LauncherViewModel: ObservableObject {
             )
             appendLog(steamOnly ? "[Steam] Steam 클라이언트 실행됨 (PID \(proc.processIdentifier))" : "[DJMAX] 저지연 부스터 적용 및 DJMAX RESPECT V 실행됨 (PID \(proc.processIdentifier))")
             if mode == .purchase {
-                appendLog("[결제용 실행] 이번 Steam 세션에만 오버레이를 허용합니다. 게임에서 Shift+Tab으로 확인하세요.")
+                appendLog("[Steam 결제용 열기] 이번 Steam 세션에만 오버레이를 허용합니다. 게임에서 Shift+Tab으로 확인하세요.")
             }
 
             Task { @MainActor [weak self] in
@@ -495,11 +553,13 @@ final class LauncherViewModel: ObservableObject {
             isDJMAXAudioActive = false
             isGameRunning = false
             activeSessionConfig = nil
+            sessionLease = nil
             refreshTelemetry()
         }
     }
 
     private func monitorRunningSession(launcherProc: Process, mode: SteamLaunchMode, sessionConfig: LauncherConfig) async {
+        defer { sessionLease = nil }
         // When Steam is already running, `steam.exe -applaunch 960170` hands off via IPC and exits in ~1s.
         // Wait for the actual target process (DJMAX RESPECT V.exe or steam.exe) to finish before restoring IME/QoS!
         var didHideLauncher = false
@@ -526,16 +586,7 @@ final class LauncherViewModel: ObservableObject {
                     let boost = BottleManager.boostWineGameProcessPriorityDetailed()
                     boost.logs.forEach { appendLog($0) }
                     let isolator = BottleManager.SteamHelperIsolator(initialPIDs: boost.isolatedHelperPIDs)
-                    await waitForMainWindow(of: directGamePID, maxWaitSeconds: 15)
-                    refreshTelemetry()
-                    startGameFocusIMELock(gamePID: directGamePID)
-                    activateWineProcess(pid: directGamePID)
-                    var hidForDirectLaunch = false
-                    if sessionConfig.hideOtherAppsOnLaunch {
-                        hideBackgroundAppsForGameplay()
-                        NSApp.hide(nil)
-                        hidForDirectLaunch = true
-                    }
+                    let hidForDirectLaunch = await prepareGameWindow(pid: directGamePID, mode: mode, config: sessionConfig)
                     await BottleManager.waitForProcessExit(pid: directGamePID, periodicIntervalSeconds: 20.0) { [weak self] in
                         let newlyIsolated = isolator.isolateNewlySpawned()
                         if !newlyIsolated.isEmpty {
@@ -544,7 +595,7 @@ final class LauncherViewModel: ObservableObject {
                             }
                         }
                     }
-                    stopGameFocusIMELock()
+                    stopGameFocusHandling()
                     let restoreLogs = WatchdogGuard.recoverIfNeeded()
                     restoreLogs.forEach { appendLog($0) }
                     BottleManager.restoreSteamWebHelperPriority()
@@ -556,6 +607,8 @@ final class LauncherViewModel: ObservableObject {
                         NSApp.unhide(nil)
                     }
                     isDJMAXAudioActive = false
+                    displayProbeToken &+= 1
+                    detectedGameDisplayUID = nil
                     detectedGameDisplayName = nil
                     detectedGameDisplayHz = nil
                     refreshTelemetry()
@@ -582,17 +635,7 @@ final class LauncherViewModel: ObservableObject {
                 let boost = BottleManager.boostWineGameProcessPriorityDetailed()
                 boost.logs.forEach { appendLog($0) }
                 let isolator = BottleManager.SteamHelperIsolator(initialPIDs: boost.isolatedHelperPIDs)
-                // Wait briefly until DJMAX actually creates its main game window before activating & hiding other apps,
-                // so the game window reliably rises to the front and stays unobstructed for macOS Direct scanout.
-                await waitForMainWindow(of: pid, maxWaitSeconds: 15)
-                refreshTelemetry()
-                startGameFocusIMELock(gamePID: pid)
-                activateWineProcess(pid: pid)
-                if sessionConfig.hideOtherAppsOnLaunch {
-                    hideBackgroundAppsForGameplay()
-                    NSApp.hide(nil)
-                    didHideLauncher = true
-                }
+                didHideLauncher = await prepareGameWindow(pid: pid, mode: mode, config: sessionConfig)
                 // Kernel DispatchSource wait (0% CPU polling); only checks late-spawning Steam helpers every 20s via libproc
                 await BottleManager.waitForProcessExit(pid: pid, periodicIntervalSeconds: 20.0) { [weak self] in
                     let newlyIsolated = isolator.isolateNewlySpawned()
@@ -602,7 +645,7 @@ final class LauncherViewModel: ObservableObject {
                         }
                     }
                 }
-                stopGameFocusIMELock()
+                stopGameFocusHandling()
             } else if mode == .purchase {
                 launchNotice = "DJMAX 실행을 확인하지 못했습니다. Steam이 열려 있다면 로그인과 업데이트를 확인한 뒤 Steam을 완전히 종료하고 다시 시도해 주세요."
             } else {
@@ -662,17 +705,30 @@ final class LauncherViewModel: ObservableObject {
         return "\(frames) Samples (\(ms)) · \(hz) 직결"
     }
 
-    private func waitForMainWindow(of pid: Int32, maxWaitSeconds: Int) async {
-        let attempts = max(1, maxWaitSeconds * 2)
-        for _ in 0..<attempts {
+    /// Both launch paths wait for this exact process. Never hide the desktop
+    /// merely because Steam started a process that exited before showing a game.
+    private func prepareGameWindow(pid: Int32, mode: SteamLaunchMode, config: LauncherConfig) async -> Bool {
+        guard pid > 0 else { return false }
+        var ready = false
+        for _ in 0..<30 {
+            guard !Task.isCancelled, kill(pid, 0) == 0 || errno != ESRCH else { return false }
             if hasVisibleMainWindow(for: pid) {
-                return
+                ready = true
+                break
             }
-            if !BottleManager.isProcessRunning(matching: "DJMAX RESPECT V.exe") {
-                return
-            }
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return false }
         }
+        refreshTelemetry()
+        startGameFocusHandling(gamePID: pid, config: config, mode: mode)
+        guard ready else {
+            appendLog("[화면] 게임 창을 확인하지 못해 다른 앱을 숨기지 않았습니다.")
+            return false
+        }
+        activateWineProcess(pid: pid)
+        guard config.hideOtherAppsOnLaunch else { return false }
+        hideBackgroundAppsForGameplay()
+        NSApp.hide(nil)
+        return true
     }
 
     private func hasVisibleMainWindow(for pid: Int32) -> Bool {
@@ -683,7 +739,8 @@ final class LauncherViewModel: ObservableObject {
             guard let ownerPID = w["kCGWindowOwnerPID"] as? Int32, ownerPID == pid,
                   let layer = w["kCGWindowLayer"] as? Int, layer == 0,
                   let bounds = w["kCGWindowBounds"] as? [String: Any],
-                  let width = bounds["Width"] as? Double, width >= 640 else {
+                  let width = bounds["Width"] as? Double, width >= 640,
+                  let height = bounds["Height"] as? Double, height >= 360 else {
                 continue
             }
             return true
@@ -691,32 +748,47 @@ final class LauncherViewModel: ObservableObject {
         return false
     }
 
-    /// Re-locks the macOS input source back to ABC whenever DJMAX regains focus after Cmd+Tab
-    /// (e.g. after typing Korean in KakaoTalk or Chrome), with zero background polling.
-    private func startGameFocusIMELock(gamePID: Int32) {
-        stopGameFocusIMELock()
-        guard config.lockASCIIInputSource else { return }
+    private func startGameFocusHandling(gamePID: Int32, config: LauncherConfig, mode: SteamLaunchMode) {
+        stopGameFocusHandling()
+        let windows = GameplayWindows(
+            gamePID: gamePID, launcherPID: ProcessInfo.processInfo.processIdentifier, config: config, mode: mode
+        )
+        gameplayWindows = windows
+        // Returning to the game and locking the IME are independent options.
+        guard config.lockASCIIInputSource || windows.rehideOnReturn else { return }
         appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.processIdentifier == gamePID else {
-                return
-            }
-            Task { @MainActor [weak self] in
-                guard let self, self.config.lockASCIIInputSource else { return }
-                if !InputOptimizer.isCurrentInputSourceASCII() {
-                    if (try? InputOptimizer.lockToASCIIInputSource()) != nil {
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self, weak windows] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            MainActor.assumeIsolated {
+                guard let self, let windows, self.gameplayWindows === windows else { return }
+                if app.processIdentifier != gamePID {
+                    guard windows.rehideOnReturn, app.activationPolicy == .regular else { return }
+                    windows.remember(pid: app.processIdentifier, name: app.localizedName, bundle: app.bundleIdentifier) {
+                        guard !app.isTerminated, !app.isHidden, !app.isActive, app.activationPolicy == .regular else { return false }
+                        return app.hide()
+                    }
+                    return
+                }
+                // Let AppKit settle the activation first. Rapid Cmd+Tab or a
+                // finished session must never hide the user's new foreground app.
+                Task { @MainActor [weak self, weak windows] in
+                    guard let self, let windows, self.gameplayWindows === windows,
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == gamePID else { return }
+                    if self.config.lockASCIIInputSource, !InputOptimizer.isCurrentInputSourceASCII(),
+                       (try? InputOptimizer.lockToASCIIInputSource()) != nil {
                         self.appendLog("[Input] 게임 창 복귀 감지 -> 영문(ABC) 입력기 자동 재고정")
                     }
+                    guard self.config.hideOtherAppsOnLaunch, self.config.rehideAppsOnGameReturn else { return }
+                    let count = windows.hideOnReturn { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+                    if count > 0 { self.appendLog("[화면] 게임 복귀 시 다시 연 앱 \(count)개 숨김") }
                 }
             }
         }
     }
 
-    private func stopGameFocusIMELock() {
+    private func stopGameFocusHandling() {
+        gameplayWindows = nil
         if let observer = appActivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             appActivationObserver = nil
@@ -730,24 +802,18 @@ final class LauncherViewModel: ObservableObject {
     }
 
     private func hideBackgroundAppsForGameplay() {
-        let myPID = ProcessInfo.processInfo.processIdentifier
+        guard let windows = gameplayWindows else { return }
         var hiddenCount = 0
         for app in NSWorkspace.shared.runningApplications {
-            guard app.activationPolicy == .regular,
-                  app.processIdentifier != myPID,
-                  !app.isHidden else { continue }
-            let name = (app.localizedName ?? "").lowercased()
-            let bundle = (app.bundleIdentifier ?? "").lowercased()
-            if name.contains("wine") || name.contains("steam") || name.contains("djmax") ||
-               bundle.contains("wine") || bundle.contains("steam") || bundle.contains("djmax") {
-                continue
-            }
+            guard app.activationPolicy == .regular, !app.isTerminated, !app.isHidden,
+                  windows.canHide(pid: app.processIdentifier, name: app.localizedName, bundle: app.bundleIdentifier)
+            else { continue }
             if app.hide() {
                 hiddenCount += 1
             }
         }
         if hiddenCount > 0 {
-            appendLog("[화면 최적화] 백그라운드 앱 \(hiddenCount)개 창 숨김 (앱 종료 없음 · WindowServer 부하 감소)")
+            appendLog("[화면 최적화] 백그라운드 앱 \(hiddenCount)개 창 숨김 (앱 종료 없음)")
         }
     }
 
@@ -759,7 +825,7 @@ final class LauncherViewModel: ObservableObject {
 }
 
 struct ContentView: View {
-    @StateObject private var vm = LauncherViewModel()
+    @ObservedObject var vm: LauncherViewModel
     @State private var confirmPurchaseLaunch = false
 
     var body: some View {
@@ -789,7 +855,7 @@ struct ContentView: View {
         } message: {
             Text(vm.launchNotice ?? "")
         }
-        .sheet(isPresented: $vm.showSyncCalibratorSheet) {
+        .sheet(isPresented: $vm.showSyncCalibratorSheet, onDismiss: { vm.refreshTelemetry() }) {
             SyncCalibratorView(
                 hardware: vm.hardware,
                 audioTelemetry: vm.audioTelemetry,
@@ -807,7 +873,6 @@ struct ContentView: View {
                 },
                 onClose: {
                     vm.showSyncCalibratorSheet = false
-                    vm.refreshTelemetry()
                 }
             )
         }
@@ -834,8 +899,8 @@ struct ContentView: View {
             }
             Spacer()
             Button {
-                vm.refreshTelemetry()
                 vm.showSyncCalibratorSheet = true
+                vm.refreshTelemetry()
             } label: {
                 Label("영점 조절", systemImage: "metronome")
             }
@@ -906,8 +971,8 @@ struct ContentView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
-            if let gameDisp = vm.detectedGameDisplayName, gameDisp != vm.hardware.displayName {
-                Text("\(gameDisp) \(vm.activeSyncDisplayRefreshHz)Hz 기준")
+            if let gameDisp = vm.detectedGameDisplayName, gameDisp != vm.hardware.displayName || vm.activeSyncDisplayUID != vm.hardware.displayUID {
+                Text("\(MonitorIdentity.label(name: gameDisp, uid: vm.activeSyncDisplayUID)) \(vm.activeSyncDisplayRefreshHz)Hz 기준")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(Color.accentColor)
                     .padding(.horizontal, 6)
@@ -1115,11 +1180,11 @@ struct ContentView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("• 런처 수동 주사율(120 Hz)을 켜면 macOS 하드웨어 직결(Direct)이 풀려 합성(Composited, +8.3ms)으로 바뀌므로 반드시 '제한 없음'을 유지하세요.")
+                Text("• 런처의 DXMT 제한은 '제한 없음'을 권장합니다. 실제 출력 방식은 Metal HUD 상단에서 확인하세요.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("• 게임 창 위에 브라우저 팝업(PiP)이나 다른 창이 겹치면 직결(Direct)이 즉시 해제되므로 '다른 앱 창 숨기기'를 켜 두는 편이 유리합니다.")
+                Text("• 다른 창이나 PiP가 게임을 가리면 출력 방식이 바뀔 수 있습니다. 고급 설정에서 실행 및 복귀 시 창 숨기기를 선택할 수 있습니다.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1325,8 +1390,16 @@ struct ContentView: View {
 
                         Toggle("Steam 백그라운드 크로미움 경량화", isOn: vm.customBinding(\.lightweightSteamMode))
 
-                        Toggle("게임 실행 시 다른 앱 창 숨기기 (WindowServer 부하 감소)", isOn: vm.directBinding(\.hideOtherAppsOnLaunch))
-                            .help("실행 중인 다른 앱을 끄지 않고 창만 숨겨 WindowServer 화면 합성 부하를 줄입니다. Dock 클릭이나 Cmd+Tab으로 즉시 복구됩니다.")
+                        Toggle("게임 실행 시 다른 앱 창 숨기기", isOn: vm.directBinding(\.hideOtherAppsOnLaunch))
+                            .disabled(vm.isGameRunning)
+                            .help("다른 앱의 창을 한 번 숨깁니다. 앱의 백그라운드 작업은 계속될 수 있습니다. Dock이나 Cmd+Tab으로 다시 열 수 있습니다.")
+
+                        if vm.config.hideOtherAppsOnLaunch {
+                            Toggle("게임 복귀 시 다시 연 앱도 숨기기", isOn: vm.directBinding(\.rehideAppsOnGameReturn))
+                                .padding(.leading, 18)
+                                .disabled(vm.isGameRunning)
+                                .help("게임을 떠나 사용한 앱만 복귀할 때 숨깁니다. 앱의 모든 창에 적용됩니다. Steam 결제용 세션에서는 동작하지 않습니다.")
+                        }
 
                         Toggle("게임 중 방해 금지 모드 자동화 (Apple 단축어 연동)", isOn: vm.directBinding(\.autoFocusModeWithShortcuts))
                             .help("실제 게임 실행·종료에 맞춰 '\(InputOptimizer.focusOnShortcutName)' / '\(InputOptimizer.focusOffShortcutName)' 단축어를 호출합니다. Wine 창으로 전환돼도 집중 모드가 풀리지 않습니다.")
@@ -1391,7 +1464,7 @@ struct ContentView: View {
 
     private var launchButtonTitle: String {
         if !vm.isEngineReady { return vm.isBusy ? "엔진 설치 중..." : "1단계: 저지연 엔진 설치" }
-        if vm.isPurchaseSession { return "결제용 실행 중" }
+        if vm.isPurchaseSession { return "Steam 결제용 실행 중" }
         if vm.isGameRunning { return vm.isDJMAXAudioActive ? "플레이 중 (저지연 부스터 ON)" : "Steam 실행 중" }
         return vm.isSteamInstalled ? "DJMAX RESPECT V 실행" : "2단계: Steam 설치 및 시작"
     }
@@ -1410,6 +1483,23 @@ struct ContentView: View {
 
             Spacer()
 
+            if vm.isEngineReady && vm.isSteamInstalled {
+                Button {
+                    confirmPurchaseLaunch = true
+                } label: {
+                    Label("Steam 결제용 열기", systemImage: "creditcard")
+                        .fixedSize()
+                }
+                .disabled(vm.isBusy || vm.isGameRunning)
+                .help(vm.isGameRunning ? "먼저 DJMAX와 Steam을 완전히 종료해 주세요." : "게임 내 구매를 위해 이번 실행에만 Steam 오버레이를 허용합니다.")
+                .alert("Steam 오버레이를 한 번 허용할까요?", isPresented: $confirmPurchaseLaunch) {
+                    Button("취소", role: .cancel) {}
+                    Button("Steam 결제용 열기") { vm.launchGame(.purchase) }
+                } message: {
+                    Text("Steam 설정과 DJMAX 속성에서 게임 내 오버레이를 켜 두세요. 게임에서 Shift+Tab으로 확인할 수 있습니다.\n\n실행만으로 결제되지 않습니다. 게임 종료 후 Steam에 종료를 요청하며, 다음 일반 실행부터 오버레이를 다시 차단합니다.")
+                }
+            }
+
             Button("Steam 열기") {
                 if vm.isSteamInstalled {
                     vm.launchGame(.steamOnly)
@@ -1417,24 +1507,9 @@ struct ContentView: View {
                     vm.setupBottleAndSteam()
                 }
             }
+            .fixedSize()
             .disabled(vm.isBusy || vm.isGameRunning || !vm.isEngineReady)
             .help("Steam을 열어 로그인하거나 게임을 다운로드합니다.")
-
-            if vm.isEngineReady && vm.isSteamInstalled {
-                Button {
-                    confirmPurchaseLaunch = true
-                } label: {
-                    Label("결제용 실행…", systemImage: "creditcard")
-                }
-                .disabled(vm.isBusy || vm.isGameRunning)
-                .help(vm.isGameRunning ? "먼저 DJMAX와 Steam을 완전히 종료해 주세요." : "게임 내 구매를 위해 이번 실행에만 Steam 오버레이를 허용합니다.")
-                .alert("Steam 오버레이를 한 번 허용할까요?", isPresented: $confirmPurchaseLaunch) {
-                    Button("취소", role: .cancel) {}
-                    Button("결제용 실행") { vm.launchGame(.purchase) }
-                } message: {
-                    Text("Steam 설정과 DJMAX 속성에서 게임 내 오버레이를 켜 두세요. 게임에서 Shift+Tab으로 확인할 수 있습니다.\n\n실행만으로 결제되지 않습니다. 게임 종료 후 Steam에 종료를 요청하며, 다음 일반 실행부터 오버레이를 다시 차단합니다.")
-                }
-            }
 
             Button {
                 if !vm.isEngineReady {

@@ -318,12 +318,20 @@ public struct LiveSyncTelemetry: Sendable {
 
 public struct CapturedGameSnapshot: @unchecked Sendable {
     public let image: CGImage
+    public let windowID: CGWindowID
     public let windowTitle: String
     public let windowWidth: Int
     public let windowHeight: Int
     public let ownerPID: pid_t
     public let displayName: String?
     public let displayRefreshHz: Int?
+    public var displayUID: String? = nil
+
+    func hasSameSource(as other: Self) -> Bool {
+        windowID == other.windowID && ownerPID == other.ownerPID
+            && windowWidth == other.windowWidth && windowHeight == other.windowHeight
+            && displayName == other.displayName && displayRefreshHz == other.displayRefreshHz && displayUID == other.displayUID
+    }
 }
 
 /// Manages macOS permission checks, one-click DJMAX window snapshots, automatic gear detection,
@@ -411,6 +419,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             }) {
                 return best
             }
+            return nil
         }
 
         // Tier 2: Fallback ONLY when game PID lookup returned empty — strictly require Wine owner + exact game title
@@ -504,6 +513,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     public static func probeGameWindowContext() async -> (
         displayName: String?,
         displayRefreshHz: Int?,
+        displayUID: String?,
         windowSize: (width: Int, height: Int),
         windowAspect: Double
     )? {
@@ -516,16 +526,18 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         let hostDisplay = await MainActor.run {
             HardwareDetector.displayInfo(forWindowFrameCG: window.frame)
         }
-        return (hostDisplay?.name, hostDisplay?.maxRefreshHz, (w, h), aspect)
+        return (hostDisplay?.name, hostDisplay?.maxRefreshHz, hostDisplay?.uid, (w, h), aspect)
     }
 
     /// Captures a single clean screenshot of the running `DJMAX RESPECT V` window for visual gear setup.
     public static func captureGameSnapshot() async throws -> CapturedGameSnapshot {
+        try Task.checkCancellation()
         guard hasScreenRecordingPermission() else {
             _ = requestScreenRecordingPermission()
             throw LiveSyncError.screenRecordingPermissionDenied
         }
         let window = try await findDJMAXWindow()
+        try Task.checkCancellation()
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let cfg = SCStreamConfiguration()
         cfg.showsCursor = false
@@ -537,18 +549,21 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         cfg.width = dims.width
         cfg.height = dims.height
         let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        try Task.checkCancellation()
         let rawTitle = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let hostDisplay = await MainActor.run {
             HardwareDetector.displayInfo(forWindowFrameCG: window.frame)
         }
         return CapturedGameSnapshot(
             image: img,
+            windowID: window.windowID,
             windowTitle: rawTitle.isEmpty ? "DJMAX RESPECT V" : rawTitle,
             windowWidth: Int(window.frame.width),
             windowHeight: Int(window.frame.height),
             ownerPID: window.owningApplication?.processID ?? 0,
             displayName: hostDisplay?.name,
-            displayRefreshHz: hostDisplay?.maxRefreshHz
+            displayRefreshHz: hostDisplay?.maxRefreshHz,
+            displayUID: hostDisplay?.uid
         )
     }
 
@@ -1087,7 +1102,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     }
 
     /// Captures a short multi-frame burst (~0.40s, 5 frames) of the live DJMAX window for consensus auto-detection,
-    /// returning the clearest snapshot alongside the multi-frame consensus geometry.
+    /// returning the first snapshot alongside the multi-frame consensus geometry.
     public static func captureMultiFrameConsensusSnapshot(
         frameCount: Int = 5
     ) async throws -> (
@@ -1099,14 +1114,17 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         var images: [CGImage] = [first.image]
         if count > 1 {
             for _ in 1..<count {
-                try? await Task.sleep(nanoseconds: 100_000_000) // ~100ms between frames (~0.40s total burst)
-                if let next = try? await captureGameSnapshot(),
-                   next.ownerPID == first.ownerPID, next.windowWidth == first.windowWidth,
-                   next.windowHeight == first.windowHeight {
-                    images.append(next.image)
+                try await Task.sleep(for: .milliseconds(100))
+                // A missing frame can be skipped. A different source invalidates
+                // the burst, even if three earlier samples already agreed.
+                guard let next = try? await captureGameSnapshot() else { continue }
+                guard next.hasSameSource(as: first) else {
+                    throw LiveSyncError.captureFailed("감지 중 게임 창이나 모니터가 바뀌었습니다. 창을 고정하고 다시 감지해 주세요.")
                 }
+                images.append(next.image)
             }
         }
+        try Task.checkCancellation()
         let consensus = autoDetectConsensusGearGeometry(from: images)
         return (first, consensus)
     }
@@ -1247,7 +1265,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         enableVisionOCR: Bool = true,
         visionWarmupTimeoutSeconds: Double = 15.0,
         onPreparationPhaseChanged: (@Sendable (String) -> Void)? = nil,
-        onGameWindowContext: (@Sendable (_ displayName: String?, _ displayRefreshHz: Int?, _ windowAspect: Double) -> Void)? = nil,
+        onGameWindowContext: (@MainActor @Sendable (_ displayName: String?, _ displayRefreshHz: Int?, _ displayUID: String?, _ windowAspect: Double) throws -> Void)? = nil,
         onStreamError: (@Sendable (String) -> Void)? = nil,
         onTelemetry: @escaping @Sendable (LiveSyncTelemetry) -> Void
     ) async throws {
@@ -1343,7 +1361,10 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             HardwareDetector.displayInfo(forWindowFrameCG: window.frame)
         }
         guard isGenerationCurrent(myGen) else { return }
-        onGameWindowContext?(hostDisplay?.name, hostDisplay?.maxRefreshHz, windowAspect)
+        // Validate the actual game screen before attaching input or starting a
+        // tracker with geometry captured on a different monitor.
+        try await onGameWindowContext?(hostDisplay?.name, hostDisplay?.maxRefreshHz, hostDisplay?.uid, windowAspect)
+        guard isGenerationCurrent(myGen) else { return }
 
         let keyMap = layout.effectiveKeyCodeToLaneMap
 

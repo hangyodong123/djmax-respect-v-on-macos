@@ -151,6 +151,7 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
     public var hardwareBGADecoding: Bool
     public var lightweightSteamMode: Bool
     public var hideOtherAppsOnLaunch: Bool
+    public var rehideAppsOnGameReturn: Bool
     public var autoFocusModeWithShortcuts: Bool
     public var rawKeyFastpath: Bool
 
@@ -170,6 +171,7 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
         hardwareBGADecoding: Bool = true,
         lightweightSteamMode: Bool = true,
         hideOtherAppsOnLaunch: Bool = false,
+        rehideAppsOnGameReturn: Bool = false,
         autoFocusModeWithShortcuts: Bool = false,
         rawKeyFastpath: Bool = true
     ) {
@@ -188,6 +190,7 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
         self.hardwareBGADecoding = hardwareBGADecoding
         self.lightweightSteamMode = lightweightSteamMode
         self.hideOtherAppsOnLaunch = hideOtherAppsOnLaunch
+        self.rehideAppsOnGameReturn = rehideAppsOnGameReturn
         self.autoFocusModeWithShortcuts = autoFocusModeWithShortcuts
         self.rawKeyFastpath = rawKeyFastpath
     }
@@ -210,6 +213,7 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
         self.hardwareBGADecoding = try c.decodeIfPresent(Bool.self, forKey: .hardwareBGADecoding) ?? defaults.hardwareBGADecoding
         self.lightweightSteamMode = try c.decodeIfPresent(Bool.self, forKey: .lightweightSteamMode) ?? defaults.lightweightSteamMode
         self.hideOtherAppsOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .hideOtherAppsOnLaunch) ?? false
+        self.rehideAppsOnGameReturn = try c.decodeIfPresent(Bool.self, forKey: .rehideAppsOnGameReturn) ?? false
         self.autoFocusModeWithShortcuts = try c.decodeIfPresent(Bool.self, forKey: .autoFocusModeWithShortcuts) ?? false
         self.rawKeyFastpath = try c.decodeIfPresent(Bool.self, forKey: .rawKeyFastpath) ?? true
     }

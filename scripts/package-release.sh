@@ -6,7 +6,7 @@ set -euo pipefail
 #   2. dist/djmax-mac-engine-<version>.tar.xz (+ .sha256) — sanitized & relocatable (skipped with --dmg-only)
 # For an engine update, run --engine-only first, pin the resulting SHA-256 in
 # PrebuiltEngineRelease, then run --dmg-only without regenerating the archive.
-VERSION="${1:-v0.2.8}"
+VERSION="${1:-v0.2.9}"
 DMG_ONLY="${DJMAX_SKIP_ENGINE_ARCHIVE:-0}"
 ENGINE_ONLY=0
 for arg in "${@:2}"; do
@@ -16,8 +16,8 @@ for arg in "${@:2}"; do
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
-# v0.2.8 is a launcher-only release. Existing and new installs use the pinned v0.2.7 engine.
-if [ "$VERSION" = "v0.2.8" ] && [ "$ENGINE_ONLY" != 1 ]; then
+# v0.2.8 and v0.2.9 are launcher-only releases. Existing and new installs use the pinned v0.2.7 engine.
+if { [ "$VERSION" = "v0.2.8" ] || [ "$VERSION" = "v0.2.9" ]; } && [ "$ENGINE_ONLY" != 1 ]; then
   DMG_ONLY=1
 fi
 if [ "$ENGINE_ONLY" = 1 ] && [ "$DMG_ONLY" = 1 ]; then

@@ -7,6 +7,16 @@ struct DJMAXCLI {
         let args = Array(CommandLine.arguments.dropFirst())
         let subcommand = args.first ?? "doctor"
 
+        // Read-only diagnostics stay available while a game is running.
+        let lease: LauncherLease?
+        do {
+            lease = ["launch", "recover", "init-bottle", "install-steam"].contains(subcommand)
+                ? try LauncherLease.beginSession() : nil
+        } catch {
+            print("오류: \(error.localizedDescription)")
+            exit(1)
+        }
+        defer { withExtendedLifetime(lease) {} }
         switch subcommand {
         case "doctor":
             runDoctor()
@@ -31,10 +41,18 @@ struct DJMAXCLI {
             var lastLines: Int? = nil
             var customPath: String? = nil
             var pidFilter: String? = nil
+            var refreshHz: Double?
             let tail = Array(args.dropFirst())
             var i = 0
             while i < tail.count {
-                if tail[i] == "--skip", i + 1 < tail.count, let v = Int(tail[i + 1]) {
+                if tail[i] == "--hz" {
+                    guard i + 1 < tail.count, let hz = Double(tail[i + 1]), hz.isFinite, (1...1000).contains(hz) else {
+                        print("--hz 뒤에 모니터의 고정 주사율을 입력해 주세요. 예: --hz 165")
+                        return
+                    }
+                    refreshHz = hz
+                    i += 2
+                } else if tail[i] == "--skip", i + 1 < tail.count, let v = Int(tail[i + 1]) {
                     skipLines = max(0, v); i += 2
                 } else if tail[i] == "--last", i + 1 < tail.count, let v = Int(tail[i + 1]) {
                     lastLines = max(1, v); i += 2
@@ -50,7 +68,8 @@ struct DJMAXCLI {
                 logPath: customPath ?? LauncherPaths.lastHUDLogURL.path,
                 skipLines: skipLines,
                 lastLines: lastLines,
-                pidFilter: pidFilter
+                pidFilter: pidFilter,
+                refreshHz: refreshHz
             )
         default:
             printUsage()
@@ -215,7 +234,7 @@ struct DJMAXCLI {
         }
     }
 
-    private static func runHUDReport(logPath: String, skipLines: Int, lastLines: Int?, pidFilter: String?) {
+    private static func runHUDReport(logPath: String, skipLines: Int, lastLines: Int?, pidFilter: String?, refreshHz: Double?) {
         print("====================================================")
         print("  DJMAX Frame Stability Report (Metal HUD stderr)")
         print("====================================================")
@@ -225,11 +244,12 @@ struct DJMAXCLI {
                 text: content,
                 skipLeadingLines: skipLines,
                 takeLastLines: lastLines,
-                pidFilter: pidFilter
+                pidFilter: pidFilter,
+                refreshHz: refreshHz
               ) else {
             print("분석할 유효한 Metal HUD 로그가 없습니다 (\(logPath)).")
             print("사용법: 런처 고급 설정에서 'Metal Performance HUD 오버레이 표시'를 켜고 플레이한 뒤 실행하세요.")
-            print("옵션: djmax-cli hud-report [--skip 앞줄제외] [--last 뒤N줄] [--pid PID] [--file 경로]")
+            print("옵션: djmax-cli hud-report [--hz 주사율] [--skip 앞줄제외] [--last 뒤N줄] [--pid PID] [--file 경로]")
             return
         }
 
@@ -253,13 +273,20 @@ struct DJMAXCLI {
             if report.hasMixedPIDs { warnings.append("복수 PID 혼입 (\(report.detectedPIDs.joined(separator: ", "))) -> --pid 지정 권장") }
             print("  • 무결성 경고        : \(warnings.joined(separator: " · "))")
         }
-        print(String(format: "  • 평균 FPS           : %.2f FPS", report.averageFPS))
+        print(String(format: "  • Present 평균 속도  : %.2f FPS", report.averageFPS))
         print(String(format: "  • 프레임 간격 분포   : p50 %.2fms · p95 %.2fms · p99 %.2fms · p99.9 %@ · 최대 %.2fms",
                      report.intervalMedianMs, report.intervalP95Ms, report.intervalP99Ms, p999Text, report.intervalMaxMs))
         print("  • 긴 프레임 이벤트   : >8.33ms \(report.over8_33ms)회 · >12.50ms \(report.over12_50ms)회 · ≥16.67ms \(report.atLeast16_67ms)회 (>16.67ms \(report.over16_67ms)회) · >25.00ms \(report.over25_00ms)회 · >33.33ms \(report.over33_33ms)회")
         print("  • ≥16.67ms 최장 연속 : \(report.longestConsecutive16_67ms)프레임")
         if report.gpuMedianMs > 0 || report.gpuP99Ms > 0 {
             print(String(format: "  • GPU 렌더 시간      : p50 %.2fms · p99 %.2fms", report.gpuMedianMs, report.gpuP99Ms))
+        }
+        if let summary = report.refreshSummary {
+            print(String(format: "  • 고정 %.2fHz 기준   : 1주기 %.2fms · ≥%.2fms %d회 · ≥%.2fms %d회",
+                         summary.hz, summary.onePeriodMs, summary.twoPeriodsMs, summary.atLeastTwo,
+                         summary.threePeriodsMs, summary.atLeastThree))
+            print("  • 2주기 이상 간격 중 GPU 시간도 1주기 이상인 표본 \(summary.longWithGPUAtLeastOne)회")
+            print("    Present 간격 기준입니다. 실제 화면 누락 횟수나 Direct 여부는 이 로그만으로 알 수 없습니다.")
         }
         if report.sessionShaderCompileLines > 0 {
             print("  • 세션 전체 셰이더   : 컴파일·파이프라인 로그 \(report.sessionShaderCompileLines)건 (슬라이스 외 전체 세션 기준)")
@@ -271,7 +298,7 @@ struct DJMAXCLI {
         사용법: djmax-cli <명령>
           doctor          엔진·CoreAudio 레이턴시·SSD 여유 공간·손쉬운 사용 키 통합 진단
           audio-probe     현재 맥북 오디오 출력 지연시간(ms) 정밀 측정
-          hud-report      Metal HUD stderr 로그 분석 (--skip N --last N --pid PID --file PATH)
+          hud-report      Metal HUD stderr 로그 분석 (--hz 165 --skip N --last N --pid PID --file PATH)
           init-bottle     디제이맥스 전용 Wine Bottle + DXMT + ASIO/창모드 레지스트리 생성
           install-steam   Bottle 내부에 정품 Windows Steam 설치 (Wi-Fi 권장)
           launch          저지연 부스터 적용 후 DJMAX RESPECT V 실행 (--steam-only 지원)

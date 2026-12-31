@@ -1168,6 +1168,34 @@ public struct BottleManager {
     }
 }
 
+/// Present intervals relative to a user-supplied fixed display rate.
+/// These are not counts of missed scanouts. HUD values are in hundredths of a ms.
+public struct HUDRefreshSummary: Sendable, Equatable {
+    public let hz: Double
+    public let onePeriodMs: Double
+    public let twoPeriodsMs: Double
+    public let threePeriodsMs: Double
+    public private(set) var atLeastTwo = 0
+    public private(set) var atLeastThree = 0
+    public private(set) var longWithGPUAtLeastOne = 0
+
+    fileprivate init?(hz: Double) {
+        guard hz.isFinite, (1...1000).contains(hz) else { return nil }
+        self.hz = hz
+        // Round each threshold separately, e.g. 120 Hz → 8.33, 16.67, 25.00 ms.
+        onePeriodMs = (100_000 / hz).rounded() / 100
+        twoPeriodsMs = (200_000 / hz).rounded() / 100
+        threePeriodsMs = (300_000 / hz).rounded() / 100
+    }
+
+    fileprivate mutating func record(interval: Double, gpu: Double) {
+        guard interval >= twoPeriodsMs else { return }
+        atLeastTwo += 1
+        if interval >= threePeriodsMs { atLeastThree += 1 }
+        if gpu >= onePeriodMs { longWithGPUAtLeastOne += 1 }
+    }
+}
+
 public struct MetalHUDReport: Sendable, Equatable {
     public let logLineCount: Int
     public let validLineCount: Int
@@ -1194,6 +1222,7 @@ public struct MetalHUDReport: Sendable, Equatable {
     public let longestConsecutive16_67ms: Int
     public let gpuMedianMs: Double
     public let gpuP99Ms: Double
+    public let refreshSummary: HUDRefreshSummary?
     public let sessionShaderCompileLines: Int
 }
 
@@ -1220,7 +1249,8 @@ public struct MetalHUDReportParser {
         text: String,
         skipLeadingLines: Int = 0,
         takeLastLines: Int? = nil,
-        pidFilter: String? = nil
+        pidFilter: String? = nil,
+        refreshHz: Double? = nil
     ) -> MetalHUDReport? {
         let allLines = text.split(whereSeparator: \.isNewline).map(String.init)
         var hudLines: [(pid: String, payload: String)] = []
@@ -1259,19 +1289,21 @@ public struct MetalHUDReportParser {
 
         var intervals: [Double] = []
         var gpuTimes: [Double] = []
+        var refreshSummary = refreshHz.flatMap { HUDRefreshSummary(hz: $0) }
 
         for entry in sliced {
             detectedPIDSet.insert(entry.pid)
-            let tokens = entry.payload.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            let tokens = entry.payload.split(separator: ",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
             // Official Apple HUD CSV format requires:
             // start_frame (0), gpu_mem_mb (1), proc_mem_mb (2), followed by one or more (present_ms, gpu_ms) pairs.
             guard tokens.count >= 5,
                   (tokens.count - 3) % 2 == 0,
-                  let startFrame = Int(tokens[0]), startFrame >= 0,
+                  let startFrame = Int(tokens[0]), startFrame >= 0, startFrame <= Int.max - (tokens.count - 3) / 2,
                   let gpuMem = Double(tokens[1]), gpuMem.isFinite, gpuMem >= 0,
                   let procMem = Double(tokens[2]), procMem.isFinite, procMem >= 0 else {
                 malformedLineCount += 1
                 previousEndByPID[entry.pid] = nil
+                consecutiveRunByPID[entry.pid] = nil
                 continue
             }
 
@@ -1293,6 +1325,7 @@ public struct MetalHUDReportParser {
             guard lineValid, parsedPairs.count == pairCount else {
                 malformedLineCount += 1
                 previousEndByPID[entry.pid] = nil
+                consecutiveRunByPID[entry.pid] = nil
                 continue
             }
 
@@ -1300,6 +1333,7 @@ public struct MetalHUDReportParser {
             if let prevEnd = previousEndByPID[entry.pid] {
                 let delta = startFrame - prevEnd
                 if delta > 0 {
+                    guard missingFrameHoles <= Int.max - delta else { return nil }
                     missingFrameHoles += delta
                 } else if delta < 0 {
                     sequenceAnomalyCount += 1
@@ -1311,6 +1345,7 @@ public struct MetalHUDReportParser {
             for (offset, pair) in parsedPairs.enumerated() {
                 intervals.append(pair.present)
                 gpuTimes.append(pair.gpu)
+                refreshSummary?.record(interval: pair.present, gpu: pair.gpu)
 
                 let framePos = startFrame + offset
                 var currentRun = 0
@@ -1345,6 +1380,7 @@ public struct MetalHUDReportParser {
         }
 
         let sortedGPU = gpuTimes.sorted()
+        guard missingFrameHoles <= Int.max - intervals.count else { return nil }
         let expectedSpan = intervals.count + missingFrameHoles
         let p999: Double? = sortedIv.count >= 1000 ? quantile(sortedIv, 0.999) : nil
         let sortedPIDs = detectedPIDSet.sorted()
@@ -1375,6 +1411,7 @@ public struct MetalHUDReportParser {
             longestConsecutive16_67ms: longestConsecutive16_67ms,
             gpuMedianMs: quantile(sortedGPU, 0.50),
             gpuP99Ms: quantile(sortedGPU, 0.99),
+            refreshSummary: refreshSummary,
             sessionShaderCompileLines: sessionShaderLines
         )
     }

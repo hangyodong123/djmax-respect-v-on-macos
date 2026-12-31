@@ -52,7 +52,7 @@ Apple Silicon(M1~M4) 맥북에서 [DJMAX RESPECT V](https://store.steampowered.c
 
 **지원 환경**: Apple Silicon Mac (M1~M4), macOS 14.0+, 정품 Steam DJMAX RESPECT V
 
-1. [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest)에서 **DJMAX-Launcher-v0.2.8.dmg**를 내려받아 **Applications** 폴더로 옮깁니다.
+1. [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest)에서 **DJMAX-Launcher-v0.2.9.dmg**를 내려받아 **Applications** 폴더로 옮깁니다.
 2. 앱을 열고 화면 순서대로 클릭합니다.
    - **원클릭 엔진 설치** → **원클릭 Steam 설치** → **Steam 열기**로 게임 설치 → **DJMAX RESPECT V 실행**
 3. 내장 SSD 용량이 부족하면 런처의 **저장 폴더 변경 (외장 SSD)...** 버튼으로 게임 폴더만 외장 SSD에 연결할 수 있습니다.
@@ -69,7 +69,7 @@ Apple Silicon(M1~M4) 맥북에서 [DJMAX RESPECT V](https://store.steampowered.c
 ### 게임 내 악곡 팩 구매
 
 1. 런처의 **Steam 열기**로 Steam 설정 → 게임 중, 라이브러리 → DJMAX RESPECT V → 속성 → 일반에서 게임 내 Steam 오버레이를 허용합니다. Steam 메뉴에서 **종료**를 선택합니다.
-2. 런처 하단의 **결제용 실행…**을 누르고 확인합니다. 이번 Steam 세션에만 오버레이를 허용합니다. 실행만으로 결제되지는 않습니다.
+2. 런처 하단에서 **Steam 열기** 왼쪽의 **Steam 결제용 열기**를 누르고 확인합니다. 이번 Steam 세션에만 오버레이를 허용합니다. 실행만으로 결제되지는 않습니다.
 3. 게임에서 `Shift+Tab`(기본 단축키)으로 오버레이가 열리는지 확인하세요. 구매 승인은 Steam에서 직접 진행합니다.
 4. 게임 종료 후 런처가 결제용 Steam에 종료를 요청합니다. Steam이 남아 있으면 직접 종료하세요. 다음 **DJMAX RESPECT V 실행**부터는 오버레이가 다시 차단됩니다.
 
@@ -128,7 +128,7 @@ cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
 
 ## 정밀 영점 조절기
 
-맥북 내장 스피커에서 유선 이어폰이나 외장 모니터로 바꾸면 소리 지연과 주사율이 달라져 기존 판정 타이밍이 어긋납니다. 런처 상단의 **영점 조절** 기능은 게임 위에 오버레이를 띄우지 않고(`Direct` 출력 유지) 백그라운드에서 노트 도달 시각과 키 입력 시각을 비교해 최적의 판정 타이밍을 계산합니다.
+맥북 내장 스피커에서 유선 이어폰이나 외장 모니터로 바꾸면 소리 지연과 주사율이 달라져 기존 판정 타이밍이 어긋납니다. 런처 상단의 **영점 조절** 기능은 게임 위에 오버레이를 띄우지 않고 백그라운드에서 노트 도달 시각과 키 입력 시각을 비교해 최적의 판정 타이밍을 계산합니다.
 
 > [!NOTE]
 > 2단계 경계 교정 및 자동 중점 방식은 [DmJudge (디맥냥이)](https://github.com/rne123/DmJudge) 프로젝트의 아이디어를 참고해 원작자 허락을 받아 macOS 네이티브(Swift)로 구현했습니다.
@@ -138,10 +138,14 @@ cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
 | ![권한 허용 안내 화면](docs/img/sync-calibrator-permissions.png) | ![기어 및 판정선 자동 감지 화면](docs/img/sync-calibrator-gear.jpg) | ![1단계 기준 눈금 교정 완료 화면](docs/img/sync-calibrator-baseline.png) |
 
 1. **권한 허용 (최초 1회)**: **영점 조절** 창에서 `화면 기록`과 `입력 모니터링` 권한을 허용하고 런처를 다시 엽니다.
-2. **기어 · 판정선 · 키 설정 (최초 1회)**: 버튼 모드(`4B/5B/6B/8B`)와 키 배열(`DFJK` · `DFKL` 등)을 맞춘 뒤, 곡 플레이 화면에서 **게임 화면 스냅샷 가져오기 → 기어 + 판정선 자동 감지**를 누릅니다. *(초반 키 가이드가 사라진 화면에서 감지하면 정확합니다.)*
-3. **1단계 — 기준 눈금(`B₀`) 1회 교정**: 인게임 `FAST/SLOW`를 켠 상태로 쉬운 곡(`MX 10↓`)에서 **살짝 빠르게 1판(`FAST 20회↑`) + 살짝 늦게 1판(`SLOW 20회↑`)** 을 연속 플레이한 뒤 종료합니다.
+2. **기어 · 판정선 · 키 설정**: 버튼 모드(`4B/5B/6B/8B`)와 키 배열(`DFJK` · `DFKL` 등)을 맞춘 뒤, 곡 플레이 화면에서 **게임 화면 스냅샷 가져오기 → 기어 + 판정선 자동 감지**를 누릅니다. *(초반 키 가이드가 사라진 화면에서 감지하면 정확합니다.)*
+3. **1단계 — 기준 눈금(`B₀`) 화면별 교정**: 인게임 `FAST/SLOW`를 켠 상태로 쉬운 곡(`MX 10↓`)에서 **살짝 빠르게 1판(`FAST 20회↑`) + 살짝 늦게 1판(`SLOW 20회↑`)** 을 연속 플레이한 뒤 종료합니다.
    - *적정 판정을 아직 모른다면 1단계 동안만 소리를 끄고 노란 판정선 위(FAST)·아래(SLOW)를 보고 치면 쉽게 표본을 모을 수 있습니다.*
 4. **2단계 — 자동 중점 & 다곡 통합 영점**: 인게임 `FAST/SLOW`를 끄고 평소 난이도로 플레이합니다. 오차가 `±5ms` 이내면 바로 저장하거나, 서로 다른 **2~5곡을 누적**해 곡별 편차까지 평균화한 통합 영점으로 확정할 수 있습니다. *(저장 후 출력 장치나 버퍼를 바꾸면 지연 차이를 `1ms` 단위로 자동 환산합니다.)*
+
+> **여러 화면을 쓰는 경우**  런처는 macOS가 제공하는 화면 식별자와 최대 주사율을 조합해 판정선 높이와 `B₀`를 따로 저장합니다. 같은 모델도 화면별로 구분하며 이름 옆에 짧은 식별자를 표시합니다. 기존 설정을 옮길 때 같은 이름의 모니터가 여러 대라면 기존에 사용한 한 대만 연결한 뒤 런처를 여세요. 식별자가 없는 어댑터에서는 연결 포트를 바꾸면 새 화면으로 인식될 수 있습니다. 새 화면에서는 판정선을 확인하고 1단계를 진행하세요. **이 화면 눈금 초기화**를 눌러도 다른 화면의 눈금과 저장된 판정값은 유지됩니다.
+>
+> **현재 값 저장**은 현재 오디오 장치와 화면 조합의 판정값만 저장합니다. 화면을 바꾸면 해당 화면의 눈금과 추천값을 불러옵니다. 게임의 판정 타이밍은 **F10 → GAME**에서 직접 맞춰 주세요.
 
 ---
 
@@ -154,6 +158,7 @@ cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
 
 - **저전력 모드 OFF**: `시스템 설정 > 배터리`에서 켜져 있으면 120Hz 화면이 60Hz로 내려갑니다.
 - **고정 키, 느린 키 OFF**: `시스템 설정 > 손쉬운 사용 > 키보드`에서 꺼 두어야 Shift 연타 시 간섭이 없습니다.
+- **다른 앱 창 숨기기** — 고급 설정에서 **게임 실행 시 다른 앱 창 숨기기**를 켜면 아래에 **게임 복귀 시 다시 연 앱도 숨기기**가 나타납니다. 두 번째 옵션은 기본값이 꺼짐입니다. Steam을 열기 전에 켜 두면 게임에서 다른 앱으로 전환했다가 돌아올 때 그 앱의 모든 창을 숨깁니다. 다른 모니터의 창도 포함됩니다. Steam 결제용 세션에서는 복귀 시 숨기기를 건너뜁니다. 숨긴 앱에서 실행 중인 빌드, 다운로드, 동영상 등은 계속될 수 있습니다.
 - **방해 금지 모드 자동화 (Apple 단축어)**: 게임 중 알림 배너가 뜨면 화면이 순간 끊길 수 있습니다. macOS **단축어** 앱에서 아래 2개를 만들고 런처 고급 설정의 자동화 토글을 켜 두면 게임 실행과 종료에 맞춰 자동 전환됩니다.
   1. `DJMAX 방해금지 켜기` → 액션: **집중 모드 설정** → 방해 금지 모드를 **끌 때까지 켬**
   2. `DJMAX 방해금지 끄기` → 액션: **집중 모드 설정** → 방해 금지 모드를 **끔**
@@ -172,19 +177,25 @@ cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
 - `04-winemac-raw-key-fastpath.patch`: 일반 키 및 좌/우 Shift 직결, IME 상태 캐싱, 게임 프로세스 내부 `NSActivityLatencyCritical` 적용
 
 #### 오디오, 화면, 프로세스 격리
-- **DXMT**: `d3d11.preferredMaxFrameRate=0`, `dxgi.forceSDR=True`로 Metal `Direct` 출력 유지
+- **DXMT**: `d3d11.preferredMaxFrameRate=0`, `dxgi.forceSDR=True` 설정 사용. 실제 출력 방식은 Metal HUD에서 확인
 - **MacCoreASIO (`driver/maccoreasio/`)**: 확장형 락프리 링버퍼(대형 4096프레임 콜백 대응) + 원자 시계(`mach_continuous_time`), 시작 전 사전 충전, 언더런 자동 재동기화
-- **WatchdogGuard**: 게임과 `wineserver`는 P-코어 최우선, `steamwebhelper`는 경량 UID/PID 델타 감시(`< 1ms`)로 E-코어 격리, 비정상 종료 시 macOS 설정 자동 복구
+- **WatchdogGuard**: 게임과 `wineserver`는 P-코어 최우선, `steamwebhelper`는 20초 간격으로 새 프로세스를 확인해 백그라운드 우선순위 적용, 비정상 종료 시 macOS 설정 자동 복구
 
 #### CLI 진단 명령어 (`djmax-cli`)
+
+게임 세션은 런처와 CLI 중 한 곳에서 관리합니다. 다른 세션이 실행 중일 때는 중복 실행과 수동 복구를 차단합니다. 읽기 전용 진단은 계속 사용할 수 있습니다.
+
 ```bash
 CLI="/Applications/DJMAX Launcher.app/Contents/Resources/djmax-cli"
 
 "$CLI" doctor        # 엔진, CoreAudio 지연, SSD 용량, 손쉬운 사용 키 점검
 "$CLI" audio-probe   # 현재 출력 장치의 버퍼 및 스트림 지연(ms) 조회
 "$CLI" hud-report    # Metal HUD 로그 프레임 간격(p50/p95/p99/p99.9/최대) 분석
+"$CLI" hud-report --hz 165  # 고정 165Hz의 2·3주기 이상 Present 간격과 같은 표본의 GPU 시간 확인
 "$CLI" recover       # 비정상 종료 후 macOS 오디오 및 입력기 수동 복구
 ```
+
+`--hz`에는 모니터의 고정 주사율을 입력합니다. 게임을 종료한 다음 저장된 로그를 읽으므로 플레이 중 작업이 추가되지 않습니다. 게임의 Present 간격이 길어진 횟수와 실제 모니터의 화면 누락 횟수는 다를 수 있습니다. 로그에는 메뉴와 로딩도 포함되며, `Direct` 또는 `Composited` 상태는 플레이 중 HUD 상단에서 별도로 확인하세요.
 
 </details>
 

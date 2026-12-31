@@ -1,5 +1,25 @@
 # 변경 이력 · Release notes
 
+## [v0.2.9](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/tag/v0.2.9) · Build 11
+
+### 한국어
+
+- **모니터별 영점** — 화면 식별자와 주사율별로 B₀와 판정선 높이를 저장합니다. 같은 모델의 모니터도 구분하고, 오디오 장치별 판정값은 해당 화면에 연결합니다. 측정 중 화면이나 창 크기가 바뀌면 결과를 저장하지 않습니다.
+- **기존 설정** — 같은 이름의 화면이 하나일 때 기존 기록을 자동으로 연결합니다. 같은 모델이 여러 대라면 처음에는 기존에 교정한 화면만 연결하고 런처를 여세요. 게임 내 판정 타이밍은 F10에서 직접 적용합니다.
+- **중복 실행 방지** — 앱을 두 번 열면 기존 런처를 활성화합니다. 다른 런처나 CLI가 게임 세션을 관리할 때 중복 실행과 설정 복구를 차단합니다.
+- **백그라운드 창 관리** — 고급 설정에서 **게임 실행 시 다른 앱 창 숨기기**를 켜면 **게임 복귀 시 다시 연 앱도 숨기기**를 선택할 수 있습니다. 복귀 옵션은 기본적으로 꺼져 있습니다. 실행 중인 작업은 계속될 수 있습니다.
+- **기타 변경** — **Steam 결제용 열기**를 **Steam 열기** 왼쪽으로 옮겼습니다. 교정기 종료 시 남은 캡처를 취소하고, `djmax-cli hud-report --hz 165`로 모니터 주사율에 맞춰 Present 간격을 확인할 수 있습니다.
+- **설치** — 기존 게임과 런처를 종료한 뒤 DMG 안의 앱을 Applications로 옮겨 교체하세요. v0.2.7 엔진을 계속 사용합니다. 이번 릴리스는 런처 앱만 업데이트합니다.
+
+### English
+
+- **Per-display calibration** — Store B₀, judgment line and audio timing profiles separately for each display identity and refresh rate. Discard measurements if the screen or window size changes.
+- **Migration** — If several monitors share a name, connect only the previously calibrated one when opening the new launcher for the first time. Apply timing manually in the game under F10.
+- **Session ownership** — A second launch activates the existing window. The app and CLI coordinate to prevent duplicate launches and accidental restoration of another session’s settings.
+- **Background windows** — An optional setting hides apps you switched to when returning to the game. It is off by default and does not stop background tasks.
+- **Other changes** — Moved the Steam purchase button to the left of the regular Steam button, cancelled outstanding snapshot work on dismissal and added `djmax-cli hud-report --hz 165` for refresh-relative Present intervals.
+- **Installation** — Quit the game and launcher before replacing the app in Applications. The existing v0.2.7 engine is unchanged.
+
 ## [v0.2.8](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/tag/v0.2.8) · Build 10
 
 ### 한국어

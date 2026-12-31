@@ -454,6 +454,96 @@ struct DJMAXCoreTests {
         #expect(remaining.modifiedPressAndHold == false)
     }
 
+    @Test("One purchase launch changes only the overlay DLL policy and preserves saved settings")
+    func testPurchaseOverlayIsEphemeral() throws {
+        for track in [EngineTrack.djmaxPatched, .stockBaseline] {
+            let config = LauncherConfig(engineTrack: track, targetRefreshRate: 0, showMetalHUD: true)
+            let before = config.buildLaunchEnvironment(winePrefix: "/tmp/test")
+            var expected = before
+            expected["WINEDLLOVERRIDES"] = try #require(before["WINEDLLOVERRIDES"])
+                .replacingOccurrences(of: "gameoverlayrenderer64=d", with: "gameoverlayrenderer64=n")
+                .replacingOccurrences(of: "gameoverlayrenderer=d", with: "gameoverlayrenderer=n")
+            let purchase = config.buildLaunchEnvironment(winePrefix: "/tmp/test", mode: .purchase)
+            #expect(purchase == expected)
+            #expect(purchase != before)
+            let restored = try JSONDecoder().decode(LauncherConfig.self, from: JSONEncoder().encode(config))
+            #expect(restored.buildLaunchEnvironment(winePrefix: "/tmp/test") == before)
+            #expect(config.buildLaunchEnvironment(winePrefix: "/tmp/test", mode: .steamOnly) == before)
+            #expect(config.buildLaunchEnvironment(winePrefix: "/tmp/test", mode: .game) == before)
+            #expect(BottleManager.buildDJMAXRegistryPreset(config: config).contains("\"gameoverlayrenderer64\"=\"\""))
+        }
+    }
+
+    @Test("Checkout opens DJMAX directly with full Steam UI without changing normal launch flags")
+    func testPurchaseSteamArguments() {
+        for lightweight in [false, true] {
+            let config = LauncherConfig(lightweightSteamMode: lightweight)
+            let checkout = BottleManager.steamArguments(config: config, mode: .purchase)
+            #expect(Array(checkout.suffix(2)) == ["-applaunch", "960170"])
+            for flag in ["-silent", "-nochatui", "-nofriendsui"] {
+                #expect(!checkout.contains(flag))
+            }
+            let standard = BottleManager.steamArguments(config: config, mode: .game)
+            #expect(standard.contains("-silent") == lightweight)
+            #expect(standard.contains("-nofriendsui") == lightweight)
+            #expect(standard.contains("-nochatui") == lightweight)
+            let steam = BottleManager.steamArguments(config: config, mode: .steamOnly)
+            #expect(!steam.contains("-silent"))
+            #expect(!steam.contains("-applaunch"))
+        }
+    }
+
+    @Test("Wine task names can be the executable itself or a truncated name")
+    func testSteamProcessNamePreFilter() {
+        func matches(_ name: String, _ exe: String = "steam.exe") -> Bool {
+            name.withCString {
+                BottleManager.procNameLooksLikeWine($0, length: name.utf8.count, targetExe: Array(exe.lowercased().utf8))
+            }
+        }
+        #expect(matches("steam.exe"))
+        #expect(matches("Steam.EXE"))
+        #expect(matches("wine64-preloader"))
+        #expect(matches("steamwebhelper.", "steamwebhelper.exe"))
+        #expect(matches("DJMAX RESPECT V", "DJMAX RESPECT V.exe"))
+        #expect(matches("DJMAX RESPECT V.exe", "DJMAX RESPECT V.exe"))
+        #expect(!matches("steamwebhelper.exe"))
+        #expect(!matches("steam.exe.bak"))
+        #expect(!matches("Steam Helper"))
+        #expect(!matches("launchd"))
+    }
+
+    @Test("Purchase and normal launches never reuse each other's active Steam via IPC")
+    func testPurchaseSessionBoundaries() throws {
+        func stamp(_ mode: SteamLaunchMode) throws -> BottleManager.SteamEnvStamp {
+            let env = LauncherConfig().buildLaunchEnvironment(winePrefix: "/tmp/test", mode: mode)
+            let value = BottleManager.SteamEnvStamp(engineTrack: "djmax_patched", audioPeriodFrames: 64,
+                showMetalHUD: false, hardwareBGADecoding: true, targetRefreshRate: 0, forceSDR: true,
+                dllOverrides: try #require(env["WINEDLLOVERRIDES"]), rawKeyFastpath: "1")
+            return try JSONDecoder().decode(BottleManager.SteamEnvStamp.self, from: JSONEncoder().encode(value))
+        }
+        let normal = try stamp(.game)
+        let purchase = try stamp(.purchase)
+        #expect(!normal.allowsOverlay)
+        #expect(purchase.allowsOverlay)
+        for mode in [SteamLaunchMode.game, .steamOnly, .purchase] {
+            try BottleManager.validateOverlaySession(mode: mode, previousStamp: purchase, steamActive: false, gameActive: false)
+            for (steam, game) in [(true, false), (true, true), (false, true)] {
+                #expect(throws: BottleManagerError.self) {
+                    try BottleManager.validateOverlaySession(mode: mode, previousStamp: purchase, steamActive: steam, gameActive: game)
+                }
+                if mode == .purchase {
+                    for prior in [normal, nil] {
+                        #expect(throws: BottleManagerError.self) {
+                            try BottleManager.validateOverlaySession(mode: mode, previousStamp: prior, steamActive: steam, gameActive: game)
+                        }
+                    }
+                } else {
+                    try BottleManager.validateOverlaySession(mode: mode, previousStamp: normal, steamActive: steam, gameActive: game)
+                }
+            }
+        }
+    }
+
     @Test("Stale headless -silent Steam sessions are always restarted while live visible Steam sessions are reused")
     func testStaleSilentSteamRestartPolicy() {
         let baseStamp = BottleManager.SteamEnvStamp(

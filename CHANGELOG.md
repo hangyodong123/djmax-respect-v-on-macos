@@ -1,5 +1,21 @@
 # 변경 이력 · Release notes
 
+## [v0.2.8](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/tag/v0.2.8) · Build 10
+
+### 한국어
+
+- **게임 내 구매** — 런처 하단의 **결제용 실행…**을 눌러 한 번의 Steam 세션에만 오버레이를 허용할 수 있습니다. Steam 설정과 DJMAX 속성에서 게임 내 오버레이를 켜고 Steam을 완전히 종료한 뒤 사용하세요. 실행만으로 결제되지 않습니다.
+- **일반 실행 복귀** — 게임이 끝나면 결제용 Steam에 종료를 요청합니다. Steam이 남아 있으면 메뉴에서 **종료**를 선택하세요. 다음 일반 실행과 **Steam 열기**는 다시 오버레이를 차단합니다.
+- **프로세스 감지** — Wine이 Windows 실행 파일명을 macOS 프로세스 이름으로 사용하는 경우에도 Steam과 DJMAX를 확인합니다. 실행 경로와 실행 파일명 검사는 유지합니다.
+- **설치** — v0.2.7 엔진과 기존 영점 설정을 그대로 사용합니다. 런처 앱만 교체하면 됩니다.
+
+### English
+
+- **In-game purchases** — Enable the Steam Overlay in Steam settings and in the game's properties, then exit Steam completely. Click **결제용 실행…** (Launch for purchase) to allow the overlay for one Steam session. Launching does not authorize a transaction.
+- **Return to normal play** — The launcher asks the checkout Steam client to exit after the game closes. If it remains open, choose **Steam → Exit**. Standard game and Steam-only launches block the overlay again.
+- **Process detection** — Recognize Steam and DJMAX when Wine reports the Windows executable name to macOS. Engine path and executable identity checks remain in place.
+- **Installation** — Replace the launcher app. This release uses the existing v0.2.7 engine and saved calibration profiles.
+
 ## [v0.2.7](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/tag/v0.2.7) · Build 9
 
 ### 한국어

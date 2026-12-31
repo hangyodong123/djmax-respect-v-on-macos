@@ -52,7 +52,7 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 
 **Requirements**: Apple Silicon Mac (M1 to M4), macOS 14.0+, official Steam copy of DJMAX RESPECT V
 
-1. Download **DJMAX-Launcher-v0.2.7.dmg** from [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest) and drag **DJMAX Launcher.app** into **Applications**.
+1. Download **DJMAX-Launcher-v0.2.8.dmg** from [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest) and drag **DJMAX Launcher.app** into **Applications**.
 2. Open the app and click through in order:
    - **One-Click Engine Install** → **One-Click Steam Install** → install game in **Open Steam** → **Launch DJMAX RESPECT V**
 3. Low on internal SSD space? Use **Change Storage Folder (External SSD)...** inside the launcher.
@@ -65,6 +65,15 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 > ```bash
 > xattr -cr "/Applications/DJMAX Launcher.app"
 > ```
+
+### In-game song pack purchases
+
+1. Open Steam from the launcher. Enable the Steam Overlay under **Settings → In Game** and **Library → DJMAX RESPECT V → Properties → General**, then select **Steam → Exit**.
+2. Click **결제용 실행…** (Launch for purchase) in the bottom bar and confirm. This allows the overlay for this Steam session only. Launching the game does not authorize a transaction.
+3. Check the overlay with `Shift+Tab` (default) in the game. Review and authorize purchases in Steam.
+4. After the game exits, the launcher asks the checkout Steam client to exit. If Steam remains open, exit it manually. The next normal game launch blocks the overlay again.
+
+The launcher leaves your Steam settings and Wine registry intact. Use normal launches for gameplay and calibration. Overlay availability can vary with Steam and Wine. If you have the v0.2.7 engine, update only the app.
 
 <details>
 <summary><b>🛠 Build From Source (For Developers, Requires Homebrew)</b></summary>

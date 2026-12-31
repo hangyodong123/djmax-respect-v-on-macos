@@ -276,14 +276,17 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
     }
 
     /// Generates all environment variables applied when launching Steam / DJMAX RESPECT V.
-    public func buildLaunchEnvironment(winePrefix: String) -> [String: String] {
+    public func buildLaunchEnvironment(winePrefix: String, mode: SteamLaunchMode = .game) -> [String: String] {
+        // The Bottle also disables these DLLs. Only an explicit native override
+        // for this process tree can enable the overlay without changing user.reg.
+        let overlay = mode == .purchase ? "n" : "d"
         var dllOverrides = [
             "winemenubuilder.exe=d",
             "winedbg.exe=d",
             "mscoree=d",
             "mshtml=d",
-            "gameoverlayrenderer64=d",
-            "gameoverlayrenderer=d"
+            "gameoverlayrenderer64=\(overlay)",
+            "gameoverlayrenderer=\(overlay)"
         ]
         if audioBackend == .tunedCoreAudioWASAPI || engineTrack == .stockBaseline {
             dllOverrides.append("maccoreasio=d")
@@ -302,8 +305,7 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
             "DJMAX_RAW_KEY_FASTPATH": (rawKeyFastpath && engineTrack == .djmaxPatched) ? "1" : "0",
             "DJMAX_STEAM_INPROC_GPU": "1",
             "WINE_DO_NOT_CREATE_DXGI_DEVICE_MANAGER": "1",
-            // DXMT v0.81 ships as Wine builtin DLLs; disable Mono/Gecko/desktop menu builder/crash popups
-            // and Steam Overlay Present() hooks that add frame-pacing jitter in rhythm gameplay.
+            // Keep Steam Overlay Present hooks out of normal gameplay.
             "WINEDLLOVERRIDES": dllOverrides.joined(separator: ";")
         ]
         if showMetalHUD {

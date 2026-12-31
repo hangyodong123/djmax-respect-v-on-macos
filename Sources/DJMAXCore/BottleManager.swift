@@ -19,11 +19,17 @@ public struct StorageVolumeInfo: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+/// Chosen for a single launch. Deliberately absent from LauncherConfig.
+public enum SteamLaunchMode: Sendable {
+    case game, steamOnly, purchase
+}
+
 public enum BottleManagerError: LocalizedError {
     case steamInstallerDownloadFailed(String)
     case steamNotInstalled(String)
     case wineInitializationFailed(Int32, String)
     case steamAppsNotEmpty(String)
+    case overlaySessionConflict
 
     public var errorDescription: String? {
         switch self {
@@ -33,6 +39,8 @@ public enum BottleManagerError: LocalizedError {
             return "Bottle 내에 Steam.exe가 아직 설치되지 않았습니다 (\(path)). Wi-Fi 연결 후 'Steam 설치'를 먼저 실행해 주세요."
         case .wineInitializationFailed(let code, let log):
             return "Wine Bottle 초기화 실패 (코드 \(code)): \(log)"
+        case .overlaySessionConflict:
+            return "오버레이 설정을 바꾸려면 DJMAX를 종료하고 런처에서 연 Steam 메뉴에서 ‘종료’를 선택한 뒤 다시 시도해 주세요."
         case .steamAppsNotEmpty(let path):
             return "기존 steamapps 폴더에 이미 게임 파일이 있어 자동 심볼릭 링크 전환을 중단했습니다 (\(path)). 기존 데이터를 백업/이동한 뒤 다시 시도해 주세요."
         }
@@ -332,6 +340,16 @@ public struct BottleManager {
         launchSteamOnly: Bool = false,
         launcherManagesHotplugAudio: Bool = false
     ) throws -> Process {
+        try launchDJMAX(config: config, mode: launchSteamOnly ? .steamOnly : .game,
+                        launcherManagesHotplugAudio: launcherManagesHotplugAudio)
+    }
+
+    @discardableResult
+    public static func launchDJMAX(
+        config: LauncherConfig,
+        mode: SteamLaunchMode,
+        launcherManagesHotplugAudio: Bool = false
+    ) throws -> Process {
         let steamExe = steamExecutableURL(bottleRootPath: config.bottleRootPath)
         guard FileManager.default.fileExists(atPath: steamExe.path) else {
             throw BottleManagerError.steamNotInstalled(steamExe.path)
@@ -347,7 +365,7 @@ public struct BottleManager {
                 effectiveConfig.rawKeyFastpath = false
             }
         }
-        var baseEnv = effectiveConfig.buildLaunchEnvironment(winePrefix: effectiveConfig.bottleRootPath)
+        var baseEnv = effectiveConfig.buildLaunchEnvironment(winePrefix: effectiveConfig.bottleRootPath, mode: mode)
         if launcherManagesHotplugAudio {
             baseEnv["DJMAX_LAUNCHER_HOTPLUG_WATCHDOG"] = "1"
         }
@@ -396,12 +414,14 @@ public struct BottleManager {
             dllOverrides: env["WINEDLLOVERRIDES"] ?? "",
             rawKeyFastpath: env["DJMAX_RAW_KEY_FASTPATH"] ?? "1"
         )
-        if (isProcessRunning(matching: "steam.exe") || isProcessRunning(matching: "steamwebhelper.exe"))
-            && !isProcessRunning(matching: "DJMAX RESPECT V.exe") {
-            let previousStamp: SteamEnvStamp? = {
-                guard let data = try? Data(contentsOf: stampURL) else { return nil }
-                return try? JSONDecoder().decode(SteamEnvStamp.self, from: data)
-            }()
+        // Steam IPC reuses the environment of the existing client. Keep purchases
+        // isolated from normal launches, including Steam-only and CLI launches.
+        let steamActive = isProcessRunning(matching: "steam.exe") || isProcessRunning(matching: "steamwebhelper.exe")
+        let gameActive = isProcessRunning(matching: "DJMAX RESPECT V.exe")
+        let previousStamp = (steamActive || gameActive) ? readSteamStamp(at: stampURL) : nil
+        try validateOverlaySession(mode: mode, previousStamp: previousStamp,
+                                   steamActive: steamActive, gameActive: gameActive)
+        if steamActive && !gameActive {
             let isSilentBg = hasSilentBackgroundSteam()
             if shouldRestartExistingSteam(
                 previousStamp: previousStamp,
@@ -416,32 +436,17 @@ public struct BottleManager {
         }
         // Clean up any leftover orphaned winedevice.exe from earlier terminated sessions (only if no wineserver is alive).
         cleanupOrphanedWineDevices()
-        if let stampData = try? JSONEncoder().encode(desiredStamp) {
+        // Never start an overlay-enabled session if its policy cannot be recorded.
+        let stampData = try JSONEncoder().encode(desiredStamp)
+        if mode == .purchase {
+            try stampData.write(to: stampURL, options: .atomic)
+        } else {
             try? stampData.write(to: stampURL, options: .atomic)
         }
 
         let proc = Process()
         proc.executableURL = wineBin
-        // Custom patched CrossOver 26.3.0 Wine renders Steam CEF natively via DXMT Metal
-        // using our kernelbase `DJMAX_STEAM_INPROC_GPU=1` hook — no `-cef-disable-gpu` needed!
-        var steamArgs = [
-            steamExe.path,
-            "-no-cef-sandbox"
-        ]
-        if effectiveConfig.engineTrack == .stockBaseline {
-            steamArgs.append(contentsOf: ["-cef-disable-sandbox", "-cef-disable-gpu", "-cef-disable-gpu-compositing"])
-        }
-        if effectiveConfig.lightweightSteamMode {
-            steamArgs.append(contentsOf: ["-nofriendsui", "-nochatui"])
-            // Only start minimized (`-silent`) when launching DJMAX directly, NEVER when opening Steam UI!
-            if !launchSteamOnly {
-                steamArgs.append("-silent")
-            }
-        }
-        if !launchSteamOnly {
-            steamArgs.append(contentsOf: ["-applaunch", djmaxSteamAppID])
-        }
-        proc.arguments = steamArgs
+        proc.arguments = steamArguments(config: effectiveConfig, mode: mode)
 
         var mergedEnv = ProcessInfo.processInfo.environment
         for (k, v) in env {
@@ -460,6 +465,73 @@ public struct BottleManager {
         }
         try proc.run()
         return proc
+    }
+
+    static func steamArguments(config: LauncherConfig, mode: SteamLaunchMode) -> [String] {
+        var args = [steamExecutableURL(bottleRootPath: config.bottleRootPath).path, "-no-cef-sandbox"]
+        if config.engineTrack == .stockBaseline {
+            args += ["-cef-disable-sandbox", "-cef-disable-gpu", "-cef-disable-gpu-compositing"]
+        }
+        // Keep login and checkout UI available without changing the user's preference.
+        if config.lightweightSteamMode && mode != .purchase {
+            args += ["-nofriendsui", "-nochatui"]
+            if mode == .game { args.append("-silent") }
+        }
+        if mode != .steamOnly { args += ["-applaunch", djmaxSteamAppID] }
+        return args
+    }
+
+    private static func readSteamStamp(at url: URL) -> SteamEnvStamp? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(SteamEnvStamp.self, from: data)
+    }
+
+    static func validateOverlaySession(mode: SteamLaunchMode, previousStamp: SteamEnvStamp?,
+                                       steamActive: Bool, gameActive: Bool) throws {
+        guard steamActive || gameActive else { return }
+        if mode == .purchase || previousStamp?.allowsOverlay == true {
+            throw BottleManagerError.overlaySessionConflict
+        }
+    }
+
+    /// Capture the Steam client that owns this checkout. Never terminate the entire
+    /// Wine server or target a replacement Steam process on the user's behalf.
+    public struct PurchaseClient: Sendable {
+        fileprivate let pid: Int32
+        fileprivate let startedAt: UInt64
+    }
+
+    public static func currentPurchaseClient() -> PurchaseClient? {
+        let clients = matchingProcessIDs(matching: "steam.exe")
+        guard clients.count == 1, let pid = clients.first, let start = processStartTime(for: pid) else { return nil }
+        return PurchaseClient(pid: pid, startedAt: start)
+    }
+
+    public static func finishPurchaseSession(client: PurchaseClient?, config: LauncherConfig) async -> Bool {
+        if !isProcessRunning(matching: "steam.exe") { return true }
+        guard let client, let wine = try? EngineManager.resolveActiveWineBinary(for: config.engineTrack) else {
+            return false
+        }
+        let stamp = URL(fileURLWithPath: config.bottleRootPath).appendingPathComponent("active-steam-env.json")
+        guard readSteamStamp(at: stamp)?.allowsOverlay == true,
+              matchesCurrentProcess(client.pid, startedAt: client.startedAt, pattern: "steam.exe"),
+              !isProcessRunning(matching: "DJMAX RESPECT V.exe") else { return false }
+
+        let request = Process()
+        request.executableURL = wine
+        request.arguments = [steamExecutableURL(bottleRootPath: config.bottleRootPath).path, "-shutdown"]
+        let env = mergeWineLibraryPaths(config.buildLaunchEnvironment(winePrefix: config.bottleRootPath), wineBin: wine)
+        request.environment = ProcessInfo.processInfo.environment.merging(env) { _, override in override }
+        request.standardOutput = FileHandle.nullDevice
+        request.standardError = FileHandle.nullDevice
+        do { try request.run() } catch { return false }
+        for _ in 0..<24 {
+            try? await Task.sleep(for: .milliseconds(500))
+            if !isProcessRunning(matching: "steam.exe") && !isProcessRunning(matching: "steamwebhelper.exe") {
+                return true
+            }
+        }
+        return false
     }
 
     /// Opens `last-hud-session.log` cleanly: creates/truncates in place for a fresh Steam session,
@@ -531,6 +603,10 @@ public struct BottleManager {
         let forceSDR: Bool
         let dllOverrides: String
         let rawKeyFastpath: String
+
+        var allowsOverlay: Bool {
+            dllOverrides.split(separator: ";").contains { $0 == "gameoverlayrenderer64=n" || $0 == "gameoverlayrenderer=n" }
+        }
 
         init(
             engineTrack: String,
@@ -621,7 +697,18 @@ public struct BottleManager {
     }
 
     @inline(__always)
-    private static func procNameLooksLikeWine(_ buffer: UnsafePointer<CChar>, length: Int) -> Bool {
+    static func procNameLooksLikeWine(_ buffer: UnsafePointer<CChar>, length: Int, targetExe: [UInt8]) -> Bool {
+        // Wine can set the task name to the Windows executable. macOS can also
+        // truncate it. This is only a prefilter; engine path and argv[0] must match below.
+        if length > 0, length <= targetExe.count,
+           length == targetExe.count || length >= 15 || length == targetExe.count - 4 {
+            var matches = true
+            for i in 0..<length where asciiLowerByte(UInt8(bitPattern: buffer[i])) != targetExe[i] {
+                matches = false
+                break
+            }
+            if matches { return true }
+        }
         // Matches ASCII "wine" (wine, wine64, wine-preloader, wineserver) or "preloader" without allocating.
         guard length >= 4 else { return false }
         let limit4 = length - 4
@@ -691,6 +778,7 @@ public struct BottleManager {
 
         let lowerPattern = pattern.lowercased()
         let isExeTarget = lowerPattern.hasSuffix(".exe")
+        let targetExe = isExeTarget ? Array(lowerPattern.utf8) : []
         let isWineserverTarget = (lowerPattern == "wineserver")
 
         var matches: [Int32] = []
@@ -709,7 +797,7 @@ public struct BottleManager {
                 if nameLen > 0 {
                     let isWineName = nameBuffer.withUnsafeBufferPointer { ptr -> Bool in
                         guard let base = ptr.baseAddress else { return true }
-                        return procNameLooksLikeWine(base, length: Int(nameLen))
+                        return procNameLooksLikeWine(base, length: Int(nameLen), targetExe: targetExe)
                     }
                     if !isWineName {
                         onNonWineName?(pid)

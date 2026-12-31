@@ -12,6 +12,8 @@ final class LauncherViewModel: ObservableObject {
     @Published var isSteamInstalled: Bool = false
     @Published var isBusy: Bool = false
     @Published var isGameRunning: Bool = false
+    @Published private(set) var isPurchaseSession = false
+    @Published var launchNotice: String?
     /// True strictly while DJMAX RESPECT V itself has active Watchdog/ASIO audio optimization (NEVER true for Steam-only idle!).
     @Published var isDJMAXAudioActive: Bool = false
     @Published var engineInstallPhase: String?
@@ -429,9 +431,20 @@ final class LauncherViewModel: ObservableObject {
         }
     }
 
-    func launchGame(steamOnly: Bool) {
+    func launchGame(_ mode: SteamLaunchMode) {
         guard !isBusy && !isGameRunning else { return }
-        saveConfig()
+        let steamOnly = mode == .steamOnly
+        if mode == .purchase {
+            guard !BottleManager.isProcessRunning(matching: "DJMAX RESPECT V.exe"),
+                  !BottleManager.isProcessRunning(matching: "steam.exe"),
+                  !BottleManager.isProcessRunning(matching: "steamwebhelper.exe") else {
+                launchNotice = BottleManagerError.overlaySessionConflict.localizedDescription
+                return
+            }
+        } else {
+            saveConfig()
+        }
+        isPurchaseSession = mode == .purchase
         isGameRunning = true
         // Resolve the real engine track & backend ONCE up front and freeze for BOTH direct and Steam-only launches
         // so mid-session Low Power Mode or PlayMode edits never desync the calibrator from the running Steam/DJMAX env!
@@ -458,16 +471,21 @@ final class LauncherViewModel: ObservableObject {
         do {
             let proc = try BottleManager.launchDJMAX(
                 config: snapshot,
-                launchSteamOnly: steamOnly,
+                mode: mode,
                 launcherManagesHotplugAudio: true
             )
             appendLog(steamOnly ? "[Steam] Steam 클라이언트 실행됨 (PID \(proc.processIdentifier))" : "[DJMAX] 저지연 부스터 적용 및 DJMAX RESPECT V 실행됨 (PID \(proc.processIdentifier))")
+            if mode == .purchase {
+                appendLog("[결제용 실행] 이번 Steam 세션에만 오버레이를 허용합니다. 게임에서 Shift+Tab으로 확인하세요.")
+            }
 
             Task { @MainActor [weak self] in
-                await self?.monitorRunningSession(launcherProc: proc, steamOnly: steamOnly, sessionConfig: snapshot)
+                await self?.monitorRunningSession(launcherProc: proc, mode: mode, sessionConfig: snapshot)
             }
         } catch {
             appendLog("[실행 오류] \(error.localizedDescription)")
+            launchNotice = error.localizedDescription
+            isPurchaseSession = false
             let restoreLogs = WatchdogGuard.recoverIfNeeded()
             restoreLogs.forEach { appendLog($0) }
             if let token = activeActivityToken {
@@ -481,10 +499,12 @@ final class LauncherViewModel: ObservableObject {
         }
     }
 
-    private func monitorRunningSession(launcherProc: Process, steamOnly: Bool, sessionConfig: LauncherConfig) async {
+    private func monitorRunningSession(launcherProc: Process, mode: SteamLaunchMode, sessionConfig: LauncherConfig) async {
         // When Steam is already running, `steam.exe -applaunch 960170` hands off via IPC and exits in ~1s.
         // Wait for the actual target process (DJMAX RESPECT V.exe or steam.exe) to finish before restoring IME/QoS!
         var didHideLauncher = false
+        let steamOnly = mode == .steamOnly
+        var purchaseClient: BottleManager.PurchaseClient?
         if steamOnly {
             var activatedSteam = false
             while launcherProc.isRunning || BottleManager.isProcessRunning(matching: "steam.exe") {
@@ -558,6 +578,7 @@ final class LauncherViewModel: ObservableObject {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
             if let pid = gamePID {
+                if mode == .purchase { purchaseClient = BottleManager.currentPurchaseClient() }
                 let boost = BottleManager.boostWineGameProcessPriorityDetailed()
                 boost.logs.forEach { appendLog($0) }
                 let isolator = BottleManager.SteamHelperIsolator(initialPIDs: boost.isolatedHelperPIDs)
@@ -582,6 +603,8 @@ final class LauncherViewModel: ObservableObject {
                     }
                 }
                 stopGameFocusIMELock()
+            } else if mode == .purchase {
+                launchNotice = "DJMAX 실행을 확인하지 못했습니다. Steam이 열려 있다면 로그인과 업데이트를 확인한 뒤 Steam을 완전히 종료하고 다시 시도해 주세요."
             } else {
                 while launcherProc.isRunning {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -599,10 +622,17 @@ final class LauncherViewModel: ObservableObject {
         if didHideLauncher {
             NSApp.unhide(nil)
         }
-        // If DJMAX was launched via headless `-silent` Steam, wait briefly for Steam's post-exit sync
-        // and then cleanly stop the invisible background Steam session so it neither drains battery
-        // nor goes stale across macOS sleep/wake cycles.
-        if !steamOnly, BottleManager.hasSilentBackgroundSteam(),
+        // Checkout uses visible Steam. Only request a graceful exit from that
+        // client. Keep the original hidden-session cleanup for regular play.
+        if mode == .purchase {
+            if purchaseClient != nil { try? await Task.sleep(for: .seconds(3)) }
+            let ended = await BottleManager.finishPurchaseSession(client: purchaseClient, config: sessionConfig)
+            if !ended && launchNotice == nil {
+                NSApp.unhide(nil)
+                launchNotice = "결제용 Steam이 아직 열려 있습니다. Steam 메뉴에서 ‘종료’를 선택한 다음 런처에서 일반 실행해 주세요."
+            }
+            isPurchaseSession = false
+        } else if !steamOnly, BottleManager.hasSilentBackgroundSteam(),
            !BottleManager.isProcessRunning(matching: "DJMAX RESPECT V.exe") {
             let snapshot = sessionConfig
             try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -730,6 +760,7 @@ final class LauncherViewModel: ObservableObject {
 
 struct ContentView: View {
     @StateObject private var vm = LauncherViewModel()
+    @State private var confirmPurchaseLaunch = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -749,6 +780,14 @@ struct ContentView: View {
 
             Divider()
             primaryLaunchBar
+        }
+        .alert("Steam 실행 안내", isPresented: Binding(
+            get: { vm.launchNotice != nil },
+            set: { if !$0 { vm.launchNotice = nil } }
+        )) {
+            Button("확인") { vm.launchNotice = nil }
+        } message: {
+            Text(vm.launchNotice ?? "")
         }
         .sheet(isPresented: $vm.showSyncCalibratorSheet) {
             SyncCalibratorView(
@@ -1350,6 +1389,13 @@ struct ContentView: View {
 
     // MARK: - Bottom Launch Bar
 
+    private var launchButtonTitle: String {
+        if !vm.isEngineReady { return vm.isBusy ? "엔진 설치 중..." : "1단계: 저지연 엔진 설치" }
+        if vm.isPurchaseSession { return "결제용 실행 중" }
+        if vm.isGameRunning { return vm.isDJMAXAudioActive ? "플레이 중 (저지연 부스터 ON)" : "Steam 실행 중" }
+        return vm.isSteamInstalled ? "DJMAX RESPECT V 실행" : "2단계: Steam 설치 및 시작"
+    }
+
     private var primaryLaunchBar: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
@@ -1364,28 +1410,42 @@ struct ContentView: View {
 
             Spacer()
 
-            Button("Steam 열기 (다운로드 / 로그인)") {
+            Button("Steam 열기") {
                 if vm.isSteamInstalled {
-                    vm.launchGame(steamOnly: true)
+                    vm.launchGame(.steamOnly)
                 } else {
                     vm.setupBottleAndSteam()
                 }
             }
             .disabled(vm.isBusy || vm.isGameRunning || !vm.isEngineReady)
+            .help("Steam을 열어 로그인하거나 게임을 다운로드합니다.")
+
+            if vm.isEngineReady && vm.isSteamInstalled {
+                Button {
+                    confirmPurchaseLaunch = true
+                } label: {
+                    Label("결제용 실행…", systemImage: "creditcard")
+                }
+                .disabled(vm.isBusy || vm.isGameRunning)
+                .help(vm.isGameRunning ? "먼저 DJMAX와 Steam을 완전히 종료해 주세요." : "게임 내 구매를 위해 이번 실행에만 Steam 오버레이를 허용합니다.")
+                .alert("Steam 오버레이를 한 번 허용할까요?", isPresented: $confirmPurchaseLaunch) {
+                    Button("취소", role: .cancel) {}
+                    Button("결제용 실행") { vm.launchGame(.purchase) }
+                } message: {
+                    Text("Steam 설정과 DJMAX 속성에서 게임 내 오버레이를 켜 두세요. 게임에서 Shift+Tab으로 확인할 수 있습니다.\n\n실행만으로 결제되지 않습니다. 게임 종료 후 Steam에 종료를 요청하며, 다음 일반 실행부터 오버레이를 다시 차단합니다.")
+                }
+            }
 
             Button {
                 if !vm.isEngineReady {
                     vm.installPrebuiltEngine()
                 } else if vm.isSteamInstalled {
-                    vm.launchGame(steamOnly: false)
+                    vm.launchGame(.game)
                 } else {
                     vm.setupBottleAndSteam()
                 }
             } label: {
-                Label(
-                    !vm.isEngineReady ? (vm.isBusy ? "엔진 설치 중..." : "1단계: 저지연 엔진 설치") : (vm.isGameRunning ? "플레이 중 (저지연 부스터 ON)" : (vm.isSteamInstalled ? "DJMAX RESPECT V 실행" : "2단계: Steam 설치 및 시작")),
-                    systemImage: !vm.isEngineReady ? "arrow.down.circle.fill" : "play.fill"
-                )
+                Label(launchButtonTitle, systemImage: !vm.isEngineReady ? "arrow.down.circle.fill" : "play.fill")
                 .font(.headline)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 4)

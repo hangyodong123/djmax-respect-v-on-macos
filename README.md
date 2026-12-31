@@ -52,7 +52,7 @@ Apple Silicon(M1~M4) 맥북에서 [DJMAX RESPECT V](https://store.steampowered.c
 
 **지원 환경**: Apple Silicon Mac (M1~M4), macOS 14.0+, 정품 Steam DJMAX RESPECT V
 
-1. [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest)에서 **DJMAX-Launcher-v0.2.7.dmg**를 내려받아 **Applications** 폴더로 옮깁니다.
+1. [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest)에서 **DJMAX-Launcher-v0.2.8.dmg**를 내려받아 **Applications** 폴더로 옮깁니다.
 2. 앱을 열고 화면 순서대로 클릭합니다.
    - **원클릭 엔진 설치** → **원클릭 Steam 설치** → **Steam 열기**로 게임 설치 → **DJMAX RESPECT V 실행**
 3. 내장 SSD 용량이 부족하면 런처의 **저장 폴더 변경 (외장 SSD)...** 버튼으로 게임 폴더만 외장 SSD에 연결할 수 있습니다.
@@ -65,6 +65,15 @@ Apple Silicon(M1~M4) 맥북에서 [DJMAX RESPECT V](https://store.steampowered.c
 > ```bash
 > xattr -cr "/Applications/DJMAX Launcher.app"
 > ```
+
+### 게임 내 악곡 팩 구매
+
+1. 런처의 **Steam 열기**로 Steam 설정 → 게임 중, 라이브러리 → DJMAX RESPECT V → 속성 → 일반에서 게임 내 Steam 오버레이를 허용합니다. Steam 메뉴에서 **종료**를 선택합니다.
+2. 런처 하단의 **결제용 실행…**을 누르고 확인합니다. 이번 Steam 세션에만 오버레이를 허용합니다. 실행만으로 결제되지는 않습니다.
+3. 게임에서 `Shift+Tab`(기본 단축키)으로 오버레이가 열리는지 확인하세요. 구매 승인은 Steam에서 직접 진행합니다.
+4. 게임 종료 후 런처가 결제용 Steam에 종료를 요청합니다. Steam이 남아 있으면 직접 종료하세요. 다음 **DJMAX RESPECT V 실행**부터는 오버레이가 다시 차단됩니다.
+
+Steam 설정과 Wine 레지스트리는 런처가 변경하지 않습니다. 일반 플레이와 영점 측정에는 일반 실행을 권장합니다. 오버레이 표시 여부는 Steam과 Wine 환경에 따라 다를 수 있습니다. v0.2.7 엔진을 이미 사용 중이면 앱만 교체하세요.
 
 <details>
 <summary><b>🛠 소스 코드에서 직접 빌드하기 (개발자용, Homebrew 필요)</b></summary>

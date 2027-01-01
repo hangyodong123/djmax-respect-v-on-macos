@@ -33,6 +33,7 @@ final class LauncherViewModel: ObservableObject {
     /// toggles never desync the calibrator's active buffer/FPS/backend view from the running Wine process.
     @Published var activeSessionConfig: LauncherConfig?
     @Published var consoleLogs: [String] = []
+    private var canRelockInput = false
     private var sessionLease: LauncherLease?
     var ownsSession: Bool { sessionLease != nil }
     private var activeActivityToken: NSObjectProtocol?
@@ -47,14 +48,20 @@ final class LauncherViewModel: ObservableObject {
         let detected = HardwareDetector.detectCurrentMac()
         self.hardware = detected
 
-        let hasSavedConfig = FileManager.default.fileExists(atPath: LauncherPaths.configFileURL.path)
-        var loaded = LauncherPaths.loadConfig()
-        if !hasSavedConfig || loaded.playMode != .custom {
-            loaded.applyPlayMode(loaded.playMode, hardware: detected)
+        do {
+            let saved = try LauncherPaths.readConfig()
+            var loaded = saved ?? LauncherConfig()
+            if saved == nil || loaded.playMode != .custom {
+                loaded.applyPlayMode(loaded.playMode, hardware: detected)
+            }
+            self.config = loaded
+            if saved == nil { saveConfig() }
+        } catch {
+            self.config = LauncherConfig()
+            launchNotice = "config.json을 읽을 수 없어 원본을 보존했습니다. 임시 기본값을 사용하며 손상된 파일에는 저장하지 않습니다."
+            appendLog("[설정] " + (launchNotice ?? ""))
         }
-        self.config = loaded
         bindLegacyDisplays()
-        try? LauncherPaths.saveConfig(loaded)
 
         appendLog("하드웨어 자동 감지 완료: \(detected.summaryText)")
         refreshTelemetry()
@@ -534,6 +541,27 @@ final class LauncherViewModel: ObservableObject {
         startSession(.game)
     }
 
+    private func applyOptimizations(_ config: LauncherConfig) {
+        let session = WatchdogGuard.beginSession(config: config)
+        session.logs.forEach { appendLog($0) }
+        isDJMAXAudioActive = session.active
+        canRelockInput = session.canRelockInput
+    }
+
+    func restoreSystemSettings() {
+        isDJMAXAudioActive = false
+        canRelockInput = false
+        let result = WatchdogGuard.recoverSession()
+        result.logs.forEach { appendLog($0) }
+        if !result.complete {
+            let warning = "일부 시스템 설정을 복구하지 못했습니다. 복구 기록을 보존했습니다. 실행 로그를 확인해 주세요."
+            appendLog("[복구 경고] " + warning)
+            launchNotice = [launchNotice, warning].compactMap { $0 }.joined(separator: "\n")
+        } else if result.state == .restored {
+            appendLog("[복구] 기록된 시스템 설정을 복구했습니다.")
+        }
+    }
+
     private func startSession(_ mode: SteamLaunchMode) {
         let steamOnly = mode == .steamOnly
         if mode != .purchase { saveConfig() }
@@ -547,9 +575,7 @@ final class LauncherViewModel: ObservableObject {
         // Only lock out Korean IME & engage low-latency audio guard during actual DJMAX gameplay,
         // keeping Korean/English typing free when opening Steam just for login or downloading!
         if !steamOnly {
-            let optLogs = WatchdogGuard.applySessionOptimizations(config: snapshot)
-            optLogs.forEach { appendLog($0) }
-            isDJMAXAudioActive = true
+            applyOptimizations(snapshot)
             let access = InputOptimizer.detectAccessibilityKeyInterference()
             if access.stickyKeys || access.slowKeys {
                 appendLog("[키보드 주의] macOS 손쉬운 사용 \(access.stickyKeys ? "고정 키(Shift 5회)" : "")\(access.stickyKeys && access.slowKeys ? " · " : "")\(access.slowKeys ? "느린 키" : "")가 켜져 있습니다. 사이드 트랙/동시입력 간섭 시 시스템 설정에서 해제해 주세요.")
@@ -579,8 +605,7 @@ final class LauncherViewModel: ObservableObject {
             appendLog("[실행 오류] \(error.localizedDescription)")
             launchNotice = error.localizedDescription
             isPurchaseSession = false
-            let restoreLogs = WatchdogGuard.recoverIfNeeded()
-            restoreLogs.forEach { appendLog($0) }
+            restoreSystemSettings()
             if let token = activeActivityToken {
                 InputOptimizer.endLatencyCriticalActivity(token)
                 activeActivityToken = nil
@@ -598,6 +623,7 @@ final class LauncherViewModel: ObservableObject {
         // When Steam is already running, `steam.exe -applaunch 960170` hands off via IPC and exits in ~1s.
         // Wait for the actual target process (DJMAX RESPECT V.exe or steam.exe) to finish before restoring IME/QoS!
         var didHideLauncher = false
+        var gameStartFailed = false
         let steamOnly = mode == .steamOnly
         var purchaseClient: BottleManager.PurchaseClient?
         if steamOnly {
@@ -611,9 +637,7 @@ final class LauncherViewModel: ObservableObject {
                 // the full low-latency booster using the frozen Steam session config!
                 if let directGamePID = BottleManager.matchingProcessIDs(matching: "DJMAX RESPECT V.exe").first {
                     appendLog("[DJMAX] Steam 내부 실행 감지 (PID \(directGamePID)) -> 저지연 부스터 자동 적용")
-                    let optLogs = WatchdogGuard.applySessionOptimizations(config: sessionConfig)
-                    optLogs.forEach { appendLog($0) }
-                    isDJMAXAudioActive = true
+                    applyOptimizations(sessionConfig)
                     refreshTelemetry()
                     if sessionConfig.engineTrack == .stockBaseline || !sessionConfig.rawKeyFastpath {
                         activeActivityToken = InputOptimizer.beginLatencyCriticalActivity()
@@ -631,8 +655,7 @@ final class LauncherViewModel: ObservableObject {
                         }
                     }
                     stopGameFocusHandling()
-                    let restoreLogs = WatchdogGuard.recoverIfNeeded()
-                    restoreLogs.forEach { appendLog($0) }
+                    restoreSystemSettings()
                     BottleManager.restoreSteamWebHelperPriority()
                     if let token = activeActivityToken {
                         InputOptimizer.endLatencyCriticalActivity(token)
@@ -647,25 +670,13 @@ final class LauncherViewModel: ObservableObject {
                     detectedGameDisplayName = nil
                     detectedGameDisplayHz = nil
                     refreshTelemetry()
-                    appendLog("[DJMAX 종료] Steam 실행 세션의 macOS 오디오·키보드 입력기 설정이 복구되었습니다.")
+                    appendLog("[DJMAX 종료] Steam에서 실행한 게임이 종료되었습니다.")
                     continue
                 }
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
             }
         } else {
-            var gamePID: Int32?
-            // Allow up to 120s in case Steam performs a client update before launching DJMAX
-            for _ in 0..<120 {
-                if let pid = BottleManager.matchingProcessIDs(matching: "DJMAX RESPECT V.exe").first {
-                    gamePID = pid
-                    break
-                }
-                if !launcherProc.isRunning && !BottleManager.isProcessRunning(matching: "steam.exe") {
-                    break
-                }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-            }
-            if let pid = gamePID {
+            if let pid = await BottleManager.waitForGameStart(launcher: launcherProc) {
                 if mode == .purchase { purchaseClient = BottleManager.currentPurchaseClient() }
                 let boost = BottleManager.boostWineGameProcessPriorityDetailed()
                 boost.logs.forEach { appendLog($0) }
@@ -684,14 +695,12 @@ final class LauncherViewModel: ObservableObject {
             } else if mode == .purchase {
                 launchNotice = "DJMAX 실행을 확인하지 못했습니다. Steam이 열려 있다면 로그인과 업데이트를 확인한 뒤 Steam을 완전히 종료하고 다시 시도해 주세요."
             } else {
-                while launcherProc.isRunning {
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                }
+                gameStartFailed = true
+                launchNotice = "DJMAX 실행을 확인하지 못했습니다. Steam 로그인과 업데이트를 확인한 뒤 다시 실행해 주세요."
             }
         }
 
-        let restoreLogs = WatchdogGuard.recoverIfNeeded()
-        restoreLogs.forEach { appendLog($0) }
+        restoreSystemSettings()
         BottleManager.restoreSteamWebHelperPriority()
         if let token = activeActivityToken {
             InputOptimizer.endLatencyCriticalActivity(token)
@@ -710,6 +719,8 @@ final class LauncherViewModel: ObservableObject {
                 launchNotice = "결제용 Steam이 아직 열려 있습니다. Steam 메뉴에서 ‘종료’를 선택한 다음 런처에서 일반 실행해 주세요."
             }
             isPurchaseSession = false
+        } else if gameStartFailed {
+            appendLog("[실행] 게임 대기를 종료했습니다. 로그인·업데이트 중일 수 있어 Steam은 그대로 둡니다.")
         } else if !steamOnly, BottleManager.hasSilentBackgroundSteam(),
            !BottleManager.isProcessRunning(matching: "DJMAX RESPECT V.exe") {
             let snapshot = sessionConfig
@@ -728,7 +739,7 @@ final class LauncherViewModel: ObservableObject {
         isGameRunning = false
         activeSessionConfig = nil
         refreshTelemetry()
-        appendLog(steamOnly ? "[Steam 종료] Steam 세션이 종료되었습니다." : "[세션 종료] macOS 오디오·키보드 입력기 설정이 원래대로 복구되었습니다.")
+        appendLog(steamOnly ? "[Steam 종료] Steam 세션이 종료되었습니다." : "[세션 종료] 게임 실행 세션이 종료되었습니다.")
     }
 
     func previewSpecForMode(_ mode: PlayMode) -> String {
@@ -787,7 +798,7 @@ final class LauncherViewModel: ObservableObject {
                 Task { @MainActor [weak self, weak windows] in
                     guard let self, let windows, self.gameplayWindows === windows,
                           NSWorkspace.shared.frontmostApplication?.processIdentifier == gamePID else { return }
-                    if self.config.lockASCIIInputSource, !InputOptimizer.isCurrentInputSourceASCII(),
+                    if self.canRelockInput, self.config.lockASCIIInputSource, !InputOptimizer.isCurrentInputSourceASCII(),
                        (try? InputOptimizer.lockToASCIIInputSource()) != nil {
                         self.appendLog("[Input] 게임 창 복귀 감지 -> 영문(ABC) 입력기 자동 재고정")
                     }
@@ -882,9 +893,7 @@ struct ContentView: View {
                     vm.syncProfiles = updated
                 },
                 onAudioTelemetryUpdated: { updated in
-                    if let updated {
-                        vm.audioTelemetry = updated
-                    }
+                    vm.audioTelemetry = updated
                 },
                 onClose: {
                     vm.showSyncCalibratorSheet = false
@@ -1158,7 +1167,7 @@ struct ContentView: View {
                     "디스플레이 모드: Windowed (창모드 · 전체화면 대비 판정 안정적)",
                     "해상도: 모니터 크기에 맞는 16:9 권장 (1280×720 · 1600×900 · 1920×1080 / 16:10은 1280×800)",
                     "초당 프레임 제한 (내장 120Hz): 120 fps (저발열·기본) 또는 240 fps (최소 지연)",
-                    "초당 프레임 제한 (외장 144Hz↑): Unlimited에서 끊김이 생기면 240 fps로 변경해 보세요",
+                    "초당 프레임 제한 (외장 144Hz↑): Unlimited와 240 fps 비교 권장. 240 fps에서 잔상이 느껴지면 Unlimited 유지",
                     "런처 수동 주사율: '제한 없음' 유지"
                 ]
             )

@@ -1,5 +1,21 @@
 # 변경 이력 · Release notes
 
+## v0.2.11 · Build 16 · Local build
+
+### 한국어
+
+- 복구가 끝나지 않은 시스템 설정과 샘플레이트 변경 전 오디오 버퍼를 보존합니다. 방해금지 자동 전환은 켜기·끄기 단축어를 모두 확인한 뒤 실행합니다.
+- 읽을 수 없는 설정 파일은 그대로 두고 정상 설정을 변경할 때는 직전 파일을 `config.previous.json`으로 보관합니다. 일반 게임 실행을 120초 안에 확인하지 못하면 설정을 복구하고 Steam은 열어 둡니다.
+- 측정 종료 시 출력을 다시 확인합니다. 새 출력의 추천값을 고를 때 같은 환경과 B₀ 검증 등급에서는 실측값을 수동 입력·환산값보다 우선합니다.
+- 중앙에 뜬 시작 화면과 실제 게임 창을 구분합니다. HUD 번호 불연속은 경계 수로 표시하고 `--minutes`에 30초 단위로 반복되는 긴 간격 분석을 추가했습니다.
+
+### English
+
+- Preserve pending restoration records and the original audio buffer across rate changes. Automatic Focus switching requires both shortcuts.
+- Keep unreadable settings intact and save the previous valid configuration in `config.previous.json`. Restore system settings after a 120-second game startup timeout while leaving Steam open.
+- Refresh the selected audio output when calibration ends. Prefer measured timing over manual and converted values within the same environment and baseline quality.
+- Check for the Unity window before centering. Report HUD numbering discontinuities and use `--minutes` to find long intervals recurring at similar positions within 30-second periods.
+
 ## [v0.2.10](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/tag/v0.2.10) · Build 15
 
 ### 한국어

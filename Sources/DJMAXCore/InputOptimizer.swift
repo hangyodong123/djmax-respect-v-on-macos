@@ -167,46 +167,37 @@ public struct InputOptimizer {
 
     /// Queries `/usr/bin/shortcuts list` to check whether the user created the two Focus shortcuts.
     public static func focusShortcutAvailability() -> (hasOn: Bool, hasOff: Bool) {
-        let cli = URL(fileURLWithPath: "/usr/bin/shortcuts")
-        guard FileManager.default.isExecutableFile(atPath: cli.path) else {
-            return (false, false)
-        }
-        let proc = Process()
-        proc.executableURL = cli
-        proc.arguments = ["list"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0 else { return (false, false) }
-            let names = Set(
-                (String(data: data, encoding: .utf8) ?? "")
-                    .split(whereSeparator: \.isNewline)
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-            )
-            return (names.contains(focusOnShortcutName), names.contains(focusOffShortcutName))
-        } catch {
-            return (false, false)
-        }
+        let result = shortcuts(["list"], capture: true)
+        guard result.code == 0 else { return (false, false) }
+        let names = Set(String(decoding: result.output, as: UTF8.self).split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) })
+        return (names.contains(focusOnShortcutName), names.contains(focusOffShortcutName))
     }
 
-    /// Runs `/usr/bin/shortcuts run <name>` via `posix_spawn` using exact UTF-8 NFC bytes.
-    /// IMPORTANT: `Foundation.Process` converts every argument via `NSString.fileSystemRepresentation` (HFS+ NFD),
-    /// which decomposes Hangul jamo and causes Apple's `BackgroundShortcutRunner` to fail with
-    /// "단축어를 찾을 수 없음" (`exit 1`)! Using `posix_spawn` with NFC preserves exact Hangul bytes.
-    private static func spawnShortcutsRunNFC(name: String) -> Int32 {
+    static func canRunFocus(enable: Bool, availability: (hasOn: Bool, hasOff: Bool)) -> Bool {
+        availability.hasOff && (!enable || availability.hasOn)
+    }
+
+    // Preserve NFC Hangul arguments (Process normalizes paths to NFD). Drain the pipe
+    // without blocking on EOF from inherited descriptors or an unresponsive shortcut.
+    private static func shortcuts(_ arguments: [String], capture: Bool = false) -> (code: Int32, output: Data) {
         let cliPath = "/usr/bin/shortcuts"
-        let nfcName = name.precomposedStringWithCanonicalMapping
+        let pipe = Pipe()
+        let readFD = pipe.fileHandleForReading.fileDescriptor
+        guard fcntl(readFD, F_SETFL, O_NONBLOCK) == 0 else { return (-1, Data()) }
         var fileActions: posix_spawn_file_actions_t? = nil
         posix_spawn_file_actions_init(&fileActions)
         defer { posix_spawn_file_actions_destroy(&fileActions) }
-        posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
+        if capture {
+            posix_spawn_file_actions_adddup2(&fileActions, pipe.fileHandleForWriting.fileDescriptor, STDOUT_FILENO)
+        } else {
+            posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
+        }
+        posix_spawn_file_actions_addclose(&fileActions, readFD)
+        posix_spawn_file_actions_addclose(&fileActions, pipe.fileHandleForWriting.fileDescriptor)
         posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
 
-        let argvStrings = [cliPath, "run", nfcName]
+        let argvStrings = [cliPath] + arguments.map { $0.precomposedStringWithCanonicalMapping }
         var cArgs: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
         cArgs.append(nil)
         defer {
@@ -215,33 +206,55 @@ public struct InputOptimizer {
 
         var pid: pid_t = 0
         let spawnErr = posix_spawn(&pid, cliPath, &fileActions, nil, &cArgs, environ)
-        guard spawnErr == 0 else {
-            return -spawnErr
-        }
-
+        guard spawnErr == 0 else { return (-spawnErr, Data()) }
+        try? pipe.fileHandleForWriting.close()
+        defer { try? pipe.fileHandleForReading.close() }
+        let deadline = ContinuousClock.now + .seconds(5)
         var status: Int32 = 0
-        while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
-        if (status & 0x7f) == 0 {
-            return (status >> 8) & 0xff
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        var output = Data()
+        func drain() {
+            while capture && output.count < 4_194_304 {
+                let n = read(readFD, &buffer, buffer.count)
+                guard n > 0 else { break }
+                output.append(contentsOf: buffer.prefix(n))
+            }
         }
-        return -1
+        while true {
+            drain()
+            let result = waitpid(pid, &status, WNOHANG)
+            if result == pid {
+                drain()
+                return ((status & 0x7f) == 0 ? (status >> 8) & 0xff : -1, output)
+            }
+            if result == -1 && errno != EINTR { return (-1, Data()) }
+            if ContinuousClock.now >= deadline {
+                // Only the CLI child we spawned. Never terminate the Shortcuts app.
+                kill(pid, SIGKILL)
+                while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+                return (-ETIMEDOUT, Data())
+            }
+            usleep(10_000)
+        }
     }
 
     /// Runs the official macOS Shortcuts CLI to enable or disable Do Not Disturb during gameplay.
     /// Gracefully skips without throwing if the user has not created the shortcut yet.
     @discardableResult
     public static func runFocusShortcut(enable: Bool) -> (ran: Bool, log: String) {
+        runFocusShortcut(enable: enable, availability: focusShortcutAvailability())
+    }
+
+    static func runFocusShortcut(enable: Bool, availability: (hasOn: Bool, hasOff: Bool)) -> (ran: Bool, log: String) {
         let targetName = enable ? focusOnShortcutName : focusOffShortcutName
-        let availability = focusShortcutAvailability()
-        let exists = enable ? availability.hasOn : availability.hasOff
-        guard exists else {
+        guard canRunFocus(enable: enable, availability: availability) else {
             return (
                 false,
                 "[Focus] 단축어 '\(targetName)' 미등록으로 건너뜀 (단축어 앱에서 1줄 액션 생성 시 자동 동작)"
             )
         }
 
-        let code = spawnShortcutsRunNFC(name: targetName)
+        let code = shortcuts(["run", targetName]).code
         if code == 0 {
             return (
                 true,

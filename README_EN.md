@@ -131,7 +131,7 @@ These settings are in use on a MacBook Pro with an M4 Pro and an external 165 Hz
 
 ### If notes stutter during play
 
-If notes briefly stutter on `Unlimited`, **try setting the in-game frame limit to `240 fps` under F10 → DISPLAY**. Leave the launcher's DXMT frame limit at `제한 없음` (unlimited).
+Compare `Unlimited` and `240 fps` on the same song under **F10 → DISPLAY**. If stutter persists or the notes leave a more noticeable trail at `240 fps`, keep `Unlimited`. Leave the launcher's DXMT frame limit at `제한 없음` (unlimited).
 
 Try these checks one at a time and replay the same song after each change.
 
@@ -237,6 +237,8 @@ CLI="/Applications/DJMAX Launcher.app/Contents/Resources/djmax-cli"
 ```
 
 Starting a fresh Steam session with the HUD enabled moves the previous raw log to `~/Library/Application Support/DJMAXMac/HUD-History/`. **HUD 기록 보기** reveals the current `last-hud-session.log` and up to five previous logs in Finder. Reusing Steam appends to the same file. Use `--pid PID` to select a game process. Review raw logs for other Wine diagnostics and local paths before sharing.
+
+HUD frame numbers may advance faster than the sample count. Gaps in numbering cannot establish a display drop rate. `--minutes` also reports when intervals of 25 ms or longer end within the same 50 ms window in at least three distinct half-minute periods. This includes menus and loading screens and cannot identify the cause.
 
 `--minutes` estimates frame times from batch timestamps and Present intervals. It counts 100 ms windows with an interval of at least 12 ms at the start of each minute and compares them with seconds 15, 30 and 45. Each window needs at least five samples and coverage in both the first and last 25 ms. Select one PID. Add `--hz` to count windows containing an interval that matches one refresh period (6.06 ms at 165 Hz). A match alone cannot establish a missed refresh or a change of presentation mode.
 

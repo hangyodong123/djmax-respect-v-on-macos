@@ -50,6 +50,24 @@ public enum BottleManagerError: LocalizedError {
 /// Manages the dedicated DJMAX RESPECT V Wine Bottle, Internal/External SSD Steam Library linking,
 /// DJMAX Borderless Windowed & Media Foundation/GStreamer BGA codec presets, and game launching.
 public struct BottleManager {
+    /// Stop waiting even when Steam stays open for login or an update.
+    package static func waitForGameStart(launcher: Process) async -> Int32? {
+        await pollGameStart(
+            findGame: { matchingProcessIDs(matching: "DJMAX RESPECT V.exe").first },
+            steamRunning: { launcher.isRunning || isProcessRunning(matching: "steam.exe") }
+        )
+    }
+
+    static func pollGameStart(attempts: Int = 120, interval: Duration = .seconds(1),
+                              findGame: () -> Int32?, steamRunning: () -> Bool) async -> Int32? {
+        for _ in 0..<attempts {
+            if let pid = findGame() { return pid }
+            guard steamRunning() else { return nil }
+            do { try await Task.sleep(for: interval) } catch { return nil }
+        }
+        return findGame()
+    }
+
     public static let djmaxSteamAppID = "960170"
 
     /// Lists internal root volume and any mounted external SSDs under `/Volumes` with free space telemetry.
@@ -1194,6 +1212,11 @@ public struct MetalHUDReport: Sendable, Equatable {
     public let validLineCount: Int
     public let malformedLineCount: Int
     public let sequenceAnomalyCount: Int
+    /// Frame IDs and observed samples do not always advance together. These
+    /// counters describe batch boundaries, never a display or log loss rate.
+    package let comparedBoundaries: Int
+    package let numberingBreaks: Int
+    package let doubleStepBoundaries: Int
     public let detectedPIDs: [String]
     public let hasMixedPIDs: Bool
     public let collectedSamples: Int
@@ -1276,6 +1299,8 @@ public struct MetalHUDReportParser {
 
         var detectedPIDSet = Set<String>()
         var previousEndByPID: [String: Int] = [:]
+        var previousCountByPID: [String: Int] = [:]
+        var comparedBoundaries = 0, numberingBreaks = 0, doubleStepBoundaries = 0
         var consecutiveRunByPID: [String: (lastPos: Int, run: Int)] = [:]
 
         var validLineCount = 0
@@ -1331,6 +1356,9 @@ public struct MetalHUDReportParser {
             if let end = entry.end { minuteSummary?.record(end: end, pairs: parsedPairs) }
             if let prevEnd = previousEndByPID[entry.pid] {
                 let delta = startFrame - prevEnd
+                comparedBoundaries += 1
+                if delta != 0 { numberingBreaks += 1 }
+                if delta == previousCountByPID[entry.pid] { doubleStepBoundaries += 1 }
                 if delta > 0 {
                     guard missingFrameHoles <= Int.max - delta else { return nil }
                     missingFrameHoles += delta
@@ -1339,6 +1367,7 @@ public struct MetalHUDReportParser {
                 }
             }
             previousEndByPID[entry.pid] = startFrame + pairCount
+            previousCountByPID[entry.pid] = pairCount
 
             var streakState = consecutiveRunByPID[entry.pid]
             for (offset, pair) in parsedPairs.enumerated() {
@@ -1389,6 +1418,9 @@ public struct MetalHUDReportParser {
             validLineCount: validLineCount,
             malformedLineCount: malformedLineCount,
             sequenceAnomalyCount: sequenceAnomalyCount,
+            comparedBoundaries: comparedBoundaries,
+            numberingBreaks: numberingBreaks,
+            doubleStepBoundaries: doubleStepBoundaries,
             detectedPIDs: sortedPIDs,
             hasMixedPIDs: sortedPIDs.count > 1,
             collectedSamples: intervals.count,

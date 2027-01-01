@@ -35,7 +35,7 @@ let package = Package(
         ),
         .testTarget(
             name: "DJMAXCoreTests",
-            dependencies: ["DJMAXCore"]
+            dependencies: ["DJMAXCore", "DJMAXLauncher"]
         )
     ]
 )

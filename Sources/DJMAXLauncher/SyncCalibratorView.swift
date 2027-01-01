@@ -86,7 +86,16 @@ struct SessionEnvironmentSnapshot: Equatable {
 final class SyncCalibratorViewModel: ObservableObject {
     @Published var profiles: [DeviceSyncProfile]
     @Published var layout: GearLayoutConfig
-    @Published var currentInGameTiming: Int = 0
+    @Published var currentInGameTiming: Int = 0 {
+        didSet { selectedConversion = false }
+    }
+    private var selectedConversion = false
+
+    func chooseConvertedTiming() {
+        guard let choices = outputChoices else { return }
+        currentInGameTiming = choices.converted
+        selectedConversion = true
+    }
     @Published var reportPlayedTiming: Int = 0 {
         didSet {
             if reportPlayedTiming != oldValue {
@@ -293,8 +302,11 @@ final class SyncCalibratorViewModel: ObservableObject {
     }
 
     private func applyRecommendedTiming() {
-        let timing = outputChoices?.original ?? currentRecommendation.suggestedJudgmentTiming ?? 0
+        let recommendation = currentRecommendation
+        let choices = outputChoices
+        let timing = choices?.original ?? recommendation.suggestedJudgmentTiming ?? 0
         currentInGameTiming = timing
+        if choices == nil, case .convertedFromReference = recommendation { selectedConversion = true }
         reportPlayedTiming = timing
     }
 
@@ -1136,8 +1148,8 @@ final class SyncCalibratorViewModel: ObservableObject {
     }
 
     private func canUseAutoCenterReport(_ report: SyncAnalysisReport) -> Bool {
-        guard hasLockedZeroBaseline, lastReportEnvironment?.calibrationSignature == currentEnvironmentSnapshot.calibrationSignature else {
-            errorMessage = "측정 환경이 변경되었습니다. 현재 모니터에서 다시 측정해 주세요."
+        guard hasLockedZeroBaseline, lastReportEnvironment?.environmentKey == currentEnvironmentSnapshot.environmentKey else {
+            errorMessage = "측정 환경이 변경되었습니다. 현재 출력과 화면에서 다시 측정해 주세요."
             return false
         }
         guard report.isEligibleForAutoCenter else {
@@ -1148,8 +1160,9 @@ final class SyncCalibratorViewModel: ObservableObject {
     }
 
     func savePooledAutoCenterTiming(_ summary: PooledTimingSummary) {
+        guard confirmCurrentOutput() else { return }
         guard summary == pooledAutoCenterSummary, hasLockedZeroBaseline,
-              roundsEnvironment?.calibrationSignature == currentEnvironmentSnapshot.calibrationSignature else {
+              roundsEnvironment?.environmentKey == currentEnvironmentSnapshot.environmentKey else {
             errorMessage = "표본 기록이 변경되었습니다. 통합 영점을 다시 확인해 주세요."
             return
         }
@@ -1180,6 +1193,7 @@ final class SyncCalibratorViewModel: ObservableObject {
             noteOutputTimingMs: 0,
             captureZeroBiasMs: biasAtZero,
             isBaselineVerified: baselineVerified,
+            timingSource: .measured,
             lastMeasuredMeanMs: residualMean,
             lastMeasuredJitterMs: summary.robustJitterMs ?? lastReport?.robustJitterMs ?? existing?.lastMeasuredJitterMs,
             lastSampleCount: summary.totalMatchedNotes,
@@ -1422,45 +1436,7 @@ final class SyncCalibratorViewModel: ObservableObject {
             // Guard against mid-measurement audio device switch, CoreAudio HAL buffer re-negotiation (e.g. 64 -> 256),
             // or post-measurement audio probe failure so we NEVER save a measurement under stale latency!
             let postAudio = try? AudioOptimizer.probeDefaultOutputDevice()
-            if let postAudio {
-                let postEffectiveMs = SyncProfileStore.effectiveAudioLatencyMs(
-                    telemetry: postAudio,
-                    targetBufferFrames: self.activeBufferFrames,
-                    audioBackend: self.activeAudioBackend,
-                    useObservedBuffer: true
-                )
-                self.audioTelemetry = postAudio
-                self.onAudioTelemetryUpdated?(postAudio)
-                let audioIdentityChanged = (postAudio.deviceUID != frozenEnv.audioDeviceUID)
-                    || (postAudio.deviceName != frozenEnv.audioDeviceName)
-                let audioLatencyChanged = frozenEnv.isAudioLatencyKnown
-                    && abs(postEffectiveMs - frozenEnv.effectiveAudioLatencyMs) >= 0.5
-                if audioIdentityChanged || audioLatencyChanged {
-                    let newKey = self.currentEnvironmentSnapshot.environmentKey
-                    if let rEnv = self.roundsEnvironment, rEnv.environmentKey != newKey {
-                        self.autoCenterRounds.removeAll()
-                        self.roundsEnvironment = nil
-                        self.lastSavedConvergedRoundNumber = nil
-                        self.currentReportSavedRoundID = nil
-                    }
-                    self.lastReport = nil
-                    self.lastReportEnvironment = nil
-                    self.statusMessage = nil
-                    self.errorMessage = String(
-                        format: "측정 도중 오디오 장치 또는 실제 버퍼가 변경되어(%.1fms → %.1fms) 결과를 폐기했습니다. 오디오 버퍼가 안정된 뒤 다시 측정해 주세요.",
-                        frozenEnv.effectiveAudioLatencyMs, postEffectiveMs
-                    )
-                    return
-                }
-            } else if frozenEnv.isAudioLatencyKnown {
-                self.audioTelemetry = nil
-                self.onAudioTelemetryUpdated?(nil)
-                self.lastReport = nil
-                self.lastReportEnvironment = nil
-                self.statusMessage = nil
-                self.errorMessage = "측정 종료 시 오디오 출력 장치 상태를 다시 확인하지 못해 결과를 폐기했습니다. 오디오 연결을 확인한 뒤 다시 측정해 주세요."
-                return
-            }
+            guard self.reconcileStoppedOutput(postAudio, frozen: frozenEnv) else { return }
 
             // Never stamp an earlier measurement with a newly detected screen or resolution.
             guard let context = postCtx, let name = context.displayName, let hz = context.displayRefreshHz else {
@@ -1503,6 +1479,33 @@ final class SyncCalibratorViewModel: ObservableObject {
         }
     }
 
+    // HAL can report the new device here before the parent receives its notification.
+    // Update the input field and its source before publishing the device back to the parent.
+    func reconcileStoppedOutput(_ output: AudioDeviceTelemetry?, frozen: SessionEnvironmentSnapshot) -> Bool {
+        let previous = currentEnvironmentSnapshot
+        updateEnvironment(hardware: hardware, audioTelemetry: output, activeBufferFrames: activeBufferFrames,
+                          activeTargetRefreshRate: activeTargetRefreshRate, activeAudioBackend: activeAudioBackend,
+                          isGameSessionActive: isGameSessionActive)
+        onAudioTelemetryUpdated?(output)
+        let current = currentEnvironmentSnapshot
+        let observedMs = output.map {
+            SyncProfileStore.effectiveAudioLatencyMs(telemetry: $0, targetBufferFrames: activeBufferFrames,
+                                                     audioBackend: activeAudioBackend, useObservedBuffer: true)
+        }
+        let changed = previous.environmentKey != current.environmentKey
+            || frozen.environmentKey != current.environmentKey
+            || frozen.audioDeviceName != current.audioDeviceName
+            || (frozen.isAudioLatencyKnown && abs((observedMs ?? 0) - frozen.effectiveAudioLatencyMs) >= 0.5)
+        guard changed else { return true }
+        discardMeasurementResults()
+        applyRecommendedTiming()
+        statusMessage = nil
+        errorMessage = output == nil
+            ? "측정 종료 시 오디오 출력을 확인하지 못해 결과를 폐기했습니다. 연결 상태를 확인해 주세요."
+            : "측정 도중 오디오 장치나 버퍼가 변경되어 결과를 폐기했습니다. 현재 출력의 판정값을 확인하고 다시 측정해 주세요."
+        return false
+    }
+
     /// The system output can change before the parent view receives its device
     /// notification. Never carry a selected timing into a different profile.
     private func confirmCurrentOutput(forMeasurement: Bool = false) -> Bool {
@@ -1531,12 +1534,22 @@ final class SyncCalibratorViewModel: ObservableObject {
         clearReportOnSuccess: Bool = false
     ) -> Bool {
         guard layout.selectedDisplayKey == currentDisplayKey else { return false }
+        guard confirmCurrentOutput() else { return false }
         if let report, !canUseAutoCenterReport(report) { return false }
-        if report == nil, !confirmCurrentOutput() { return false }
+        if report == nil, timing != currentInGameTiming { return false }
         let targetEnv = (report != nil ? lastReportEnvironment : nil) ?? currentEnvironmentSnapshot
         let existing = existingProfile(for: targetEnv)
         let resolvedBiasAtZero: Double
         let resolvedMeasuredMeanMs: Double?
+        // Re-saving the same value must not demote a measured profile. An edit or
+        // a different latency must not inherit the sample count of an earlier measurement.
+        let unchanged = existing.map {
+            $0.judgmentTiming == timing && abs($0.measuredAudioLatencyMs - targetEnv.effectiveAudioLatencyMs) < 0.5
+        } ?? false
+        let source: DeviceSyncProfile.TimingSource?
+        if report != nil { source = .measured }
+        else if unchanged { source = existing?.timingSource }
+        else { source = selectedConversion ? .converted : .manual }
 
         if let report {
             // Only eligible Step 2 reports reach this path. A profile save never changes the baseline.
@@ -1547,7 +1560,7 @@ final class SyncCalibratorViewModel: ObservableObject {
             resolvedMeasuredMeanMs = report.effectiveMeanErrorMs + timingCorrectionShift
         } else {
             resolvedBiasAtZero = layout.calibratedCaptureZeroBiasMs ?? existing?.captureZeroBiasMs ?? 0.0
-            resolvedMeasuredMeanMs = existing?.lastMeasuredMeanMs
+            resolvedMeasuredMeanMs = unchanged ? existing?.lastMeasuredMeanMs : nil
         }
 
         let savedLatencyMs: Double
@@ -1584,9 +1597,10 @@ final class SyncCalibratorViewModel: ObservableObject {
             noteOutputTimingMs: 0,
             captureZeroBiasMs: resolvedBiasAtZero,
             isBaselineVerified: baselineVerified,
+            timingSource: source,
             lastMeasuredMeanMs: resolvedMeasuredMeanMs,
-            lastMeasuredJitterMs: report?.robustJitterMs ?? existing?.lastMeasuredJitterMs,
-            lastSampleCount: report?.matchedNotes ?? existing?.lastSampleCount,
+            lastMeasuredJitterMs: report?.robustJitterMs ?? (unchanged ? existing?.lastMeasuredJitterMs : nil),
+            lastSampleCount: report?.matchedNotes ?? (unchanged ? existing?.lastSampleCount : nil),
             updatedAt: Date()
         )
         do {
@@ -1910,7 +1924,7 @@ struct SyncCalibratorView: View {
                     vm.currentInGameTiming = choices.original
                 }
                 Button("오디오 환산값 \(formatSigned(choices.converted))") {
-                    vm.currentInGameTiming = choices.converted
+                    vm.chooseConvertedTiming()
                 }
                 Button("직접 측정으로 이동") {
                     withAnimation { scroll.scrollTo("measurement", anchor: .top) }
@@ -1919,7 +1933,7 @@ struct SyncCalibratorView: View {
             .controlSize(.small)
             .disabled(vm.isBusyMeasuring)
             if choices.isProvisional {
-                Text("화면 또는 기준 눈금 검증 조건이 달라 임시 값입니다. 직접 측정을 권장합니다.")
+                Text("다른 화면이나 미검증·환산 기록을 기준으로 한 임시 값입니다. 직접 측정을 권장합니다.")
                     .font(.caption).foregroundStyle(.orange)
             }
             Text("선택한 값은 위 입력란에만 반영됩니다. 인게임 F10 판정과 맞춘 뒤 ‘현재 값 저장’을 눌러 주세요.")

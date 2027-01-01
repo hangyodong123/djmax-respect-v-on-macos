@@ -22,7 +22,7 @@ static DWORD game_pid(void) {
     return pid;
 }
 
-struct search { DWORD pid; HWND window; };
+struct search { DWORD pid; HWND window; BOOL unitySeen; };
 
 static BOOL CALLBACK find_window(HWND window, LPARAM value) {
     struct search *s = (struct search *)value;
@@ -30,9 +30,12 @@ static BOOL CALLBACK find_window(HWND window, LPARAM value) {
     WCHAR cls[64];
     if (!GetWindowThreadProcessId(window, &pid) || pid != s->pid ||
         GetWindow(window, GW_OWNER) || !IsWindowVisible(window) ||
-        IsIconic(window) || IsZoomed(window) ||
-        (GetWindowLongW(window, GWL_STYLE) & WS_CAPTION) != WS_CAPTION ||
         !GetClassNameW(window, cls, 64) || lstrcmpW(cls, L"UnityWndClass")) return TRUE;
+    WCHAR title[256];
+    if (GetWindowTextW(window, title, 256) > 0 && wcsstr(_wcslwr(title), L"splash")) return TRUE;
+    s->unitySeen = TRUE;
+    if (IsIconic(window) || IsZoomed(window) ||
+        (GetWindowLongW(window, GWL_STYLE) & WS_CAPTION) != WS_CAPTION) return TRUE;
     if (s->window) { s->window = NULL; return FALSE; }
     s->window = window;
     return TRUE;
@@ -49,7 +52,10 @@ int main(int argc, char **argv) {
 
     SetProcessDPIAware();
     struct search s = { .pid = game_pid() };
-    if (!s.pid || !EnumWindows(find_window, (LPARAM)&s) || !s.window) return 2;
+    if (!s.pid || !EnumWindows(find_window, (LPARAM)&s)) return 2;
+    // Only status 4 permits another attempt. No Unity window has appeared yet.
+    if (!s.window) return s.unitySeen ? 2 : 4;
+    if (delta[0] == 0 && delta[1] == 0) return 0;
     RECT rect;
     DWORD pid;
     if (!GetWindowRect(s.window, &rect) || !GetWindowThreadProcessId(s.window, &pid) ||

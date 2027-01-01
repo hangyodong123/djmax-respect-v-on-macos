@@ -60,18 +60,36 @@ public struct SystemRestoreJournal: Codable, Sendable {
 
 /// Persists pre-game macOS settings to disk before applying rhythm-game optimizations.
 /// Even if the game or launcher crashes or is force-quit, calling `recoverIfNeeded()` on next launch
-/// (or on process termination) restores the user's Korean/English IME, PressAndHold, and per-device sample rates 100%.
+/// retries any pending changes without replacing their original values.
 public struct WatchdogGuard {
     private static let journalLock = NSLock()
 
     public static func applySessionOptimizations(config: LauncherConfig, journalURL: URL = LauncherPaths.restoreJournalURL) -> [String] {
+        beginSession(config: config, journalURL: journalURL).logs
+    }
+
+    package struct SessionResult {
+        package var logs: [String]
+        package var active: Bool
+        package var canRelockInput: Bool = false
+    }
+
+    package struct Recovery {
+        package enum State { case clean, restored, pending, unreadable }
+        package var state: State
+        package var logs: [String]
+        package var complete: Bool { state == .clean || state == .restored }
+    }
+
+    package static func beginSession(config: LauncherConfig, journalURL: URL = LauncherPaths.restoreJournalURL) -> SessionResult {
         journalLock.lock()
         defer { journalLock.unlock() }
-
-        var logs: [String] = []
-        // First recover any stale session left behind by an abnormal exit
-        let recovered = recoverIfNeededUnlocked(journalURL: journalURL)
-        logs.append(contentsOf: recovered)
+        let recovery = recoverIfNeededUnlocked(journalURL: journalURL)
+        var logs = recovery.logs
+        guard recovery.complete else {
+            logs.append("[Watchdog 경고] 이전 복구 기록을 보존하기 위해 이번 실행의 시스템 설정 변경을 건너뜁니다.")
+            return SessionResult(logs: logs, active: false)
+        }
 
         // 1. Snapshot all original macOS settings BEFORE making any mutation (write-ahead journal).
         let activeAudioDeviceID = try? AudioOptimizer.defaultOutputDeviceID()
@@ -82,7 +100,11 @@ public struct WatchdogGuard {
         let preBufferFrames: UInt32? = activeAudioDeviceID.flatMap { try? AudioOptimizer.ioBufferFrameSize(for: $0) }
         let prePressAndHold: Bool? = config.lockASCIIInputSource ? InputOptimizer.currentPressAndHoldEnabled() : nil
         let preInputSourceID: String? = config.lockASCIIInputSource ? InputOptimizer.currentInputSourceID() : nil
-        let willAttemptFocus = config.autoFocusModeWithShortcuts && InputOptimizer.focusShortcutAvailability().hasOn
+        let shortcuts = config.autoFocusModeWithShortcuts ? InputOptimizer.focusShortcutAvailability() : (hasOn: false, hasOff: false)
+        let willAttemptFocus = InputOptimizer.canRunFocus(enable: true, availability: shortcuts)
+        if config.autoFocusModeWithShortcuts && !willAttemptFocus {
+            logs.append("[Focus] 방해금지 켜기·끄기 단축어를 모두 확인할 수 없어 자동 전환을 건너뜁니다.")
+        }
 
         let preDeviceEntry: AudioDeviceRestoreEntry? = activeAudioDeviceID.flatMap { devID in
             (preSampleRateHz != nil || preBufferFrames != nil)
@@ -107,7 +129,7 @@ public struct WatchdogGuard {
                 try saveJournal(preJournal, to: journalURL)
             } catch {
                 logs.append("[Watchdog 오류] 복구 저널 선저장에 실패하여 안전을 위해 시스템 설정 변경을 중단했습니다: \(error.localizedDescription)")
-                return logs
+                return SessionResult(logs: logs, active: false)
             }
         }
 
@@ -116,11 +138,14 @@ public struct WatchdogGuard {
         journal.previousAudioDeviceID = activeAudioDeviceID
         var deviceEntry = activeAudioDeviceID.map { AudioDeviceRestoreEntry(deviceID: $0, deviceUID: activeAudioDeviceUID) }
 
-        if config.lockSampleRate48k {
+        if let preSampleRateHz, let preBufferFrames {
             do {
                 let prevHz = try AudioOptimizer.setNominalSampleRate(48_000.0, deviceID: activeAudioDeviceID)
-                journal.previousSampleRateHz = prevHz
-                deviceEntry?.previousSampleRateHz = prevHz
+                // A rate change can itself reset the buffer, even when our buffer setter fails.
+                journal.previousSampleRateHz = preSampleRateHz
+                deviceEntry?.previousSampleRateHz = preSampleRateHz
+                journal.previousBufferFrames = preBufferFrames
+                deviceEntry?.previousBufferFrames = preBufferFrames
                 modifiedAnything = true
                 if abs(prevHz - 48_000.0) < 1.0 {
                     logs.append("[Audio] CoreAudio 출력 샘플레이트 이미 48,000 Hz 일치 (리샘플링 0ms)")
@@ -132,15 +157,19 @@ public struct WatchdogGuard {
             }
         }
 
-        do {
-            let targetFrames = config.latencyPreset.audioPeriodFrames
-            let prevFrames = try AudioOptimizer.setIOBufferFrameSize(targetFrames, deviceID: activeAudioDeviceID)
-            journal.previousBufferFrames = prevFrames
-            deviceEntry?.previousBufferFrames = prevFrames
-            modifiedAnything = true
-            logs.append("[ASIO/CoreAudio] 하드웨어 오디오 버퍼 크기 \(prevFrames) -> \(targetFrames) Samples 설정 완료")
-        } catch {
-            logs.append("[ASIO/CoreAudio] 오디오 버퍼 크기 설정 건너뜀: \(error.localizedDescription)")
+        if let preBufferFrames {
+            do {
+                let targetFrames = config.latencyPreset.audioPeriodFrames
+                _ = try AudioOptimizer.setIOBufferFrameSize(targetFrames, deviceID: activeAudioDeviceID)
+                journal.previousBufferFrames = preBufferFrames
+                deviceEntry?.previousBufferFrames = preBufferFrames
+                modifiedAnything = true
+                logs.append("[ASIO/CoreAudio] 하드웨어 오디오 버퍼 크기 \(preBufferFrames) -> \(targetFrames) Samples 설정 완료")
+            } catch {
+                logs.append("[ASIO/CoreAudio] 오디오 버퍼 크기 설정 건너뜀: \(error.localizedDescription)")
+            }
+        } else {
+            logs.append("[Audio] 원본 버퍼를 확인할 수 없어 오디오 설정을 유지합니다.")
         }
 
         if let entry = deviceEntry, entry.previousSampleRateHz != nil || entry.previousBufferFrames != nil {
@@ -156,17 +185,19 @@ public struct WatchdogGuard {
             modifiedAnything = true
             logs.append("[Input] macOS 키 길게 누르기 지연(ApplePressAndHold) 비활성화 완료")
 
-            do {
-                let prevSource = try InputOptimizer.lockToASCIIInputSource()
-                journal.previousInputSourceID = prevSource
-                logs.append("[Input] 키보드 입력기 영문(ABC) 고정 완료 (이전: \(prevSource ?? "unknown"))")
-            } catch {
-                logs.append("[Input] 영문 입력기 전환 경고: \(error.localizedDescription)")
+            if let preInputSourceID {
+                journal.previousInputSourceID = preInputSourceID
+                do {
+                    let prevSource = try InputOptimizer.lockToASCIIInputSource()
+                    logs.append("[Input] 키보드 입력기 영문(ABC) 고정 완료 (이전: \(prevSource ?? "unknown"))")
+                } catch {
+                    logs.append("[Input] 영문 입력기 전환 경고: \(error.localizedDescription)")
+                }
             }
         }
 
-        if config.autoFocusModeWithShortcuts {
-            let result = InputOptimizer.runFocusShortcut(enable: true)
+        if willAttemptFocus {
+            let result = InputOptimizer.runFocusShortcut(enable: true, availability: shortcuts)
             logs.append(result.log)
             if result.ran {
                 journal.enabledFocusShortcut = true
@@ -183,7 +214,7 @@ public struct WatchdogGuard {
         } else if willModifySomething {
             try? FileManager.default.removeItem(at: journalURL)
         }
-        return logs
+        return SessionResult(logs: logs, active: modifiedAnything, canRelockInput: journal.previousInputSourceID != nil)
     }
 
     /// Records the pre-modification sample rate & buffer of an audio device hot-plugged mid-session
@@ -213,110 +244,55 @@ public struct WatchdogGuard {
                 previousBufferFrames: journal.previousBufferFrames
             ))
         }
-        // If this device was already recorded earlier in the same session (e.g. unplugged and re-plugged USB DAC),
-        // preserve any existing ORIGINAL pre-session restore values untouched, while backfilling any `nil` field
-        // whose initial setter failed (write-ahead!) before re-applying 48kHz & low-latency buffer!
-        if let existingIdx = devices.firstIndex(where: {
-            if let uid = deviceUID, let existingUID = $0.deviceUID {
-                return existingUID == uid
-            }
+        // A reconnect may reuse a UID with a new numeric ID. Fill missing originals once,
+        // persist them before the rate change and never replace them with post-change readings.
+        let original = devices
+        let index = devices.firstIndex {
+            if let uid = deviceUID, let saved = $0.deviceUID { return uid == saved }
             return $0.deviceID == deviceID
-        }) {
-            var reLogs: [String] = []
-            var existingEntry = devices[existingIdx]
-            let needsHzRecord = config.lockSampleRate48k && existingEntry.previousSampleRateHz == nil
-            let needsFramesRecord = existingEntry.previousBufferFrames == nil
-            let preHz: Double? = needsHzRecord ? (try? AudioOptimizer.nominalSampleRate(for: deviceID)) : nil
-            let preFrames: UInt32? = needsFramesRecord ? (try? AudioOptimizer.ioBufferFrameSize(for: deviceID)) : nil
-
-            // Write-ahead backfill BEFORE mutating any previously-failed field so crash/exit recovery restores it!
-            if (needsHzRecord && preHz != nil) || (needsFramesRecord && preFrames != nil) || existingEntry.deviceID != deviceID {
-                var preEntry = existingEntry
-                preEntry.deviceID = deviceID
-                if needsHzRecord, let preHz { preEntry.previousSampleRateHz = preHz }
-                if needsFramesRecord, let preFrames { preEntry.previousBufferFrames = preFrames }
-                var preDevices = devices
-                preDevices[existingIdx] = preEntry
-                journal.audioDevices = preDevices
-                do {
-                    try saveJournal(journal, to: journalURL)
-                } catch {
-                    reLogs.append("[Watchdog 오류] 재연결 장치 복구 저널 저장 실패로 오디오 변경 중단: \(error.localizedDescription)")
-                    return reLogs
-                }
-            }
-
-            existingEntry.deviceID = deviceID
-            if config.lockSampleRate48k {
-                if let prevHz = try? AudioOptimizer.setNominalSampleRate(48_000.0, deviceID: deviceID) {
-                    if existingEntry.previousSampleRateHz == nil {
-                        existingEntry.previousSampleRateHz = prevHz
-                    }
-                    if abs(prevHz - 48_000.0) >= 1.0 {
-                        reLogs.append("[Audio 재연결] 기존 장치 샘플레이트 \(Int(prevHz)) Hz -> 48,000 Hz 재적용 (원복 기준 유지)")
-                    }
-                }
-            }
-            let targetFrames = config.latencyPreset.audioPeriodFrames
-            if let prevFrames = try? AudioOptimizer.setIOBufferFrameSize(targetFrames, deviceID: deviceID) {
-                if existingEntry.previousBufferFrames == nil {
-                    existingEntry.previousBufferFrames = prevFrames
-                }
-            }
-            devices[existingIdx] = existingEntry
-            journal.audioDevices = devices
-            try? saveJournal(journal, to: journalURL)
-            return reLogs
         }
-
+        var entry = index.map { devices[$0] } ?? AudioDeviceRestoreEntry(deviceID: deviceID, deviceUID: deviceUID)
+        entry.deviceID = deviceID
+        entry.deviceUID = entry.deviceUID ?? deviceUID
+        if entry.previousBufferFrames == nil {
+            entry.previousBufferFrames = try? AudioOptimizer.ioBufferFrameSize(for: deviceID)
+        }
+        guard entry.previousBufferFrames != nil else { return ["[Audio] 장치의 원본 버퍼를 확인할 수 없어 변경을 건너뜁니다."] }
+        if config.lockSampleRate48k, entry.previousSampleRateHz == nil {
+            entry.previousSampleRateHz = try? AudioOptimizer.nominalSampleRate(for: deviceID)
+        }
+        if let index { devices[index] = entry } else { devices.append(entry) }
+        if devices != original {
+            journal.audioDevices = devices
+            do { try saveJournal(journal, to: journalURL) }
+            catch { return ["[Watchdog 오류] 핫플러그 장치 복구 저널 저장 실패로 오디오 변경 중단: \(error.localizedDescription)"] }
+        }
         var logs: [String] = []
-        let preHz: Double? = config.lockSampleRate48k ? (try? AudioOptimizer.nominalSampleRate(for: deviceID)) : nil
-        let preFrames: UInt32? = try? AudioOptimizer.ioBufferFrameSize(for: deviceID)
-        guard preHz != nil || preFrames != nil else { return logs }
-
-        // Write-ahead journal update BEFORE touching the hot-plugged audio device
-        var preDevices = devices
-        preDevices.append(AudioDeviceRestoreEntry(deviceID: deviceID, deviceUID: deviceUID, previousSampleRateHz: preHz, previousBufferFrames: preFrames))
-        journal.audioDevices = preDevices
-        do {
-            try saveJournal(journal, to: journalURL)
-        } catch {
-            logs.append("[Watchdog 오류] 핫플러그 장치 복구 저널 저장 실패로 오디오 변경 중단: \(error.localizedDescription)")
-            return logs
+        if config.lockSampleRate48k, entry.previousSampleRateHz != nil,
+           let prevHz = try? AudioOptimizer.setNominalSampleRate(48_000, deviceID: deviceID),
+           abs(prevHz - 48_000) >= 1 {
+            logs.append("[Audio 핫플러그] 샘플레이트 \(Int(prevHz)) Hz -> 48,000 Hz (원복 기준 유지)")
         }
-
-        var entry = AudioDeviceRestoreEntry(deviceID: deviceID, deviceUID: deviceUID)
-        if config.lockSampleRate48k,
-           let prevHz = try? AudioOptimizer.setNominalSampleRate(48_000.0, deviceID: deviceID) {
-            entry.previousSampleRateHz = prevHz
-            if abs(prevHz - 48_000.0) >= 1.0 {
-                logs.append("[Audio 핫플러그] 새 출력 장치 샘플레이트 \(Int(prevHz)) Hz -> 48,000 Hz 잠금 (종료 시 개별 복원)")
-            }
-        }
-        let targetFrames = config.latencyPreset.audioPeriodFrames
-        if let prevFrames = try? AudioOptimizer.setIOBufferFrameSize(targetFrames, deviceID: deviceID) {
-            entry.previousBufferFrames = prevFrames
-        }
-        if entry.previousSampleRateHz != nil || entry.previousBufferFrames != nil {
-            devices.append(entry)
-            journal.audioDevices = devices
-            try? saveJournal(journal, to: journalURL)
-        }
+        _ = try? AudioOptimizer.setIOBufferFrameSize(config.latencyPreset.audioPeriodFrames, deviceID: deviceID)
         return logs
     }
 
     @discardableResult
     public static func recoverIfNeeded(journalURL: URL = LauncherPaths.restoreJournalURL) -> [String] {
+        recoverSession(journalURL: journalURL).logs
+    }
+
+    package static func recoverSession(journalURL: URL = LauncherPaths.restoreJournalURL) -> Recovery {
         journalLock.lock()
         defer { journalLock.unlock() }
         return recoverIfNeededUnlocked(journalURL: journalURL)
     }
 
-    private static func recoverIfNeededUnlocked(journalURL: URL) -> [String] {
-        guard FileManager.default.fileExists(atPath: journalURL.path),
-              let data = try? Data(contentsOf: journalURL),
+    private static func recoverIfNeededUnlocked(journalURL: URL) -> Recovery {
+        guard FileManager.default.fileExists(atPath: journalURL.path) else { return Recovery(state: .clean, logs: []) }
+        guard let data = try? Data(contentsOf: journalURL),
               let journal = try? JSONDecoder().decode(SystemRestoreJournal.self, from: data) else {
-            return []
+            return Recovery(state: .unreadable, logs: ["[Watchdog 오류] 복구 기록을 읽을 수 없어 원본을 보존했습니다."])
         }
 
         var logs: [String] = []
@@ -364,7 +340,7 @@ public struct WatchdogGuard {
                         deviceID: targetDeviceID,
                         deviceUID: entry.deviceUID,
                         previousSampleRateHz: failedHz,
-                        previousBufferFrames: failedFrames
+                        previousBufferFrames: failedHz == nil ? failedFrames : entry.previousBufferFrames
                     ))
                 }
             }
@@ -381,6 +357,7 @@ public struct WatchdogGuard {
                         logs.append("[Watchdog] CoreAudio 샘플레이트 원상복구 완료 (\(Int(prevHz)) Hz)")
                     } else {
                         remainingLegacySampleRateHz = prevHz
+                        remainingLegacyBufferFrames = journal.previousBufferFrames
                         logs.append("[Watchdog 경고] CoreAudio 샘플레이트 원상복구 실패 (\(Int(prevHz)) Hz)")
                     }
                 }
@@ -448,11 +425,16 @@ public struct WatchdogGuard {
                 modifiedPressAndHold: false,
                 enabledFocusShortcut: remainingFocusShortcut
             )
-            try? saveJournal(remainingJournal, to: journalURL)
-        } else {
-            try? FileManager.default.removeItem(at: journalURL)
+            do { try saveJournal(remainingJournal, to: journalURL) }
+            catch { logs.append("[Watchdog 경고] 복구 기록 갱신 실패. 이전 원본을 유지합니다.") }
+            return Recovery(state: .pending, logs: logs)
         }
-        return logs
+        do { try FileManager.default.removeItem(at: journalURL) }
+        catch {
+            logs.append("[Watchdog 경고] 완료한 복구 기록을 삭제할 수 없습니다.")
+            return Recovery(state: .pending, logs: logs)
+        }
+        return Recovery(state: .restored, logs: logs)
     }
 
     public static func saveJournal(_ journal: SystemRestoreJournal, to url: URL) throws {

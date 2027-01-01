@@ -416,6 +416,26 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
     public var captureZeroBiasMs: Double
     /// Whether this saved timing was measured under a verified tight-CI Step-1 `B₀` (`false` = unverified legacy/manual/env-mismatch).
     public var isBaselineVerified: Bool?
+    /// Independent of the quality of the display calibration. Old files have no source.
+    public enum TimingSource: String, Codable, Sendable { case measured, manual, converted }
+    public var timingSource: TimingSource?
+
+    private var sourceRank: Int {
+        switch timingSource {
+        case .measured: return 3
+        case nil where (lastSampleCount ?? 0) > 0: return 2
+        case .manual, nil: return 1
+        case .converted: return 0
+        }
+    }
+
+    fileprivate static func preferredReference(_ a: Self, _ b: Self) -> Bool {
+        func quality(_ value: Bool?) -> Int { value == true ? 2 : value == nil ? 1 : 0 }
+        let aq = quality(a.isBaselineVerified), bq = quality(b.isBaselineVerified)
+        if aq != bq { return aq > bq }
+        if a.sourceRank != b.sourceRank { return a.sourceRank > b.sourceRank }
+        return a.updatedAt > b.updatedAt
+    }
     public var lastMeasuredMeanMs: Double?
     public var lastMeasuredJitterMs: Double?
     public var lastSampleCount: Int?
@@ -434,6 +454,7 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
         noteOutputTimingMs: Int = 0,
         captureZeroBiasMs: Double = 0.0,
         isBaselineVerified: Bool? = nil,
+        timingSource: TimingSource? = nil,
         lastMeasuredMeanMs: Double? = nil,
         lastMeasuredJitterMs: Double? = nil,
         lastSampleCount: Int? = nil,
@@ -451,6 +472,7 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
         self.noteOutputTimingMs = noteOutputTimingMs
         self.captureZeroBiasMs = captureZeroBiasMs
         self.isBaselineVerified = isBaselineVerified
+        self.timingSource = timingSource
         self.lastMeasuredMeanMs = lastMeasuredMeanMs
         self.lastMeasuredJitterMs = lastMeasuredJitterMs
         self.lastSampleCount = lastSampleCount
@@ -545,6 +567,9 @@ public enum DeviceSyncRecommendation: Sendable, Equatable {
         case .convertedFromReference(let timing, let ref, let deltaMs, _, let displayMatched):
             let sign = timing > 0 ? "+\(timing)" : "\(timing)"
             let deltaStr = String(format: "%+.1fms", deltaMs)
+            if ref.timingSource == .converted {
+                return "임시 환산: 판정 타이밍 \(sign) (저장된 환산값 기준 · 직접 측정 권장)"
+            }
             if ref.isBaselineVerified == false {
                 return "임시 환산: 판정 타이밍 \(sign) (미검증 B₀ 프로필 기준 · 오디오 \(deltaStr), 1단계 재교정 권장)"
             }
@@ -812,7 +837,7 @@ public struct SyncProfileStore {
         if let exact {
             let comparableLatency = latencyForProfileModel(exact)
             let bufferDeltaMs = comparableLatency - exact.measuredAudioLatencyMs
-            let isExactVerified = (exact.isBaselineVerified == true)
+            let isExactVerified = exact.isBaselineVerified == true && exact.timingSource != .converted
             // If ASIO buffer size or driver latency changed on the same device (>= 0.5ms), convert automatically!
             if abs(bufferDeltaMs) >= 0.5 {
                 let converted = exact.judgmentTiming - Int(bufferDeltaMs.rounded())
@@ -844,16 +869,10 @@ public struct SyncProfileStore {
             return .exactSaved(exact)
         }
 
-        // Strict verification priority within each environment tier:
-        // explicit verified (`true`) > unrecorded manual/legacy (`nil`) > explicitly unverified (`false`).
-        let verifiedProfiles = sortedProfiles.filter { $0.isBaselineVerified == true }
-        let unrecordedProfiles = sortedProfiles.filter { $0.isBaselineVerified == nil }
-        let unverifiedProfiles = sortedProfiles.filter { $0.isBaselineVerified == false }
-
+        // Preserve exact matches above. Only rank the sources for a new environment.
+        let references = profiles.sorted(by: DeviceSyncProfile.preferredReference)
         func pickBestReference(matching predicate: (DeviceSyncProfile) -> Bool) -> DeviceSyncProfile? {
-            verifiedProfiles.first(where: predicate)
-                ?? unrecordedProfiles.first(where: predicate)
-                ?? unverifiedProfiles.first(where: predicate)
+            references.first(where: predicate)
         }
 
         let reference: DeviceSyncProfile? =
@@ -878,7 +897,7 @@ public struct SyncProfileStore {
         let isRefVerified = (ref.isBaselineVerified == true)
         let displayMatched = (sameScreen(ref) && ref.displayRefreshHz == displayRefreshHz && backendMatches(ref))
             && !isLegacyCrossModel
-            && isRefVerified
+            && isRefVerified && ref.timingSource != .converted
         return .convertedFromReference(
             recommendedJudgmentTiming: clamped,
             referenceProfile: ref,

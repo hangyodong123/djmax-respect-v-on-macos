@@ -381,19 +381,34 @@ public enum LauncherPaths {
         appSupportURL.appendingPathComponent("last-hud-session.log", isDirectory: false)
     }
 
-    public static func loadConfig() -> LauncherConfig {
-        guard let data = try? Data(contentsOf: configFileURL),
-              let decoded = try? JSONDecoder().decode(LauncherConfig.self, from: data) else {
-            return LauncherConfig()
-        }
-        return decoded
+    // A missing file means first launch. Never persist fallback defaults over a file
+    // we cannot read, including newer versions with unfamiliar enum cases.
+    private static func validatedConfig(at url: URL) throws -> (config: LauncherConfig, bytes: Data)? {
+        let bytes: Data
+        do { bytes = try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+        return (try JSONDecoder().decode(LauncherConfig.self, from: bytes), bytes)
     }
 
-    public static func saveConfig(_ config: LauncherConfig) throws {
-        try FileManager.default.createDirectory(at: appSupportURL, withIntermediateDirectories: true)
+    package static func readConfig(at url: URL = configFileURL) throws -> LauncherConfig? {
+        try validatedConfig(at: url)?.config
+    }
+
+    public static func loadConfig() -> LauncherConfig {
+        (try? readConfig()) ?? LauncherConfig()
+    }
+
+    public static func saveConfig(_ config: LauncherConfig, to url: URL = configFileURL) throws {
+        let previous = try validatedConfig(at: url)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(config)
-        try data.write(to: configFileURL, options: .atomic)
+        if let previous {
+            guard previous.bytes != data else { return }
+            let backup = url.deletingPathExtension().appendingPathExtension("previous.json")
+            try previous.bytes.write(to: backup, options: .atomic)
+        }
+        try data.write(to: url, options: .atomic)
     }
 }

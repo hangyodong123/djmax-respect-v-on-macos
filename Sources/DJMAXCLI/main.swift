@@ -17,6 +17,13 @@ struct DJMAXCLI {
             exit(1)
         }
         defer { withExtendedLifetime(lease) {} }
+        if ["launch", "init-bottle", "install-steam", "doctor"].contains(subcommand) {
+            do { _ = try LauncherPaths.readConfig() }
+            catch {
+                print("오류: config.json을 읽을 수 없습니다. 원본을 유지합니다. \(error.localizedDescription)")
+                exit(1)
+            }
+        }
         switch subcommand {
         case "doctor":
             runDoctor()
@@ -25,11 +32,13 @@ struct DJMAXCLI {
         case "init-bottle":
             runInitBottle()
         case "recover":
-            let logs = WatchdogGuard.recoverIfNeeded()
-            if logs.isEmpty {
+            let recovery = WatchdogGuard.recoverSession()
+            let logs = recovery.logs
+            if recovery.state == .clean {
                 print("복구할 이전 세션 변경 사항이 없습니다 (정상 상태).")
             } else {
                 logs.forEach { print($0) }
+                if !recovery.complete { exit(1) }
             }
         case "install-steam":
             await runInstallSteam()
@@ -197,6 +206,7 @@ struct DJMAXCLI {
 
     private static func runLaunch(steamOnly: Bool) async {
         let cfg = LauncherPaths.loadConfig()
+        var launchFailed = false
         var activity: NSObjectProtocol?
         if !steamOnly {
             if cfg.engineTrack == .stockBaseline || !cfg.rawKeyFastpath {
@@ -228,18 +238,7 @@ struct DJMAXCLI {
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                 }
             } else {
-                var gamePID: Int32?
-                for _ in 0..<120 {
-                    if let pid = BottleManager.matchingProcessIDs(matching: "DJMAX RESPECT V.exe").first {
-                        gamePID = pid
-                        break
-                    }
-                    if !proc.isRunning && !BottleManager.isProcessRunning(matching: "steam.exe") {
-                        break
-                    }
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                }
-                if let pid = gamePID {
+                if let pid = await BottleManager.waitForGameStart(launcher: proc) {
                     let boost = BottleManager.boostWineGameProcessPriorityDetailed()
                     boost.logs.forEach { print($0) }
                     let isolator = BottleManager.SteamHelperIsolator(initialPIDs: boost.isolatedHelperPIDs)
@@ -248,10 +247,12 @@ struct DJMAXCLI {
                         _ = isolator.isolateNewlySpawned()
                     }
                 } else {
-                    proc.waitUntilExit()
+                    launchFailed = true
+                    print("DJMAX 실행을 확인하지 못했습니다. Steam 로그인과 업데이트를 확인한 뒤 다시 실행해 주세요.")
                 }
             }
         } catch {
+            launchFailed = true
             print("오류: \(error.localizedDescription)")
         }
 
@@ -259,11 +260,12 @@ struct DJMAXCLI {
             let restoreLogs = WatchdogGuard.recoverIfNeeded()
             restoreLogs.forEach { print($0) }
             BottleManager.restoreSteamWebHelperPriority()
-            BottleManager.cleanupOrphanedWineDevices()
+            if !launchFailed { BottleManager.cleanupOrphanedWineDevices() }
             if let activity {
                 InputOptimizer.endLatencyCriticalActivity(activity)
             }
         }
+        if launchFailed { exit(1) }
     }
 
     private static func centerGameIfEnabled(pid: pid_t, config: LauncherConfig) async {
@@ -292,23 +294,19 @@ struct DJMAXCLI {
             return
         }
 
-        let holePct = report.expectedFrameSpan > 0
-            ? (Double(report.missingFrameHoles) / Double(report.expectedFrameSpan) * 100.0)
-            : 0.0
         let p999Text = report.intervalP999Ms.map { String(format: "%.2fms", $0) } ?? "표본 부족 (<1000)"
 
-        print(String(format: "  • 수집 로그 / 표본   : 유효 %d/%d줄 · 관측 %d / 번호 범위 %d",
-                     report.validLineCount, report.logLineCount, report.collectedSamples, report.expectedFrameSpan))
-        if report.hasMissingSamples {
-            print(String(format: "  • 로그 무결성        : 번호 공백 %d개 (%.2f%%, Metal HUD 로깅 누락 가능성 · 화면 드랍과 다름)",
-                         report.missingFrameHoles, holePct))
-        } else {
-            print("  • 로그 무결성        : 번호 공백 0개 (연속 정상)")
+        print("  • 수집 로그 / 표본   : 유효 \(report.validLineCount)/\(report.logLineCount)줄 · 관측 \(report.collectedSamples)개")
+        if report.numberingBreaks > 0 {
+            print("  • 번호 불연속 경계   : \(report.numberingBreaks)/\(report.comparedBoundaries)곳 (이 중 표본 수의 2배 증가 \(report.doubleStepBoundaries)곳)")
+            print("    번호 증가량이 표본 수와 다릅니다. 번호만으로 로그 유실률이나 화면 드롭률을 계산할 수 없습니다.")
+        } else if report.comparedBoundaries > 0 {
+            print("  • 로그 번호          : 비교 가능한 묶음 경계에서 연속")
         }
         if report.malformedLineCount > 0 || report.sequenceAnomalyCount > 0 || report.hasMixedPIDs {
             var warnings: [String] = []
             if report.malformedLineCount > 0 { warnings.append("손상·헤더전용 줄 \(report.malformedLineCount)개 제외") }
-            if report.sequenceAnomalyCount > 0 { warnings.append("프레임 번호 역행·중복 \(report.sequenceAnomalyCount)회") }
+            if report.sequenceAnomalyCount > 0 { warnings.append("시작 번호가 예상보다 작은 경계 \(report.sequenceAnomalyCount)회") }
             if report.hasMixedPIDs { warnings.append("복수 PID 혼입 (\(report.detectedPIDs.joined(separator: ", "))) -> --pid 지정 권장") }
             print("  • 무결성 경고        : \(warnings.joined(separator: " · "))")
         }
@@ -316,7 +314,8 @@ struct DJMAXCLI {
         print(String(format: "  • 프레임 간격 분포   : p50 %.2fms · p95 %.2fms · p99 %.2fms · p99.9 %@ · 최대 %.2fms",
                      report.intervalMedianMs, report.intervalP95Ms, report.intervalP99Ms, p999Text, report.intervalMaxMs))
         print("  • 긴 프레임 이벤트   : >8.33ms \(report.over8_33ms)회 · >12.50ms \(report.over12_50ms)회 · ≥16.67ms \(report.atLeast16_67ms)회 (>16.67ms \(report.over16_67ms)회) · >25.00ms \(report.over25_00ms)회 · >33.33ms \(report.over33_33ms)회")
-        print("  • ≥16.67ms 최장 연속 : \(report.longestConsecutive16_67ms)프레임")
+        let partial = report.numberingBreaks > 0 || report.malformedLineCount > 0
+        print("  • ≥16.67ms 최장 연속 : \(report.longestConsecutive16_67ms)표본" + (partial ? " (확인된 범위만 · 불연속 경계 제외)" : ""))
         if report.gpuMedianMs > 0 || report.gpuP99Ms > 0 {
             print(String(format: "  • GPU 렌더 시간      : p50 %.2fms · p99 %.2fms", report.gpuMedianMs, report.gpuP99Ms))
         }
@@ -329,6 +328,11 @@ struct DJMAXCLI {
         }
         if compareMinutes {
             if let summary = report.minuteSummary {
+                if let group = summary.recurringLongGaps {
+                    print(String(format: "  • 25ms 이상 반복 간격 : 매분 00·30초 기준 %.3f~%.3f초 부근에서 %d개 구간",
+                                 Double(group.startMs) / 1000, Double(group.endMs) / 1000, group.cycles))
+                    print("    30초 단위로 겹쳐 본 종료 시각입니다. 메뉴·로딩 포함, 매번 발생하거나 특정 앱이 원인이라는 의미는 아닙니다.")
+                }
                 let minute = summary.counts(minuteStart: true)
                 let control = summary.counts(minuteStart: false)
                 if minute.total > 0 && control.total > 0 {

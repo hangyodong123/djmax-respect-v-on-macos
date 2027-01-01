@@ -38,7 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func restoreSession() {
-        _ = WatchdogGuard.recoverIfNeeded()
+        model?.restoreSystemSettings()
         BottleManager.restoreSteamWebHelperPriority()
         BottleManager.cleanupOrphanedWineDevices()
     }

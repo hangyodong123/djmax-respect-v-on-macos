@@ -12,11 +12,20 @@ swift build --disable-sandbox -c release --package-path "$ROOT_DIR"
 
 BIN_DIR="$(swift build --disable-sandbox -c release --package-path "$ROOT_DIR" --show-bin-path)"
 
+# Move a Wine window once without requiring macOS Accessibility permission.
+if ! command -v x86_64-w64-mingw32-gcc >/dev/null; then
+    echo "Missing window helper compiler. Run brew install mingw-w64." >&2
+    exit 1
+fi
+x86_64-w64-mingw32-gcc -Os -s -mwindows -Wall -Wextra -Wl,--no-insert-timestamp \
+    "$ROOT_DIR/driver/window-center/center.c" -o "$BIN_DIR/window-center.exe" -luser32
+
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$BIN_DIR/DJMAXLauncher" "$APP_DIR/Contents/MacOS/DJMAXLauncher"
 cp "$BIN_DIR/djmax-cli" "$APP_DIR/Contents/Resources/djmax-cli"
+cp "$BIN_DIR/window-center.exe" "$APP_DIR/Contents/Resources/window-center.exe"
 cp "$ROOT_DIR/scripts/install-engine.sh" "$APP_DIR/Contents/Resources/install-engine.sh"
 if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
     cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
@@ -45,9 +54,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.9</string>
+    <string>0.2.10</string>
     <key>CFBundleVersion</key>
-    <string>11</string>
+    <string>15</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>

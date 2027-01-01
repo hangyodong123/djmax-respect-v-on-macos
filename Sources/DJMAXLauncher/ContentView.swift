@@ -19,6 +19,8 @@ final class LauncherViewModel: ObservableObject {
     @Published var engineInstallPhase: String?
     @Published var engineInstallFraction: Double?
     @Published var showAdvancedSettings: Bool = false
+    @Published var showLaunchReview = false
+    private var launchAfterReview = false
     @Published var showInGameGuidePopover: Bool = false
     @Published var showSyncCalibratorSheet: Bool = false
     @Published var syncProfiles: [DeviceSyncProfile] = []
@@ -485,8 +487,7 @@ final class LauncherViewModel: ObservableObject {
     }
 
     func launchGame(_ mode: SteamLaunchMode) {
-        guard !isBusy && !isGameRunning else { return }
-        let steamOnly = mode == .steamOnly
+        guard !isBusy && !isGameRunning && !ownsSession else { return }
         if mode == .purchase {
             guard !BottleManager.isProcessRunning(matching: "DJMAX RESPECT V.exe"),
                   !BottleManager.isProcessRunning(matching: "steam.exe"),
@@ -501,6 +502,40 @@ final class LauncherViewModel: ObservableObject {
             launchNotice = error.localizedDescription
             return
         }
+        if config.shouldReviewApps(for: mode) {
+            launchAfterReview = false
+            isBusy = true
+            showLaunchReview = true
+            return
+        }
+        startSession(mode)
+    }
+
+    func approveGameLaunch() {
+        guard showLaunchReview else { return }
+        launchAfterReview = true
+        showLaunchReview = false
+    }
+
+    func finishLaunchReview() {
+        guard isBusy, ownsSession, !isGameRunning else { return }
+        isBusy = false
+        defer { launchAfterReview = false }
+        guard launchAfterReview else {
+            sessionLease = nil
+            return
+        }
+        // An external Steam session may have launched the game while we waited.
+        guard !BottleManager.isProcessRunning(matching: "DJMAX RESPECT V.exe") else {
+            sessionLease = nil
+            launchNotice = LauncherLease.Failure.gameRunning.localizedDescription
+            return
+        }
+        startSession(.game)
+    }
+
+    private func startSession(_ mode: SteamLaunchMode) {
+        let steamOnly = mode == .steamOnly
         if mode != .purchase { saveConfig() }
         isPurchaseSession = mode == .purchase
         isGameRunning = true
@@ -709,18 +744,12 @@ final class LauncherViewModel: ObservableObject {
     /// merely because Steam started a process that exited before showing a game.
     private func prepareGameWindow(pid: Int32, mode: SteamLaunchMode, config: LauncherConfig) async -> Bool {
         guard pid > 0 else { return false }
-        var ready = false
-        for _ in 0..<30 {
-            guard !Task.isCancelled, kill(pid, 0) == 0 || errno != ESRCH else { return false }
-            if hasVisibleMainWindow(for: pid) {
-                ready = true
-                break
-            }
-            do { try await Task.sleep(for: .milliseconds(500)) } catch { return false }
-        }
+        let startup = await GameWindowPlacement.prepare(pid: pid, config: config)
+        guard !Task.isCancelled, kill(pid, 0) == 0 || errno != ESRCH else { return false }
+        if let message = startup.message { appendLog(message) }
         refreshTelemetry()
         startGameFocusHandling(gamePID: pid, config: config, mode: mode)
-        guard ready else {
+        guard startup.ready else {
             appendLog("[화면] 게임 창을 확인하지 못해 다른 앱을 숨기지 않았습니다.")
             return false
         }
@@ -729,23 +758,6 @@ final class LauncherViewModel: ObservableObject {
         hideBackgroundAppsForGameplay()
         NSApp.hide(nil)
         return true
-    }
-
-    private func hasVisibleMainWindow(for pid: Int32) -> Bool {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return false
-        }
-        for w in list {
-            guard let ownerPID = w["kCGWindowOwnerPID"] as? Int32, ownerPID == pid,
-                  let layer = w["kCGWindowLayer"] as? Int, layer == 0,
-                  let bounds = w["kCGWindowBounds"] as? [String: Any],
-                  let width = bounds["Width"] as? Double, width >= 640,
-                  let height = bounds["Height"] as? Double, height >= 360 else {
-                continue
-            }
-            return true
-        }
-        return false
     }
 
     private func startGameFocusHandling(gamePID: Int32, config: LauncherConfig, mode: SteamLaunchMode) {
@@ -855,6 +867,9 @@ struct ContentView: View {
         } message: {
             Text(vm.launchNotice ?? "")
         }
+        .sheet(isPresented: $vm.showLaunchReview, onDismiss: vm.finishLaunchReview) {
+            LaunchAppReviewSheet(launch: vm.approveGameLaunch)
+        }
         .sheet(isPresented: $vm.showSyncCalibratorSheet, onDismiss: { vm.refreshTelemetry() }) {
             SyncCalibratorView(
                 hardware: vm.hardware,
@@ -955,6 +970,7 @@ struct ContentView: View {
 
     private var syncRecommendationBanner: some View {
         let rec = vm.currentSyncRecommendation
+        let choices = vm.audioTelemetry.flatMap { rec.optionsForNewOutput(name: $0.deviceName, uid: $0.deviceUID) }
         let accentColor: Color = {
             switch rec {
             case .exactSaved(let p): return p.isBaselineVerified == false ? .orange : .green
@@ -967,7 +983,7 @@ struct ContentView: View {
             Image(systemName: "metronome.fill")
                 .font(.callout)
                 .foregroundStyle(accentColor)
-            Text(rec.summaryBadgeText)
+            Text(choices?.summary ?? rec.summaryBadgeText)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -981,7 +997,8 @@ struct ContentView: View {
                     .clipShape(Capsule())
             }
             Spacer()
-            Button(rec.suggestedJudgmentTiming == nil ? "정밀 영점 측정 · 등록" : "영점 재측정 / 프로필 관리") {
+            Button(choices != nil ? "판정값 선택 / 직접 측정" :
+                   (rec.suggestedJudgmentTiming == nil ? "정밀 영점 측정 · 등록" : "영점 재측정 / 프로필 관리")) {
                 vm.showSyncCalibratorSheet = true
             }
             .controlSize(.small)
@@ -1141,7 +1158,7 @@ struct ContentView: View {
                     "디스플레이 모드: Windowed (창모드 · 전체화면 대비 판정 안정적)",
                     "해상도: 모니터 크기에 맞는 16:9 권장 (1280×720 · 1600×900 · 1920×1080 / 16:10은 1280×800)",
                     "초당 프레임 제한 (내장 120Hz): 120 fps (저발열·기본) 또는 240 fps (최소 지연)",
-                    "초당 프레임 제한 (외장 144Hz↑): Unlimited (무제한) 또는 240 fps 권장",
+                    "초당 프레임 제한 (외장 144Hz↑): Unlimited에서 끊김이 생기면 240 fps로 변경해 보세요",
                     "런처 수동 주사율: '제한 없음' 유지"
                 ]
             )
@@ -1165,7 +1182,7 @@ struct ContentView: View {
             guideRow(
                 section: "macOS 집중 모드 (알림 끊김 차단)",
                 items: [
-                    "고급 설정의 '게임 중 방해 금지 모드 (단축어 연동)'을 켜면 게임 실행·종료에 맞춰 자동 ON/OFF 됩니다",
+                    "고급 설정 → 사용자 편의 옵션에서 ‘게임 중 방해 금지 모드 자동화’를 켜면 게임 실행·종료에 맞춰 자동으로 전환됩니다",
                     "단축어 앱에 '\(InputOptimizer.focusOnShortcutName)'(끔 때까지 켬)와 '\(InputOptimizer.focusOffShortcutName)'(끔) 2개만 만들어 두세요",
                     "단축어를 안 쓰실 때는 플레이 전 상단 제어 센터에서 방해 금지 모드를 직접 켜 두시면 됩니다"
                 ]
@@ -1184,7 +1201,7 @@ struct ContentView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("• 다른 창이나 PiP가 게임을 가리면 출력 방식이 바뀔 수 있습니다. 고급 설정에서 실행 및 복귀 시 창 숨기기를 선택할 수 있습니다.")
+                Text("• 다른 창이나 PiP가 게임을 가리면 출력 방식이 바뀔 수 있습니다. 고급 설정 → 사용자 편의 옵션에서 실행 및 복귀 시 창 숨기기를 선택할 수 있습니다.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1295,7 +1312,59 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
-    // MARK: - Collapsible Expert / Debug Section
+    // MARK: - Advanced settings
+
+    private var convenienceSettings: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("사용자 편의 옵션")
+                .font(.subheadline.bold())
+
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("게임 실행 시 창을 화면 중앙에 배치", isOn: vm.directBinding(\.centerGameWindowOnLaunch))
+                        .disabled(vm.isGameRunning)
+                        .help("창모드에서 게임 창이 열린 모니터의 중앙으로 한 번만 옮깁니다. 이후에는 자유롭게 이동할 수 있습니다.")
+
+                    Toggle("게임 실행 시 다른 앱 창 숨기기", isOn: vm.directBinding(\.hideOtherAppsOnLaunch))
+                        .disabled(vm.isGameRunning)
+                        .help("다른 앱의 창을 한 번 숨깁니다. 앱의 백그라운드 작업은 계속될 수 있습니다. Dock이나 Cmd+Tab으로 다시 열 수 있습니다.")
+
+                    if vm.config.hideOtherAppsOnLaunch {
+                        Toggle("게임 복귀 시 다시 연 앱도 숨기기", isOn: vm.directBinding(\.rehideAppsOnGameReturn))
+                            .padding(.leading, 18)
+                            .disabled(vm.isGameRunning)
+                            .help("게임을 떠나 사용한 앱만 복귀할 때 숨깁니다. 앱의 모든 창에 적용됩니다. Steam 결제용 세션에서는 동작하지 않습니다.")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("게임 실행 전 종료할 앱 묻기", isOn: vm.directBinding(\.askBeforeGameLaunch))
+                        .disabled(vm.isBusy || vm.isGameRunning)
+                        .help("DJMAX 실행 전에 현재 열려 있는 앱에서 직접 선택합니다. 선택은 저장되지 않으며 Steam만 열거나 결제할 때는 묻지 않습니다.")
+
+                    Toggle("게임 중 방해 금지 모드 자동화 (Apple 단축어 연동)", isOn: vm.directBinding(\.autoFocusModeWithShortcuts))
+                        .help("실제 게임 실행·종료에 맞춰 '\(InputOptimizer.focusOnShortcutName)' / '\(InputOptimizer.focusOffShortcutName)' 단축어를 호출합니다. Wine 창으로 전환돼도 집중 모드가 풀리지 않습니다.")
+
+                    if vm.config.autoFocusModeWithShortcuts {
+                        HStack(spacing: 8) {
+                            Text("‘\(InputOptimizer.focusOnShortcutName)’와 ‘\(InputOptimizer.focusOffShortcutName)’ 필요")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button("단축어 앱 열기") {
+                                NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Shortcuts.app"))
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption2)
+                        }
+                        .padding(.leading, 18)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
 
     private var advancedSettingsDisclosure: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1310,7 +1379,7 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                         .rotationEffect(.degrees(vm.showAdvancedSettings ? 90 : 0))
                         .frame(width: 12)
-                    Label("고급 설정 (전문가 / 디버그용)", systemImage: "gearshape.2")
+                    Label("고급 설정", systemImage: "gearshape.2")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -1322,142 +1391,139 @@ struct ContentView: View {
 
             if vm.showAdvancedSettings {
                 VStack(alignment: .leading, spacing: 14) {
-                Divider().padding(.vertical, 4)
-
-                HStack(alignment: .top, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("엔진 · 사운드 세부 제어")
-                            .font(.subheadline.bold())
-
-                        Picker("엔진 트랙", selection: vm.engineTrackBinding()) {
-                            ForEach(EngineTrack.allCases) { track in
-                                Text(track.displayName).tag(track)
-                            }
-                        }
-
-                        let isBaseline = vm.config.engineTrack == .stockBaseline
-
-                        Picker("오디오 백엔드", selection: vm.customBinding(\.audioBackend)) {
-                            ForEach(AudioBackendMode.allCases) { mode in
-                                Text(mode.displayName).tag(mode)
-                            }
-                        }
-                        .disabled(isBaseline)
-
-                        Picker("세부 버퍼 수치", selection: vm.customBinding(\.latencyPreset)) {
-                            ForEach(LatencyPreset.allCases) { preset in
-                                Text(preset.displayName).tag(preset)
-                            }
-                        }
-                        .disabled(isBaseline)
-
-                        if isBaseline {
-                            Label("Baseline 순정 엔진은 MacCoreASIO 및 커스텀 저지연 버퍼 패치를 지원하지 않아 WASAPI 기본값으로 고정됩니다.", systemImage: "info.circle")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        Toggle("48,000 Hz 원음 샘플레이트 잠금", isOn: vm.customBinding(\.lockSampleRate48k))
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("키보드 · 렌더링 · 디버그 토글")
-                            .font(.subheadline.bold())
-
-                        Picker("수동 주사율 제한 (DXMT)", selection: vm.customBinding(\.targetRefreshRate)) {
-                            Text("제한 없음 (권장 · Direct 허용)").tag(0)
-                            Text("60 Hz (저발열 · 약수)").tag(60)
-                            Text("120 Hz (Composited 주의)").tag(120)
-                            Text("144 Hz (외장 144Hz 모니터용)").tag(144)
-                            Text("240 Hz (외장 240Hz 모니터용)").tag(240)
-                        }
-                        .help("DXMT 프레임 페이싱을 켜면 macOS 하드웨어 직결(Direct)이 풀릴 수 있어, 평소엔 '제한 없음'을 두고 인게임 FPS(120 또는 240 fps)로 조절하는 것을 권장합니다.")
-
-                        Toggle("영문(ABC) 입력기 잠금 & 키 길게 누르기 차단 (한글 채팅 시 해제)", isOn: vm.customBinding(\.lockASCIIInputSource))
-
-                        Toggle("winemac.drv 키 입력 직결 패스트패스 (지연·타이머 병합 차단)", isOn: vm.customBinding(\.rawKeyFastpath))
-                            .disabled(vm.config.engineTrack == .stockBaseline)
-                            .help("일반 키와 좌·우 Shift를 NSApplication 메뉴 탐색 없이 직결하고, 게임 내부의 macOS App Nap과 타이머 병합을 해제합니다.")
-
-                        Toggle("XDR/HDR 합성 우회 (dxgi.forceSDR)", isOn: vm.customBinding(\.forceSDR))
-
-                        Toggle("초기 세팅 시 창모드(Windowed) 안전 고정 (화이트스크린 방지)", isOn: vm.customBinding(\.borderlessWindowed))
-                            .help("Bottle 초기화 또는 'Bottle 레지스트리 재적용' 실행 시 안전한 창모드(Windowed)로 고정합니다. 평소 게임 실행 시에는 인게임 화면 설정을 덮어쓰지 않습니다.")
-
-                        Toggle("Apple VideoToolbox 하드웨어 BGA 가속", isOn: vm.customBinding(\.hardwareBGADecoding))
-
-                        Toggle("Steam 백그라운드 크로미움 경량화", isOn: vm.customBinding(\.lightweightSteamMode))
-
-                        Toggle("게임 실행 시 다른 앱 창 숨기기", isOn: vm.directBinding(\.hideOtherAppsOnLaunch))
-                            .disabled(vm.isGameRunning)
-                            .help("다른 앱의 창을 한 번 숨깁니다. 앱의 백그라운드 작업은 계속될 수 있습니다. Dock이나 Cmd+Tab으로 다시 열 수 있습니다.")
-
-                        if vm.config.hideOtherAppsOnLaunch {
-                            Toggle("게임 복귀 시 다시 연 앱도 숨기기", isOn: vm.directBinding(\.rehideAppsOnGameReturn))
-                                .padding(.leading, 18)
-                                .disabled(vm.isGameRunning)
-                                .help("게임을 떠나 사용한 앱만 복귀할 때 숨깁니다. 앱의 모든 창에 적용됩니다. Steam 결제용 세션에서는 동작하지 않습니다.")
-                        }
-
-                        Toggle("게임 중 방해 금지 모드 자동화 (Apple 단축어 연동)", isOn: vm.directBinding(\.autoFocusModeWithShortcuts))
-                            .help("실제 게임 실행·종료에 맞춰 '\(InputOptimizer.focusOnShortcutName)' / '\(InputOptimizer.focusOffShortcutName)' 단축어를 호출합니다. Wine 창으로 전환돼도 집중 모드가 풀리지 않습니다.")
-
-                        if vm.config.autoFocusModeWithShortcuts {
-                            HStack(spacing: 8) {
-                                Text("단축어 앱에 '\(InputOptimizer.focusOnShortcutName)' · '\(InputOptimizer.focusOffShortcutName)' 생성 필요")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Button("단축어 앱 열기") {
-                                    NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Shortcuts.app"))
-                                }
-                                .buttonStyle(.link)
-                                .font(.caption2)
-                            }
-                            .padding(.leading, 18)
-                        }
-
-                        Toggle("Metal Performance HUD 오버레이 표시 (FPS/프레임 타임 계측)", isOn: vm.directBinding(\.showMetalHUD))
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Divider()
+                    convenienceSettings
+                    Divider()
+                    technicalSettings
+                    advancedActionsAndLog
                 }
-
-                HStack {
-                    Button("Bottle 레지스트리 재적용") {
-                        vm.initializeBottleOnly()
-                    }
-                    .disabled(vm.isBusy || vm.isGameRunning)
-
-                    Button("저장 경로 기본값 복원") {
-                        vm.resetToInternalLibraryFolder()
-                    }
-                    .disabled(vm.isBusy || vm.isGameRunning)
-
-                    Spacer()
-                }
-
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 3) {
-                        ForEach(Array(vm.consoleLogs.enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(.caption2, design: .monospaced))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    .padding(8)
-                }
-                .frame(height: 110)
-                .background(Color(nsColor: .textBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                }
-                .padding(.top, 6)
+                .padding(.top, 10)
             }
         }
         .padding(14)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var technicalSettings: some View {
+        HStack(alignment: .top, spacing: 20) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("엔진 · 사운드 세부 제어")
+                    .font(.subheadline.bold())
+
+                Picker("엔진 트랙", selection: vm.engineTrackBinding()) {
+                    ForEach(EngineTrack.allCases) { track in
+                        Text(track.displayName).tag(track)
+                    }
+                }
+
+                let isBaseline = vm.config.engineTrack == .stockBaseline
+
+                Picker("오디오 백엔드", selection: vm.customBinding(\.audioBackend)) {
+                    ForEach(AudioBackendMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .disabled(isBaseline)
+
+                Picker("세부 버퍼 수치", selection: vm.customBinding(\.latencyPreset)) {
+                    ForEach(LatencyPreset.allCases) { preset in
+                        Text(preset.displayName).tag(preset)
+                    }
+                }
+                .disabled(isBaseline)
+
+                if isBaseline {
+                    Label("Baseline 순정 엔진은 MacCoreASIO 및 커스텀 저지연 버퍼 패치를 지원하지 않아 WASAPI 기본값으로 고정됩니다.", systemImage: "info.circle")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Toggle("48,000 Hz 원음 샘플레이트 잠금", isOn: vm.customBinding(\.lockSampleRate48k))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("키보드 · 렌더링 · 디버그 토글")
+                    .font(.subheadline.bold())
+
+                Picker("수동 주사율 제한 (DXMT)", selection: vm.customBinding(\.targetRefreshRate)) {
+                    Text("제한 없음 (권장 · Direct 허용)").tag(0)
+                    Text("60 Hz (저발열 · 약수)").tag(60)
+                    Text("120 Hz (Composited 주의)").tag(120)
+                    Text("144 Hz (외장 144Hz 모니터용)").tag(144)
+                    Text("240 Hz (외장 240Hz 모니터용)").tag(240)
+                }
+                .help("DXMT 프레임 페이싱을 켜면 macOS 하드웨어 직결(Direct)이 풀릴 수 있어, 평소엔 '제한 없음'을 두고 인게임 FPS(120 또는 240 fps)로 조절하는 것을 권장합니다.")
+
+                Toggle("영문(ABC) 입력기 잠금 & 키 길게 누르기 차단 (한글 채팅 시 해제)", isOn: vm.customBinding(\.lockASCIIInputSource))
+
+                Toggle("winemac.drv 키 입력 직결 패스트패스 (지연·타이머 병합 차단)", isOn: vm.customBinding(\.rawKeyFastpath))
+                    .disabled(vm.config.engineTrack == .stockBaseline)
+                    .help("일반 키와 좌·우 Shift를 NSApplication 메뉴 탐색 없이 직결하고, 게임 내부의 macOS App Nap과 타이머 병합을 해제합니다.")
+
+                Toggle("XDR/HDR 합성 우회 (dxgi.forceSDR)", isOn: vm.customBinding(\.forceSDR))
+
+                Toggle("초기 세팅 시 창모드(Windowed) 안전 고정 (화이트스크린 방지)", isOn: vm.customBinding(\.borderlessWindowed))
+                    .help("Bottle 초기화 또는 'Bottle 레지스트리 재적용' 실행 시 안전한 창모드(Windowed)로 고정합니다. 평소 게임 실행 시에는 인게임 화면 설정을 덮어쓰지 않습니다.")
+
+                Toggle("Apple VideoToolbox 하드웨어 BGA 가속", isOn: vm.customBinding(\.hardwareBGADecoding))
+
+                Toggle("Steam 백그라운드 크로미움 경량화", isOn: vm.customBinding(\.lightweightSteamMode))
+
+                HStack {
+                    Toggle("Metal Performance HUD 표시", isOn: vm.directBinding(\.showMetalHUD))
+                        .help("게임 화면에 FPS와 프레임 시간을 표시하고 분석용 로그를 저장합니다.")
+                    Spacer()
+                    Button("HUD 기록 보기") {
+                        let latest = LauncherPaths.lastHUDLogURL
+                        let dir = HUDLogHistory.directory(for: latest)
+                        let files = [latest, dir].filter { FileManager.default.fileExists(atPath: $0.path) }
+                        if files.isEmpty {
+                            NSWorkspace.shared.open(latest.deletingLastPathComponent())
+                        } else {
+                            NSWorkspace.shared.activateFileViewerSelecting(files)
+                        }
+                    }
+                    .controlSize(.small)
+                    .help("최신 원본과 이전 Steam 세션 최대 5개의 HUD-History 폴더를 Finder에 표시합니다.")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var advancedActionsAndLog: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Button("Bottle 레지스트리 재적용") {
+                    vm.initializeBottleOnly()
+                }
+                .disabled(vm.isBusy || vm.isGameRunning)
+
+                Button("저장 경로 기본값 복원") {
+                    vm.resetToInternalLibraryFolder()
+                }
+                .disabled(vm.isBusy || vm.isGameRunning)
+
+                Spacer()
+            }
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(vm.consoleLogs.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(.caption2, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(8)
+            }
+            .frame(height: 110)
+            .background(Color(nsColor: .textBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
     }
 
     // MARK: - Bottom Launch Bar

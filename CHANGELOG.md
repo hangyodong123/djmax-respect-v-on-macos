@@ -1,5 +1,25 @@
 # 변경 이력 · Release notes
 
+## [v0.2.10](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/tag/v0.2.10) · Build 15
+
+### 한국어
+
+- **고급 설정 → 사용자 편의 옵션**에서 창 중앙 배치, 종료할 앱 선택, 다른 앱 창 숨기기와 방해 금지 자동화를 관리합니다. 창 중앙 배치와 종료할 앱 묻기는 기본으로 켜져 있습니다.
+- **게임 실행 전** 열린 앱 중 종료할 앱을 직접 선택할 수 있습니다. 매번 선택은 비어 있고, 선택한 앱에만 정상 종료를 요청합니다. 창모드로 실행한 게임은 해당 모니터의 중앙으로 한 번 이동합니다.
+- **새 오디오 출력**을 연결하면 기존 판정값과 지연 환산값 중 선택하거나 직접 측정할 수 있습니다. 게임의 F10 설정을 직접 맞춘 뒤 **현재 값 저장**을 누르세요.
+- **Metal HUD**는 최신 원본과 이전 Steam 세션 최대 5개를 보관합니다. **HUD 기록 보기**에서 파일을 확인하세요. 165Hz 화면에서는 `djmax-cli hud-report --session 0 --minutes --hz 165`로 최신 기록에서 매분 00초와 15·30·45초의 프레임 간격을 비교할 수 있습니다.
+- **사용 가이드**에 실제 고급 설정 예시와 위젯, 백그라운드 앱, 인게임 240 fps를 점검하는 방법을 추가했습니다.
+- **업데이트**하려면 게임, Steam, 런처를 종료한 뒤 DMG 안의 앱을 Applications로 옮겨 교체하세요. 기존 v0.2.7 엔진과 저장된 설정을 그대로 사용합니다.
+
+### English
+
+- **Advanced Settings** groups window centering, app selection, hiding background windows and Do Not Disturb under **사용자 편의 옵션**. Centering and the app prompt are on by default.
+- **Before launching**, select which running apps to quit. Each launch starts with an empty selection. The launcher requests a normal quit only for selected apps and centers the game window once on its display.
+- **New audio outputs** let you choose the previous timing, use a latency estimate or measure directly. Match the in-game F10 setting and click **현재 값 저장** to save the profile.
+- **Metal HUD** retains the current raw log and up to five previous Steam sessions. Click **HUD 기록 보기** to reveal the logs in Finder. For a 165 Hz display, use `djmax-cli hud-report --session 0 --minutes --hz 165` to compare minute boundaries with other points in the latest log.
+- **Setup guides** now include an example configuration and tips for testing desktop widgets, background apps and the in-game 240 fps cap.
+- **To update**, quit the game, Steam and the launcher, then replace the app in Applications using the DMG. Keep your existing v0.2.7 engine and settings.
+
 ## [v0.2.9](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/tag/v0.2.9) · Build 11
 
 ### 한국어

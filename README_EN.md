@@ -20,9 +20,9 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 | Area | General Tools (CrossOver, Parallels, etc.) | DJMAX Mac Launcher |
 |---|---|---|
 | **Audio Latency (ASIO)** | Delayed key sounds and clock drift over longer tracks | Built-in **MacCoreASIO** selectable directly in `F10 > SOUND` (plays alongside Discord and YouTube) |
-| **Frame Pacing** | Notifications, HDR switching, and BGA load cause micro-stutters | Blocks compositing interruptions for steady **240fps / 400fps** Direct scanout with hardware-accelerated BGA |
+| **Frame Pacing** | Notifications, HDR switching, and BGA load can cause micro-stutters | Hides other windows, automates Do Not Disturb, and supports hardware-accelerated BGA playback |
 | **Input & Judgment** | IME glitches, App Nap, and Steam background CPU load | Direct fastpath for normal keys and Left/Right Shift, auto-locked English (`ABC`) input, Steam helpers isolated to E-cores |
-| **Sync Calibrator** | Manual trial-and-error whenever switching speakers, earphones, or monitors | Measures per-note `ms` offset during play to recommend optimal timing and auto-converts saved profiles when switching outputs or buffers |
+| **Sync Calibrator** | Manual trial-and-error whenever switching speakers, earphones, or monitors | Measures timing offsets during play and lets you compare saved timing with a latency estimate for new outputs |
 
 ---
 
@@ -52,16 +52,16 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 
 **Requirements**: Apple Silicon Mac (M1 to M4), macOS 14.0+, official Steam copy of DJMAX RESPECT V
 
-1. Download **DJMAX-Launcher-v0.2.9.dmg** from [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest) and drag **DJMAX Launcher.app** into **Applications**.
+1. Download **DJMAX-Launcher-v0.2.10.dmg** from [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest), open it and drag **DJMAX Launcher.app** into **Applications**.
 2. Open the app and click through in order:
    - **One-Click Engine Install** → **One-Click Steam Install** → install game in **Open Steam** → **Launch DJMAX RESPECT V**
 3. Low on internal SSD space? Use **Change Storage Folder (External SSD)...** inside the launcher.
 
 > [!TIP]
-> **Upgrading an existing installation**: Quit DJMAX and Steam completely before replacing the app, then click **엔진 업데이트** (Update Engine) once if shown. Installed games and saved calibration profiles stay intact. ([Release notes](CHANGELOG.md))
+> **To update**, quit DJMAX, Steam and the launcher before replacing the app. Keep the v0.2.7 engine. If an older installation shows **엔진 업데이트** (Update Engine), click it once. Installed games and saved calibration profiles stay intact. ([Release notes](CHANGELOG.md))
 
 > [!NOTE]
-> Because this is a free unsigned open-source app, macOS Gatekeeper may warn on first launch. Click **System Settings > Privacy & Security > Open Anyway**, or run once in Terminal:
+> The public build is ad hoc signed. macOS Gatekeeper may warn on first launch. Click **System Settings > Privacy & Security > Open Anyway**, or run once in Terminal:
 > ```bash
 > xattr -cr "/Applications/DJMAX Launcher.app"
 > ```
@@ -83,6 +83,7 @@ The launcher leaves your Steam settings and Wine registry intact. Use normal lau
 ```bash
 git clone https://github.com/hangyodong123/djmax-respect-v-on-macos.git
 cd djmax-respect-v-on-macos
+brew install mingw-w64  # Build the window positioning helper
 chmod +x scripts/package-app.sh scripts/install-engine.sh scripts/build-custom-engine.sh
 ./scripts/package-app.sh
 cp -R "dist/DJMAX Launcher.app" "/Applications/DJMAX Launcher.app"
@@ -109,6 +110,34 @@ Frame cap and Judgment Timing vary depending on your display refresh rate and au
 > [!TIP]
 > Optimal Judgment Timing varies by earphones, display, and personal timing. Treat the numbers above as examples and calibrate your exact setup with the **Sync Calibrator** below.
 
+### Example advanced settings
+
+These settings are in use on a MacBook Pro with an M4 Pro and an external 165 Hz monitor. Select **자동 최적 모드** (Auto) and expand **고급 설정** (Advanced Settings). The automatic buffer size and frame cap depend on your Mac and Low Power Mode.
+
+![Advanced Settings with window centering, app selection, Do Not Disturb, MacCoreASIO at 64 samples and no DXMT cap](docs/img/launcher-advanced.png)
+
+| Section | Setting | Example value |
+|---|---|---|
+| Convenience | Center game window · Ask which apps to quit · Hide other windows at launch | **On** |
+| | Hide reopened apps when returning to the game | **Off** |
+| | Automate Do Not Disturb | **On** · [Requires two Shortcuts](#additional-guides) |
+| Engine and sound | Engine track | DJMAX Custom Low-Latency |
+| | Audio backend and buffer | MacCoreASIO direct · Ultra Low **64 samples** |
+| | Lock the sample rate to 48,000 Hz | **On** |
+| Keyboard, rendering and debugging | DXMT frame limit | **Unlimited** |
+| | Lock ABC input and disable press-and-hold · Keyboard input fast path | **On** |
+| | Force SDR · Start in Windowed mode on initial setup · VideoToolbox BGA acceleration · Lightweight Steam | **On** |
+| | Metal Performance HUD | **Off** during play · Enable for frame diagnostics |
+
+### If notes stutter during play
+
+If notes briefly stutter on `Unlimited`, **try setting the in-game frame limit to `240 fps` under F10 → DISPLAY**. Leave the launcher's DXMT frame limit at `제한 없음` (unlimited).
+
+Try these checks one at a time and replay the same song after each change.
+
+- **Desktop widgets** such as Batteries refresh periodically. Temporarily remove frequently updated widgets and check whether the stutter improves.
+- **Background apps** such as VPN clients can keep checking for updates or syncing while their windows are hidden. Save your work and quit unused apps before playing. Leave any VPN required for work or security running.
+
 <details>
 <summary><b>📸 View In-Game Settings Screenshots (DISPLAY / GAME / SOUND / CONTROL)</b></summary>
 
@@ -128,7 +157,7 @@ Frame cap and Judgment Timing vary depending on your display refresh rate and au
 
 ## Precision Sync Calibrator
 
-Switching from MacBook built-in speakers to wired earphones or an external monitor shifts audio and display timing enough to throw off your previous Judgment Timing. Click **Sync Calibrator** in the launcher header to measure exact per-note `ms` timing error in the background without adding a game overlay.
+Your preferred timing may change when you switch audio outputs or monitors. Click **Sync Calibrator** in the launcher header to measure exact per-note `ms` timing error in the background without adding a game overlay.
 
 > [!NOTE]
 > The 2-step boundary calibration and Auto-Center workflow are inspired by [DmJudge](https://github.com/rne123/DmJudge), implemented natively for macOS (Swift) with permission from the original author.
@@ -137,15 +166,20 @@ Switching from MacBook built-in speakers to wired earphones or an external monit
 |---|---|---|
 | ![Permission Setup Gate](docs/img/sync-calibrator-permissions.png) | ![Gear and Judgment Line Auto-Detect](docs/img/sync-calibrator-gear.jpg) | ![Step 1 Baseline Calibration Locked](docs/img/sync-calibrator-baseline.png) |
 
+> [!TIP]
+> **Before calibrating**, turn off automatic pause on focus loss in the game options and **Key Guide** in **Custom HUD**. Switching to the launcher can otherwise bring up a pause screen that hides the gear. The opening key guide can also be mistaken for the judgment line.
+
 1. **Grant Permissions (One-Time)**: Allow macOS `Screen Recording` and `Input Monitoring` permissions in the **Sync Calibrator** sheet and reopen the launcher.
-2. **Gear, Judgment Line & Key Setup**: Select your button mode (`4B/5B/6B/8B`) and lane keys (`DFJK` / `DFKL`, etc.), then click **Capture Game Snapshot → Auto-Detect Gear & Judgment Line** on a gameplay screen. *(Wait until the opening key-guide disappears for clean detection.)*
+2. **Gear, Judgment Line & Key Setup**: Select your button mode (`4B/5B/6B/8B`) and lane keys (`DFJK` / `DFKL`, etc.), then click **Capture Game Snapshot → Auto-Detect Gear & Judgment Line** on a gameplay screen. Check that the blue lines match the gear edges and the yellow line matches the judgment line.
 3. **Step 1 — Per-Display Baseline (`B₀`) Calibration**: Turn in-game `FAST/SLOW` ON, pick an easy chart (`MX 10` or below), and play **1 song slightly fast (`20+ FAST`) followed by 1 song slightly slow (`20+ SLOW`)** in one session.
    - *If you don't know your ideal timing yet, mute game audio during Step 1 and visually hit slightly above (FAST) and below (SLOW) the yellow judgment line.*
-4. **Step 2 — Auto-Center & Multi-Song Pooled Zero-Point**: Turn in-game `FAST/SLOW` OFF and play at your normal difficulty. Save directly when within `±5ms`, or accumulate **2 to 5 different songs** to average out per-song chart variance into one pooled zero-point. *(Saved profiles automatically convert audio latency deltas at `1ms` per step when switching outputs or buffers.)*
+4. **Step 2 — Auto-Center & Multi-Song Pooled Zero-Point**: Turn in-game `FAST/SLOW` OFF and play at your normal difficulty. Save directly when within `±5ms`, or accumulate **2 to 5 different songs** to average out per-song chart variance into one pooled zero-point.
 
 > **Using multiple displays**  The launcher stores the judgment line and `B₀` by macOS display identifier and maximum refresh rate. A short identifier distinguishes matching models. For first-time migration of a name-only profile, connect only the original screen if multiple displays have the same name. If an adapter does not provide a unique identifier, moving ports may create a new screen entry. Confirm the line and run Step 1 on each new screen. **이 화면 눈금 초기화** resets only the current screen’s baseline and leaves saved timing values intact.
 >
 > **현재 값 저장** saves the timing for the current audio device and display. The launcher loads the corresponding baseline and timing recommendation when you switch screens. Set the in-game judgment timing manually under **F10 → GAME**.
+>
+> **New audio outputs** start with the reference profile’s timing. Compare it with the latency estimate or go straight to calibration. For example, if the reference is `+18` and the estimated delay increases by 14 ms, you can choose `+18` or `+4`. The estimate assumes your taps follow the entire change in latency. Both outputs can measure the same. Check provisional estimates, especially across displays. Selecting a value only fills in the calibrator. Match F10 in the game and click **Save current value** to store it. A saved profile takes priority for the same display, audio backend and latency. Buffer changes on the same output still use the existing conversion.
 
 ---
 
@@ -158,6 +192,11 @@ Switching from MacBook built-in speakers to wired earphones or an external monit
 
 - **Low Power Mode OFF**: Turn off in `System Settings > Battery` to keep 120Hz ProMotion active.
 - **Sticky Keys & Slow Keys OFF**: Turn off in `System Settings > Accessibility > Keyboard` for clean Shift side-track inputs.
+
+#### Launcher preferences under 고급 설정 → 사용자 편의 옵션
+
+- **Center the game window** — The launcher centers the window once on the display where it opens. You can move it freely afterward. To keep the previous position, turn off **게임 실행 시 창을 화면 중앙에 배치** before launching.
+- **Choose apps to quit before playing** — On by default. Click **DJMAX RESPECT V 실행** to see running desktop apps. Each launch starts with an empty selection. Choose **그대로 실행** to keep them open or **선택 종료 후 실행** to request a normal quit for the selected apps. Save your work first, as this affects all windows of each selected app. After eight seconds you can check again or launch with the remaining apps open. The launcher never forces a quit. Cancelling the game launch does not reopen apps. Turn this off in Advanced Settings with **게임 실행 전 종료할 앱 묻기**. The Steam and purchase buttons skip this step.
 - **Background windows** — In Advanced Settings, enable **게임 실행 시 다른 앱 창 숨기기** to reveal **게임 복귀 시 다시 연 앱도 숨기기**. The latter is off by default. Enable it before opening Steam to hide apps you switched to when you return to the game. This hides all windows of each affected app across displays. It skips purchase sessions on return. Builds, downloads, or video playback may continue in hidden apps.
 - **Automatic Do Not Disturb (Apple Shortcuts)**: Create two 1-action shortcuts in the **Shortcuts** app and enable Focus Mode Automation in Advanced Settings:
   1. `DJMAX 방해금지 켜기` → **Set Focus** → Turn **Do Not Disturb On** until **Turned Off**
@@ -190,10 +229,16 @@ CLI="/Applications/DJMAX Launcher.app/Contents/Resources/djmax-cli"
 
 "$CLI" doctor        # Check engine, CoreAudio latency, disk space, accessibility keys
 "$CLI" audio-probe   # Measure active output device buffer & stream latency (ms)
+"$CLI" hud-report --list    # 0 is current, 1 is the most recent archive
+"$CLI" hud-report --session 1 --minutes --hz 165  # Compare minute boundaries in the previous session
 "$CLI" hud-report    # Analyze Metal HUD frame intervals (p50/p95/p99/p99.9/max)
 "$CLI" hud-report --hz 165  # Compare Present intervals and paired GPU times with a fixed 165 Hz display
 "$CLI" recover       # Manually restore macOS audio & input settings after a crash
 ```
+
+Starting a fresh Steam session with the HUD enabled moves the previous raw log to `~/Library/Application Support/DJMAXMac/HUD-History/`. **HUD 기록 보기** reveals the current `last-hud-session.log` and up to five previous logs in Finder. Reusing Steam appends to the same file. Use `--pid PID` to select a game process. Review raw logs for other Wine diagnostics and local paths before sharing.
+
+`--minutes` estimates frame times from batch timestamps and Present intervals. It counts 100 ms windows with an interval of at least 12 ms at the start of each minute and compares them with seconds 15, 30 and 45. Each window needs at least five samples and coverage in both the first and last 25 ms. Select one PID. Add `--hz` to count windows containing an interval that matches one refresh period (6.06 ms at 165 Hz). A match alone cannot establish a missed refresh or a change of presentation mode.
 
 Use the fixed monitor refresh rate for `--hz`. The command reads an existing log after gameplay. Long Present intervals can include menus and loading and do not measure missed display refreshes. Check `Direct` or `Composited` separately at the top of the HUD while playing.
 

@@ -534,16 +534,9 @@ public struct BottleManager {
         return false
     }
 
-    /// Opens `last-hud-session.log` cleanly: creates/truncates in place for a fresh Steam session,
-    /// or opens for appending without replacing the inode when reusing a running Steam session.
+    /// Retain previous raw logs without changing the inode of an active Steam session.
     public static func openHUDLogFileHandle(at url: URL, reuseExistingSession: Bool) -> FileHandle? {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let flags: Int32 = reuseExistingSession
-            ? (O_WRONLY | O_CREAT | O_APPEND)
-            : (O_WRONLY | O_CREAT | O_TRUNC | O_APPEND)
-        let fd = open(url.path, flags, 0o644)
-        guard fd >= 0 else { return nil }
-        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        HUDLogHistory.openLog(at: url, reuseExistingSession: reuseExistingSession)
     }
 
     /// Returns true if an existing `steam.exe` process was launched headlessly with `-silent`.
@@ -641,7 +634,7 @@ public struct BottleManager {
         previousStamp != desiredStamp || isSilentBackgroundSteam
     }
 
-    private static func mergeWineLibraryPaths(_ baseEnv: [String: String], wineBin: URL) -> [String: String] {
+    static func mergeWineLibraryPaths(_ baseEnv: [String: String], wineBin: URL) -> [String: String] {
         var env = baseEnv
         let wineLibDir = wineBin.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("lib", isDirectory: true)
         let gstLibDir = wineLibDir.appendingPathComponent("GStreamer.framework/Versions/1.0/lib", isDirectory: true)
@@ -1223,6 +1216,7 @@ public struct MetalHUDReport: Sendable, Equatable {
     public let gpuMedianMs: Double
     public let gpuP99Ms: Double
     public let refreshSummary: HUDRefreshSummary?
+    package let minuteSummary: HUDMinuteSummary?
     public let sessionShaderCompileLines: Int
 }
 
@@ -1250,10 +1244,12 @@ public struct MetalHUDReportParser {
         skipLeadingLines: Int = 0,
         takeLastLines: Int? = nil,
         pidFilter: String? = nil,
-        refreshHz: Double? = nil
+        refreshHz: Double? = nil,
+        compareMinutes: Bool = false
     ) -> MetalHUDReport? {
         let allLines = text.split(whereSeparator: \.isNewline).map(String.init)
-        var hudLines: [(pid: String, payload: String)] = []
+        let dateParser = compareMinutes ? HUDMinuteSummary.timestampParser() : nil
+        var hudLines: [(pid: String, payload: String, end: Date?)] = []
         var sessionShaderLines = 0
 
         for line in allLines {
@@ -1263,7 +1259,8 @@ public struct MetalHUDReportParser {
                     continue
                 }
                 let payload = line[markerRange.upperBound...].trimmingCharacters(in: .whitespaces)
-                hudLines.append((pid: pid, payload: payload))
+                let end = dateParser?.date(from: String(line.prefix(23)))
+                hudLines.append((pid: pid, payload: payload, end: end))
             } else if line.localizedCaseInsensitiveContains("shader") &&
                       (line.localizedCaseInsensitiveContains("compile") || line.localizedCaseInsensitiveContains("pipeline")) {
                 sessionShaderLines += 1
@@ -1290,6 +1287,7 @@ public struct MetalHUDReportParser {
         var intervals: [Double] = []
         var gpuTimes: [Double] = []
         var refreshSummary = refreshHz.flatMap { HUDRefreshSummary(hz: $0) }
+        var minuteSummary = compareMinutes ? HUDMinuteSummary(onePeriodMs: refreshSummary?.onePeriodMs) : nil
 
         for entry in sliced {
             detectedPIDSet.insert(entry.pid)
@@ -1330,6 +1328,7 @@ public struct MetalHUDReportParser {
             }
 
             validLineCount += 1
+            if let end = entry.end { minuteSummary?.record(end: end, pairs: parsedPairs) }
             if let prevEnd = previousEndByPID[entry.pid] {
                 let delta = startFrame - prevEnd
                 if delta > 0 {
@@ -1412,6 +1411,7 @@ public struct MetalHUDReportParser {
             gpuMedianMs: quantile(sortedGPU, 0.50),
             gpuP99Ms: quantile(sortedGPU, 0.99),
             refreshSummary: refreshSummary,
+            minuteSummary: detectedPIDSet.count == 1 && !detectedPIDSet.contains("unknown") ? minuteSummary : nil,
             sessionShaderCompileLines: sessionShaderLines
         )
     }

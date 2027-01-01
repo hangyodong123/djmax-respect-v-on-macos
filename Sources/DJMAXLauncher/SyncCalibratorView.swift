@@ -211,10 +211,7 @@ final class SyncCalibratorViewModel: ObservableObject {
         self.prioritizeGearSetupFirst = !loadedLayout.hasBeenConfigured
         refreshPermissions()
 
-        if let rec = currentRecommendation.suggestedJudgmentTiming {
-            self.currentInGameTiming = rec
-            self.reportPlayedTiming = rec
-        }
+        applyRecommendedTiming()
         self.activeStep = hasLockedZeroBaseline ? .autoCenter : .calibrateBaseline
     }
 
@@ -296,7 +293,7 @@ final class SyncCalibratorViewModel: ObservableObject {
     }
 
     private func applyRecommendedTiming() {
-        let timing = currentRecommendation.suggestedJudgmentTiming ?? 0
+        let timing = outputChoices?.original ?? currentRecommendation.suggestedJudgmentTiming ?? 0
         currentInGameTiming = timing
         reportPlayedTiming = timing
     }
@@ -617,6 +614,11 @@ final class SyncCalibratorViewModel: ObservableObject {
             displayRefreshHz: activeDisplayRefreshHz,
             displayUID: activeDisplayUID
         )
+    }
+
+    var outputChoices: AudioTimingChoices? {
+        guard let audioTelemetry else { return nil }
+        return currentRecommendation.optionsForNewOutput(name: audioTelemetry.deviceName, uid: audioTelemetry.deviceUID)
     }
 
     func existingProfile(for env: SessionEnvironmentSnapshot) -> DeviceSyncProfile? {
@@ -1237,10 +1239,7 @@ final class SyncCalibratorViewModel: ObservableObject {
         }
         cancelSnapshot()
         stopListeningForLaneKey()
-        if let freshAudio = try? AudioOptimizer.probeDefaultOutputDevice() {
-            audioTelemetry = freshAudio
-            onAudioTelemetryUpdated?(freshAudio)
-        }
+        guard confirmCurrentOutput(forMeasurement: true) else { return }
         guard saveLayout() else { return }
         windowProbeToken &+= 1
         if layout.hasBeenConfigured {
@@ -1504,6 +1503,27 @@ final class SyncCalibratorViewModel: ObservableObject {
         }
     }
 
+    /// The system output can change before the parent view receives its device
+    /// notification. Never carry a selected timing into a different profile.
+    private func confirmCurrentOutput(forMeasurement: Bool = false) -> Bool {
+        guard let fresh = try? AudioOptimizer.probeDefaultOutputDevice() else {
+            // A screen/input-only calibration can still run without an audio profile.
+            if forMeasurement && audioTelemetry == nil { return true }
+            errorMessage = "오디오 출력을 확인할 수 없습니다. 연결을 확인한 뒤 다시 시도해 주세요."
+            return false
+        }
+        let previous = currentEnvironmentSnapshot
+        updateEnvironment(hardware: hardware, audioTelemetry: fresh, activeBufferFrames: activeBufferFrames,
+                          activeTargetRefreshRate: activeTargetRefreshRate, activeAudioBackend: activeAudioBackend,
+                          isGameSessionActive: isGameSessionActive)
+        onAudioTelemetryUpdated?(fresh)
+        if previous.environmentKey != currentEnvironmentSnapshot.environmentKey {
+            errorMessage = "오디오 출력 또는 지연이 바뀌었습니다. 새 장치의 판정값을 확인한 뒤 다시 시도해 주세요."
+            return false
+        }
+        return true
+    }
+
     @discardableResult
     func saveCurrentDeviceProfile(
         timing: Int,
@@ -1512,6 +1532,7 @@ final class SyncCalibratorViewModel: ObservableObject {
     ) -> Bool {
         guard layout.selectedDisplayKey == currentDisplayKey else { return false }
         if let report, !canUseAutoCenterReport(report) { return false }
+        if report == nil, !confirmCurrentOutput() { return false }
         let targetEnv = (report != nil ? lastReportEnvironment : nil) ?? currentEnvironmentSnapshot
         let existing = existingProfile(for: targetEnv)
         let resolvedBiasAtZero: Double
@@ -1597,8 +1618,14 @@ final class SyncCalibratorViewModel: ObservableObject {
 
     func deleteProfile(_ profile: DeviceSyncProfile) {
         guard !isBusyMeasuring else { return }
-        profiles.removeAll { $0.id == profile.id }
-        try? SyncProfileStore.saveProfiles(profiles)
+        let remaining = profiles.filter { $0.id != profile.id }
+        do {
+            try SyncProfileStore.saveProfiles(remaining)
+        } catch {
+            errorMessage = "프로필을 삭제하지 못했습니다. \(error.localizedDescription)"
+            return
+        }
+        profiles = remaining
         onProfilesChanged(profiles)
     }
 
@@ -1729,28 +1756,30 @@ struct SyncCalibratorView: View {
 
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    deviceProfileSection
-                    if vm.hasAllRequiredPermissions {
-                        if vm.prioritizeGearSetupFirst {
-                            gearSetupSection
-                            liveMeasurementSection
-                            if let report = vm.lastReport {
-                                analysisReportSection(report)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        deviceProfileSection(scroll: scroll)
+                        VStack(alignment: .leading, spacing: 18) {
+                            if vm.hasAllRequiredPermissions {
+                                if vm.prioritizeGearSetupFirst {
+                                    gearSetupSection
+                                }
+                                liveMeasurementSection
+                                if let report = vm.lastReport {
+                                    analysisReportSection(report)
+                                }
+                                if !vm.prioritizeGearSetupFirst {
+                                    gearSetupSection
+                                }
+                            } else {
+                                permissionGateSection
                             }
-                        } else {
-                            liveMeasurementSection
-                            if let report = vm.lastReport {
-                                analysisReportSection(report)
-                            }
-                            gearSetupSection
                         }
-                    } else {
-                        permissionGateSection
+                        .id("measurement")
                     }
+                    .padding(20)
                 }
-                .padding(20)
             }
         }
         .frame(width: 820, height: 700)
@@ -1806,7 +1835,7 @@ struct SyncCalibratorView: View {
                     badge: "준비",
                     badgeColor: .secondary,
                     title: "기어 · 판정선 · 레인 키 맞추기",
-                    detail: "곡 화면(일시정지 가능)을 띄우고 [스냅샷 가져오기] → [자동 감지]를 누른 뒤, 내 키 배열(DFJK / DFKL 등)이 맞는지 확인하세요."
+                    detail: "기어와 판정선 인식을 위해 ‘포커스 아웃 시 자동 PAUSE’와 Custom HUD의 ‘키 가이드’를 OFF로 권장합니다. 곡 플레이 중 [스냅샷 가져오기] → [자동 감지]를 누르고 키 배열을 확인하세요."
                 )
                 guideStepCard(
                     badge: "1단계",
@@ -1835,7 +1864,7 @@ struct SyncCalibratorView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Label("이어폰 ↔ 스피커 등 오디오 장치를 바꾸면 재측정 없이 1ms 단위로 영점이 자동 환산됩니다.", systemImage: "headphones")
+                Label("새 오디오 출력에서는 기존 값과 지연 환산값 중 선택할 수 있습니다. F10 판정과 맞춘 뒤 2단계로 확인하세요.", systemImage: "headphones")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1872,10 +1901,36 @@ struct SyncCalibratorView: View {
 
     // MARK: - 1. Device Sync Profile & 1ms Auto-Conversion
 
-    private var deviceProfileSection: some View {
+    private func outputChoiceSection(_ choices: AudioTimingChoices, scroll: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("이 출력에 저장된 판정값이 없습니다. \(choices.source) 기준으로 시작값을 선택하세요.")
+                .font(.caption.weight(.semibold))
+            HStack {
+                Button("기존 값 \(formatSigned(choices.original))") {
+                    vm.currentInGameTiming = choices.original
+                }
+                Button("오디오 환산값 \(formatSigned(choices.converted))") {
+                    vm.currentInGameTiming = choices.converted
+                }
+                Button("직접 측정으로 이동") {
+                    withAnimation { scroll.scrollTo("measurement", anchor: .top) }
+                }
+            }
+            .controlSize(.small)
+            .disabled(vm.isBusyMeasuring)
+            if choices.isProvisional {
+                Text("화면 또는 기준 눈금 검증 조건이 달라 임시 값입니다. 직접 측정을 권장합니다.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            Text("선택한 값은 위 입력란에만 반영됩니다. 인게임 F10 판정과 맞춘 뒤 ‘현재 값 저장’을 눌러 주세요.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func deviceProfileSection(scroll: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("현재 연결된 장치 & 자동 영점 환산", systemImage: "headphones")
+                Label("현재 연결된 장치 · 영점 선택", systemImage: "headphones")
                     .font(.headline)
                 Spacer()
                 let bufferPillText: String = {
@@ -1914,7 +1969,7 @@ struct SyncCalibratorView: View {
                                 .clipShape(Capsule())
                         }
                     }
-                    Text(vm.currentRecommendation.summaryBadgeText)
+                    Text(vm.outputChoices?.summary ?? vm.currentRecommendation.summaryBadgeText)
                         .font(.caption)
                         .foregroundStyle(recommendationColor)
                 }
@@ -1941,6 +1996,14 @@ struct SyncCalibratorView: View {
             .padding(12)
             .background(Color(nsColor: .controlBackgroundColor))
             .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            if let choices = vm.outputChoices {
+                outputChoiceSection(choices, scroll: scroll)
+            }
+            if !vm.hasAllRequiredPermissions, let error = vm.errorMessage {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+            }
 
             if !vm.profiles.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
@@ -3812,7 +3875,7 @@ struct SyncCalibratorView: View {
                     vm.captureSnapshot()
                 }
                 .disabled(vm.isBusyMeasuring)
-                .help("실행 중인 DJMAX 창을 캡처해 미리보기에 띄웁니다. 곡 플레이 화면(일시정지 가능)에서 눌러 주세요.")
+                .help("일시정지 화면과 키 가이드가 기어 및 판정선을 가리지 않을 때 곡 플레이 화면을 캡처해 주세요.")
 
                 Button(vm.isAutoDetecting ? "다중 프레임 감지 중..." : "기어 + 판정선 자동 감지") {
                     vm.autoDetectGearBounds()
@@ -3843,7 +3906,7 @@ struct SyncCalibratorView: View {
                                 Image(systemName: "photo.on.rectangle.angled")
                                     .font(.title)
                                     .foregroundStyle(.secondary)
-                                Text("게임을 켜고 곡 플레이 화면(일시정지 가능)에서 '게임 화면 스냅샷 가져오기'를 누르면\n실제 기어 위에 판정선과 레인 위치를 정확히 맞출 수 있습니다.")
+                                Text("곡 플레이 중 ‘게임 화면 스냅샷 가져오기’를 눌러 주세요.\n인게임 옵션에서 ‘포커스 아웃 시 자동 PAUSE’ OFF, Custom HUD에서 ‘키 가이드’ OFF를 권장합니다.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .multilineTextAlignment(.center)

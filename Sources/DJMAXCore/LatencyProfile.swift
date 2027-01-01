@@ -148,8 +148,10 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
     public var lockASCIIInputSource: Bool
     public var showMetalHUD: Bool
     public var borderlessWindowed: Bool
+    public var centerGameWindowOnLaunch: Bool
     public var hardwareBGADecoding: Bool
     public var lightweightSteamMode: Bool
+    public var askBeforeGameLaunch: Bool
     public var hideOtherAppsOnLaunch: Bool
     public var rehideAppsOnGameReturn: Bool
     public var autoFocusModeWithShortcuts: Bool
@@ -168,8 +170,10 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
         lockASCIIInputSource: Bool = true,
         showMetalHUD: Bool = false,
         borderlessWindowed: Bool = true,
+        centerGameWindowOnLaunch: Bool = true,
         hardwareBGADecoding: Bool = true,
         lightweightSteamMode: Bool = true,
+        askBeforeGameLaunch: Bool = true,
         hideOtherAppsOnLaunch: Bool = false,
         rehideAppsOnGameReturn: Bool = false,
         autoFocusModeWithShortcuts: Bool = false,
@@ -187,8 +191,10 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
         self.lockASCIIInputSource = lockASCIIInputSource
         self.showMetalHUD = showMetalHUD
         self.borderlessWindowed = borderlessWindowed
+        self.centerGameWindowOnLaunch = centerGameWindowOnLaunch
         self.hardwareBGADecoding = hardwareBGADecoding
         self.lightweightSteamMode = lightweightSteamMode
+        self.askBeforeGameLaunch = askBeforeGameLaunch
         self.hideOtherAppsOnLaunch = hideOtherAppsOnLaunch
         self.rehideAppsOnGameReturn = rehideAppsOnGameReturn
         self.autoFocusModeWithShortcuts = autoFocusModeWithShortcuts
@@ -210,8 +216,10 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
         self.lockASCIIInputSource = try c.decodeIfPresent(Bool.self, forKey: .lockASCIIInputSource) ?? defaults.lockASCIIInputSource
         self.showMetalHUD = try c.decodeIfPresent(Bool.self, forKey: .showMetalHUD) ?? defaults.showMetalHUD
         self.borderlessWindowed = try c.decodeIfPresent(Bool.self, forKey: .borderlessWindowed) ?? defaults.borderlessWindowed
+        self.centerGameWindowOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .centerGameWindowOnLaunch) ?? defaults.centerGameWindowOnLaunch
         self.hardwareBGADecoding = try c.decodeIfPresent(Bool.self, forKey: .hardwareBGADecoding) ?? defaults.hardwareBGADecoding
         self.lightweightSteamMode = try c.decodeIfPresent(Bool.self, forKey: .lightweightSteamMode) ?? defaults.lightweightSteamMode
+        self.askBeforeGameLaunch = try c.decodeIfPresent(Bool.self, forKey: .askBeforeGameLaunch) ?? defaults.askBeforeGameLaunch
         self.hideOtherAppsOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .hideOtherAppsOnLaunch) ?? false
         self.rehideAppsOnGameReturn = try c.decodeIfPresent(Bool.self, forKey: .rehideAppsOnGameReturn) ?? false
         self.autoFocusModeWithShortcuts = try c.decodeIfPresent(Bool.self, forKey: .autoFocusModeWithShortcuts) ?? false

@@ -487,6 +487,20 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+/// Two starting points for an output without a matching timing profile.
+/// Neither value reads or writes the game's settings.
+package struct AudioTimingChoices: Equatable, Sendable {
+    package let source: String
+    package let original: Int
+    package let converted: Int
+    package let deltaMs: Double
+    package let isProvisional: Bool
+
+    package var summary: String {
+        String(format: "새 출력 · 기존 %+d / 오디오 환산 %+d (지연 차이 %+.1fms)", original, converted, deltaMs)
+    }
+}
+
 /// Result of resolving the recommended in-game judgment timing for the currently connected Audio + Display pair.
 public enum DeviceSyncRecommendation: Sendable, Equatable {
     case exactSaved(DeviceSyncProfile)
@@ -498,6 +512,19 @@ public enum DeviceSyncRecommendation: Sendable, Equatable {
         displayMatched: Bool
     )
     case uncalibrated(currentAudioLatencyMs: Double)
+
+    // Keep the existing buffer and display recommendations for the same output.
+    // Older records without an audio UID use the same name fallback as exactProfile.
+    package func optionsForNewOutput(name: String, uid: String?) -> AudioTimingChoices? {
+        guard case let .convertedFromReference(timing, ref, delta, _, matched) = self else { return nil }
+        if let refID = ref.audioDeviceUID, let uid {
+            guard refID != uid else { return nil }
+        } else if ref.audioDeviceName == name {
+            return nil
+        }
+        return AudioTimingChoices(source: ref.audioDeviceName, original: ref.judgmentTiming,
+                                  converted: timing, deltaMs: delta, isProvisional: !matched)
+    }
 
     public var suggestedJudgmentTiming: Int? {
         switch self {
@@ -839,8 +866,8 @@ public struct SyncProfileStore {
             return .uncalibrated(currentAudioLatencyMs: currentAudioLatencyMs)
         }
 
-        // If new audio latency is LOWER (delta < 0, e.g. built-in speaker 18ms -> wired earphones 4ms, delta = -14ms),
-        // sound reaches the player 14ms EARLIER -> player hits 14ms FASTER -> DJMAX judgment timing must INCREASE (+14).
+        // Estimate only. A full conversion assumes that taps shift 1:1 with the
+        // reported output delay. A player following visual cues may see no shift.
         let comparableLatency = latencyForProfileModel(ref)
         let deltaMs = comparableLatency - ref.measuredAudioLatencyMs
         let converted = ref.judgmentTiming - Int(deltaMs.rounded())

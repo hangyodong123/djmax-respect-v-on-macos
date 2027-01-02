@@ -8,6 +8,7 @@ final class LauncherViewModel: ObservableObject {
     @Published var hardware: HardwareProfile
     @Published var config: LauncherConfig
     @Published var engineStatus: EngineStatus?
+    private var engineInspectionID = UUID()
     @Published var audioTelemetry: AudioDeviceTelemetry?
     @Published var isSteamInstalled: Bool = false
     @Published var isBusy: Bool = false
@@ -16,6 +17,7 @@ final class LauncherViewModel: ObservableObject {
     @Published var launchNotice: String?
     /// True strictly while DJMAX RESPECT V itself has active Watchdog/ASIO audio optimization (NEVER true for Steam-only idle!).
     @Published var isDJMAXAudioActive: Bool = false
+    @Published private var monitoredGamePID: pid_t?
     @Published var engineInstallPhase: String?
     @Published var engineInstallFraction: Double?
     @Published var showAdvancedSettings: Bool = false
@@ -50,14 +52,10 @@ final class LauncherViewModel: ObservableObject {
 
         do {
             let saved = try LauncherPaths.readConfig()
-            var loaded = saved ?? LauncherConfig()
-            if saved == nil || loaded.playMode != .custom {
-                loaded.applyPlayMode(loaded.playMode, hardware: detected)
-            }
-            self.config = loaded
+            self.config = (saved ?? LauncherConfig()).forCurrentHardware(detected)
             if saved == nil { saveConfig() }
         } catch {
-            self.config = LauncherConfig()
+            self.config = LauncherConfig().forCurrentHardware(detected)
             launchNotice = "config.json을 읽을 수 없어 원본을 보존했습니다. 임시 기본값을 사용하며 손상된 파일에는 저장하지 않습니다."
             appendLog("[설정] " + (launchNotice ?? ""))
         }
@@ -79,9 +77,9 @@ final class LauncherViewModel: ObservableObject {
                     self.saveConfig()
                 }
                 let hzLabel = self.config.targetRefreshRate > 0 ? "\(self.config.targetRefreshRate)Hz" : "제한 없음"
-                self.appendLog(self.hardware.isLowPowerMode
-                    ? "[전원] macOS 저전력 모드 감지됨 -> 자동 최적 모드 60Hz · 128 Samples로 조정"
-                    : "[전원] macOS 저전력 모드 해제됨 -> 자동 최적 모드 \(hzLabel) · \(self.config.latencyPreset.audioPeriodFrames) Samples로 복귀")
+                let power = self.hardware.isLowPowerMode ? "켬" : "끔"
+                let scope = self.activeSessionConfig == nil ? "실행 설정" : "다음 실행 설정"
+                self.appendLog("[전원] 저전력 모드 \(power) · \(scope) \(self.config.playMode.title) · \(hzLabel) · \(self.config.latencyPreset.audioPeriodFrames) Samples")
             }
         }
 
@@ -92,9 +90,7 @@ final class LauncherViewModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.detectedGameDisplayUID = nil
-                self.detectedGameDisplayName = nil
-                self.detectedGameDisplayHz = nil
+                self.clearGameDisplay()
                 self.bindLegacyDisplays()
                 self.probeRunningGameDisplay()
                 let updated = HardwareDetector.detectCurrentMac()
@@ -126,7 +122,7 @@ final class LauncherViewModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.isDJMAXAudioActive {
-                    let effectiveCfg = self.activeSessionConfig ?? self.effectiveLaunchConfig(for: self.config)
+                    let effectiveCfg = self.activeSessionConfig ?? self.config.resolvingInstalledEngine()
                     let hotplugLogs = WatchdogGuard.recordAndOptimizeHotPluggedAudioDevice(config: effectiveCfg)
                     hotplugLogs.forEach { self.appendLog($0) }
                 }
@@ -224,6 +220,13 @@ final class LauncherViewModel: ObservableObject {
         detectedGameDisplayHz ?? hardware.displayMaxRefreshHz
     }
 
+    private func clearGameDisplay() {
+        displayProbeToken &+= 1
+        detectedGameDisplayUID = nil
+        detectedGameDisplayName = nil
+        detectedGameDisplayHz = nil
+    }
+
     /// Lightweight metadata-only probe of DJMAX's host monitor (zero pixel capture, never triggers OS prompts).
     func probeRunningGameDisplay() {
         displayProbeToken &+= 1
@@ -240,30 +243,13 @@ final class LauncherViewModel: ObservableObject {
                 self.detectedGameDisplayName = name
                 self.detectedGameDisplayHz = hz
             } else if !self.isGameRunning {
-                self.detectedGameDisplayUID = nil
-                self.detectedGameDisplayName = nil
-                self.detectedGameDisplayHz = nil
+                self.clearGameDisplay()
             }
         }
-    }
-
-    /// Resolves the actual effective launch config (falling back to `.stockBaseline` + WASAPI if the patched
-    /// engine is not installed) so main recommendations, Watchdog, Steam env, and SyncCalibrator all agree.
-    func effectiveLaunchConfig(for rawConfig: LauncherConfig) -> LauncherConfig {
-        var effective = rawConfig
-        if let resolved = try? EngineManager.resolveActiveWineBinaryWithTrack(for: rawConfig.engineTrack),
-           resolved.actualTrack != rawConfig.engineTrack {
-            effective.engineTrack = resolved.actualTrack
-            if resolved.actualTrack == .stockBaseline {
-                effective.audioBackend = .tunedCoreAudioWASAPI
-                effective.rawKeyFastpath = false
-            }
-        }
-        return effective
     }
 
     var isGameSessionActive: Bool {
-        isDJMAXAudioActive || detectedGameDisplayName != nil
+        monitoredGamePID != nil || isDJMAXAudioActive || detectedGameDisplayName != nil
     }
 
     var activeSyncBufferFrames: UInt32 {
@@ -340,9 +326,12 @@ final class LauncherViewModel: ObservableObject {
         // directory walk and possible Wine --version subprocess while the game is active.
         // Device/display refreshes above, explicit refreshes and post-game checks still run.
         guard forceEngineInspection || !isDJMAXAudioActive || !isEngineReady else { return }
+        let inspectionID = UUID()
+        engineInspectionID = inspectionID
         Task.detached {
             let status = EngineManager.inspectStatus()
             await MainActor.run {
+                guard self.engineInspectionID == inspectionID else { return }
                 self.engineStatus = status
             }
         }
@@ -369,41 +358,36 @@ final class LauncherViewModel: ObservableObject {
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let selectedURL = panel.url {
-            guard let lease = acquireMaintenanceLease() else { return }
-            defer { withExtendedLifetime(lease) {} }
-            let target = selectedURL.appendingPathComponent("DJMAXSteamApps", isDirectory: true)
-            let bottleURL = URL(fileURLWithPath: config.bottleRootPath, isDirectory: true)
-            do {
-                let linkMsg = try BottleManager.configureSteamLibraryStorage(bottleURL: bottleURL, targetSteamLibraryPath: target.path)
-                // Only commit & persist the new path AFTER symlink switch actually succeeded
-                config.steamLibraryPath = target.path
-                saveConfig()
-                appendLog(linkMsg)
-            } catch {
-                appendLog("[Storage 오류] \(error.localizedDescription)")
-            }
-            refreshTelemetry()
+            changeLibraryFolder(to: selectedURL.appendingPathComponent("DJMAXSteamApps", isDirectory: true))
         }
     }
 
+    var internalLibraryFolder: URL {
+        BottleManager.internalSteamLibrary(in: URL(fileURLWithPath: config.bottleRootPath, isDirectory: true))
+    }
+
     func resetToInternalLibraryFolder() {
-        guard !isBusy && !isGameRunning else {
-            appendLog("[Storage 안내] 게임 또는 Steam 실행 중에는 라이브러리 경로를 변경할 수 없습니다. 종료 후 다시 시도해 주세요.")
-            return
-        }
-        guard let lease = acquireMaintenanceLease() else { return }
+        changeLibraryFolder(to: internalLibraryFolder)
+    }
+
+    private func changeLibraryFolder(to target: URL) {
+        guard !isBusy && !isGameRunning, let lease = acquireMaintenanceLease() else { return }
         defer { withExtendedLifetime(lease) {} }
-        let internalPath = LauncherPaths.defaultSteamLibraryURL.path
-        let bottleURL = URL(fileURLWithPath: config.bottleRootPath, isDirectory: true)
         do {
-            let linkMsg = try BottleManager.configureSteamLibraryStorage(bottleURL: bottleURL, targetSteamLibraryPath: internalPath)
-            config.steamLibraryPath = internalPath
-            saveConfig()
-            appendLog(linkMsg)
+            try BottleManager.requireIdleBottle()
+            var updated = config
+            updated.steamLibraryPath = target.path
+            let message = try BottleManager.configureSteamLibraryStorage(
+                bottleURL: URL(fileURLWithPath: config.bottleRootPath, isDirectory: true),
+                targetSteamLibraryPath: target.path
+            ) { try LauncherPaths.saveConfig(updated) }
+            config = updated
+            appendLog(message)
+            refreshTelemetry()
         } catch {
             appendLog("[Storage 오류] \(error.localizedDescription)")
+            launchNotice = error.localizedDescription
         }
-        refreshTelemetry()
     }
 
     var isEngineReady: Bool {
@@ -412,7 +396,8 @@ final class LauncherViewModel: ObservableObject {
 
     /// One-click prebuilt custom engine installer from GitHub Releases (no Homebrew or terminal required).
     func installPrebuiltEngine(upgrade: Bool = false) {
-        guard !isBusy && !isGameRunning, let lease = acquireMaintenanceLease() else { return }
+        guard engineStatus != nil, upgrade || !isEngineReady,
+              !isBusy && !isGameRunning, let lease = acquireMaintenanceLease() else { return }
         let bottle = upgrade ? URL(fileURLWithPath: config.bottleRootPath, isDirectory: true) : nil
         if !upgrade { saveConfig() }
         isBusy = true
@@ -437,8 +422,9 @@ final class LauncherViewModel: ObservableObject {
             }
             self?.engineInstallPhase = nil
             self?.engineInstallFraction = nil
+            self?.engineStatus = nil
             self?.isBusy = false
-            self?.refreshTelemetry()
+            self?.refreshTelemetry(forceEngineInspection: true)
         }
     }
 
@@ -549,6 +535,10 @@ final class LauncherViewModel: ObservableObject {
     }
 
     func restoreSystemSettings() {
+        // The panel suppresses launcher probes while open. End the game context
+        // synchronously before publishing the restored system audio buffer.
+        clearGameDisplay()
+        monitoredGamePID = nil
         isDJMAXAudioActive = false
         canRelockInput = false
         let result = WatchdogGuard.recoverSession()
@@ -569,7 +559,7 @@ final class LauncherViewModel: ObservableObject {
         isGameRunning = true
         // Resolve the real engine track & backend ONCE up front and freeze for BOTH direct and Steam-only launches
         // so mid-session Low Power Mode or PlayMode edits never desync the calibrator from the running Steam/DJMAX env!
-        let snapshot = effectiveLaunchConfig(for: config)
+        let snapshot = config.resolvingInstalledEngine()
         activeSessionConfig = snapshot
 
         // Only lock out Korean IME & engage low-latency audio guard during actual DJMAX gameplay,
@@ -587,20 +577,23 @@ final class LauncherViewModel: ObservableObject {
                 activeActivityToken = InputOptimizer.beginLatencyCriticalActivity()
             }
         }
+        Task { await launchAndMonitor(mode, snapshot: snapshot) }
+    }
+
+    private func launchAndMonitor(_ mode: SteamLaunchMode, snapshot: LauncherConfig) async {
         do {
-            let proc = try BottleManager.launchDJMAX(
-                config: snapshot,
-                mode: mode,
-                launcherManagesHotplugAudio: true
-            )
+            // The lease and frozen session config are already held. Restarting
+            // an old background client must not block the main event loop.
+            let proc = try await Task.detached(priority: .userInitiated) {
+                try BottleManager.launchDJMAX(config: snapshot, mode: mode, launcherManagesHotplugAudio: true)
+            }.value
+            let steamOnly = mode == .steamOnly
             appendLog(steamOnly ? "[Steam] Steam 클라이언트 실행됨 (PID \(proc.processIdentifier))" : "[DJMAX] 저지연 부스터 적용 및 DJMAX RESPECT V 실행됨 (PID \(proc.processIdentifier))")
             if mode == .purchase {
                 appendLog("[Steam 결제용 열기] 이번 Steam 세션에만 오버레이를 허용합니다. 게임에서 Shift+Tab으로 확인하세요.")
             }
 
-            Task { @MainActor [weak self] in
-                await self?.monitorRunningSession(launcherProc: proc, mode: mode, sessionConfig: snapshot)
-            }
+            await monitorRunningSession(launcherProc: proc, mode: mode, sessionConfig: snapshot)
         } catch {
             appendLog("[실행 오류] \(error.localizedDescription)")
             launchNotice = error.localizedDescription
@@ -610,7 +603,6 @@ final class LauncherViewModel: ObservableObject {
                 InputOptimizer.endLatencyCriticalActivity(token)
                 activeActivityToken = nil
             }
-            isDJMAXAudioActive = false
             isGameRunning = false
             activeSessionConfig = nil
             sessionLease = nil
@@ -636,6 +628,7 @@ final class LauncherViewModel: ObservableObject {
                 // If the user launches DJMAX directly from inside the Steam UI, automatically apply
                 // the full low-latency booster using the frozen Steam session config!
                 if let directGamePID = BottleManager.matchingProcessIDs(matching: "DJMAX RESPECT V.exe").first {
+                    monitoredGamePID = directGamePID
                     appendLog("[DJMAX] Steam 내부 실행 감지 (PID \(directGamePID)) -> 저지연 부스터 자동 적용")
                     applyOptimizations(sessionConfig)
                     refreshTelemetry()
@@ -664,11 +657,6 @@ final class LauncherViewModel: ObservableObject {
                     if hidForDirectLaunch {
                         NSApp.unhide(nil)
                     }
-                    isDJMAXAudioActive = false
-                    displayProbeToken &+= 1
-                    detectedGameDisplayUID = nil
-                    detectedGameDisplayName = nil
-                    detectedGameDisplayHz = nil
                     refreshTelemetry()
                     appendLog("[DJMAX 종료] Steam에서 실행한 게임이 종료되었습니다.")
                     continue
@@ -677,6 +665,7 @@ final class LauncherViewModel: ObservableObject {
             }
         } else {
             if let pid = await BottleManager.waitForGameStart(launcher: launcherProc) {
+                monitoredGamePID = pid
                 if mode == .purchase { purchaseClient = BottleManager.currentPurchaseClient() }
                 let boost = BottleManager.boostWineGameProcessPriorityDetailed()
                 boost.logs.forEach { appendLog($0) }
@@ -727,15 +716,16 @@ final class LauncherViewModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             if !BottleManager.isProcessRunning(matching: "DJMAX RESPECT V.exe"),
                BottleManager.hasSilentBackgroundSteam() {
-                await Task.detached {
+                let stopped = await Task.detached {
                     BottleManager.terminateWineSession(config: snapshot)
                 }.value
-                appendLog("[Steam 정리] 백그라운드 숨김 Steam 세션을 자동 종료했습니다 (배터리 절약 · 재실행 먹통 방지)")
+                appendLog(stopped
+                    ? "[Steam 정리] 백그라운드 Steam 세션을 종료했습니다."
+                    : "[Steam 정리] 종료를 확인하지 못했습니다. Steam이 남아 있다면 직접 종료해 주세요.")
             }
         } else {
             BottleManager.cleanupOrphanedWineDevices()
         }
-        isDJMAXAudioActive = false
         isGameRunning = false
         activeSessionConfig = nil
         refreshTelemetry()
@@ -982,7 +972,7 @@ struct ContentView: View {
         let choices = vm.audioTelemetry.flatMap { rec.optionsForNewOutput(name: $0.deviceName, uid: $0.deviceUID) }
         let accentColor: Color = {
             switch rec {
-            case .exactSaved(let p): return p.isBaselineVerified == false ? .orange : .green
+            case .exactSaved(let p): return p.isProvisionalTiming ? .orange : .green
             case .convertedFromReference(_, _, _, _, let displayMatched):
                 return displayMatched ? .accentColor : .orange
             case .uncalibrated: return .secondary
@@ -1250,7 +1240,10 @@ struct ContentView: View {
                     .foregroundStyle(!engineReady ? Color.accentColor : (vm.isSteamInstalled ? .green : .accentColor))
 
                 VStack(alignment: .leading, spacing: 3) {
-                    if !engineReady {
+                    if vm.engineStatus == nil {
+                        Text("설치된 엔진 확인 중…")
+                            .font(.subheadline.weight(.semibold))
+                    } else if !engineReady {
                         Text("1단계 (최초 1회): 디제이맥스 전용 저지연 엔진 설치")
                             .font(.subheadline.weight(.semibold))
                         Text(vm.engineInstallPhase ?? "터미널이나 컴파일 없이 GitHub에서 검증된 엔진(Wine + DXMT + MacCoreASIO)을 바로 받아 설치합니다.")
@@ -1261,7 +1254,7 @@ struct ContentView: View {
                             .font(.subheadline.weight(.semibold))
                         Text(String(format: "게임 저장 위치 여유 공간: %.1f GiB (%@)",
                                     availGiB,
-                                    vm.config.steamLibraryPath == LauncherPaths.defaultSteamLibraryURL.path ? "내장 기본 경로" : vm.config.steamLibraryPath))
+                                    vm.config.steamLibraryPath == vm.internalLibraryFolder.path ? "내장 기본 경로" : vm.config.steamLibraryPath))
                             .font(.caption)
                             .foregroundStyle(availGiB >= 115 ? Color.secondary : Color.orange)
                     }
@@ -1269,7 +1262,9 @@ struct ContentView: View {
 
                 Spacer()
 
-                if !engineReady {
+                if vm.engineStatus == nil {
+                    ProgressView().controlSize(.small)
+                } else if !engineReady {
                     Button("원클릭 엔진 설치") {
                         vm.installPrebuiltEngine()
                     }
@@ -1351,6 +1346,20 @@ struct ContentView: View {
                     Toggle("게임 실행 전 종료할 앱 묻기", isOn: vm.directBinding(\.askBeforeGameLaunch))
                         .disabled(vm.isBusy || vm.isGameRunning)
                         .help("DJMAX 실행 전에 현재 열려 있는 앱에서 직접 선택합니다. 선택은 저장되지 않으며 Steam만 열거나 결제할 때는 묻지 않습니다.")
+
+                    let menuBarAvailable = vm.config.engineTrack == .djmaxPatched && vm.engineStatus?.supportsGameMenuBar == true
+                    Toggle("게임 중 메뉴 막대 자동 숨기기", isOn: vm.directBinding(\.autoHideGameMenuBar))
+                        .disabled(vm.isBusy || vm.isGameRunning || !menuBarAvailable)
+                        .help("DJMAX가 활성화된 동안 메뉴 막대와 Dock을 자동으로 숨깁니다. 화면 가장자리로 포인터를 옮기면 다시 보입니다. 시스템 설정은 유지됩니다.")
+                    if vm.engineStatus != nil && !menuBarAvailable {
+                        Text("메뉴 막대 자동 숨김을 지원하는 전용 엔진이 필요합니다.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if vm.config.autoHideGameMenuBar {
+                        Text("게임이 앞에 있을 때만 적용되며 Dock도 함께 숨겨집니다.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
                     Toggle("게임 중 방해 금지 모드 자동화 (Apple 단축어 연동)", isOn: vm.directBinding(\.autoFocusModeWithShortcuts))
                         .help("실제 게임 실행·종료에 맞춰 '\(InputOptimizer.focusOnShortcutName)' / '\(InputOptimizer.focusOffShortcutName)' 단축어를 호출합니다. Wine 창으로 전환돼도 집중 모드가 풀리지 않습니다.")
@@ -1538,6 +1547,7 @@ struct ContentView: View {
     // MARK: - Bottom Launch Bar
 
     private var launchButtonTitle: String {
+        if vm.engineStatus == nil { return "엔진 확인 중…" }
         if !vm.isEngineReady { return vm.isBusy ? "엔진 설치 중..." : "1단계: 저지연 엔진 설치" }
         if vm.isPurchaseSession { return "Steam 결제용 실행 중" }
         if vm.isGameRunning { return vm.isDJMAXAudioActive ? "플레이 중 (저지연 부스터 ON)" : "Steam 실행 중" }
@@ -1602,7 +1612,7 @@ struct ContentView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .disabled(vm.isBusy || vm.isGameRunning)
+            .disabled(vm.isBusy || vm.isGameRunning || vm.engineStatus == nil)
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 14)

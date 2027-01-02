@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import CryptoKit
 
@@ -66,6 +67,7 @@ public struct EngineStatus: Codable, Sendable, Equatable {
     public let baselineWineBinaryPath: String?
     public let patchedWineAvailable: Bool
     public let patchedWineBinaryPath: String?
+    public let supportsGameMenuBar: Bool
     public let prebuiltEngineTag: String?
     public let dxmtAvailable: Bool
     public let dxmtVersion: String?
@@ -87,7 +89,7 @@ public enum EngineManagerError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .wineBinaryNotFound(let track):
-            return "\(track.displayName) 실행 파일을 찾을 수 없습니다. 먼저 엔진 설치를 실행해 주세요."
+            return "\(track.displayName)의 Wine 또는 wineserver 실행 파일을 찾을 수 없습니다. 엔진을 설치해 주세요."
         case .installerScriptMissing(let path):
             return "엔진 설치 스크립트를 찾을 수 없습니다: \(path)"
         case .commandFailed(let code, let output):
@@ -111,6 +113,15 @@ public enum EngineManagerError: LocalizedError {
 }
 
 public struct EngineManager {
+    /// The local Mac driver can be updated independently of the engine release.
+    /// Inspect its capability once during the regular engine check, off the UI path.
+    static func supportsGameMenuBar(wineBinaryPath: String) -> Bool {
+        let root = URL(fileURLWithPath: wineBinaryPath).deletingLastPathComponent().deletingLastPathComponent()
+        let driver = root.appendingPathComponent("lib/wine/x86_64-unix/winemac.so")
+        guard let data = try? Data(contentsOf: driver, options: .mappedIfSafe) else { return false }
+        return data.range(of: Data("DJMAX_AUTO_HIDE_MENU_BAR\0".utf8)) != nil
+    }
+
     public static func inspectStatus() -> EngineStatus {
         let rosetta = isRosettaAvailable()
         let baselineBin = locateWineBinary(in: LauncherPaths.stockWineRootURL)
@@ -141,6 +152,7 @@ public struct EngineManager {
             baselineWineBinaryPath: baselineBin,
             patchedWineAvailable: patchedBin != nil,
             patchedWineBinaryPath: patchedBin,
+            supportsGameMenuBar: patchedBin.map { supportsGameMenuBar(wineBinaryPath: $0) } ?? false,
             prebuiltEngineTag: prebuiltTag,
             dxmtAvailable: dxmtExists,
             dxmtVersion: dxmtVer,
@@ -272,6 +284,10 @@ public struct EngineManager {
         guard PrebuiltEngineRelease.supportsASIOUpdate(from: installed?["engine_release"] as? String) else {
             throw EngineManagerError.unsupportedASIOUpgrade("manifest.json")
         }
+        try requireIdleEngine()
+    }
+
+    private static func requireIdleEngine() throws {
         if ["wineserver", "steam.exe", "steamwebhelper.exe", "DJMAX RESPECT V.exe"].contains(where: {
             BottleManager.isProcessRunning(matching: $0)
         }) {
@@ -281,7 +297,8 @@ public struct EngineManager {
 
     // The two official engine archives differ only in the ASIO pair. Keep the
     // existing engine tree and update the registered Bottle copy in the same pass.
-    static func updateLegacyASIO(engine: URL, bottle: URL, verifiedEngine: URL) throws {
+    static func updateLegacyASIO(engine: URL, bottle: URL, verifiedEngine: URL,
+                                 commit: () throws -> Void = {}) throws {
         let dll = "lib/wine/x86_64-windows/maccoreasio.dll"
         let so = "lib/wine/x86_64-unix/maccoreasio.so"
         let oldDLL = "12e8fe92409b2b6b3ccee9fcd6e5e1a0ea1e7d598eea658fb1e3ab79185a7fd4"
@@ -320,6 +337,7 @@ public struct EngineManager {
                 written += 1
                 try fm.setAttributes([.posixPermissions: change.mode], ofItemAtPath: change.url.path)
             }
+            try commit()
         } catch {
             for change in changes.prefix(written).reversed() {
                 try? change.old.write(to: change.url, options: .atomic)
@@ -344,6 +362,8 @@ public struct EngineManager {
                 throw EngineManagerError.unsupportedASIOUpgrade(release.tag)
             }
             try requireIdleLegacyEngine()
+        } else {
+            try requireIdleEngine()
         }
 
         progress(EngineInstallProgress(phase: "Rosetta 2 확인 중...", fraction: 0.02))
@@ -354,7 +374,7 @@ public struct EngineManager {
             rosettaProc.arguments = ["--install-rosetta", "--agree-to-license"]
             rosettaProc.standardOutput = FileHandle.nullDevice
             rosettaProc.standardError = FileHandle.nullDevice
-            try? rosettaProc.run()
+            try rosettaProc.run()
             rosettaProc.waitUntilExit()
             guard isRosettaAvailable() else {
                 throw EngineManagerError.rosettaRequired
@@ -445,7 +465,10 @@ public struct EngineManager {
         if listProc.terminationStatus != 0 {
             throw EngineManagerError.commandFailed(listProc.terminationStatus, "아카이브 목록 검사 실패")
         }
-        let archiveEntries = (String(data: listData, encoding: .utf8) ?? "")
+        guard let listing = String(data: listData, encoding: .utf8), !listing.isEmpty else {
+            throw EngineManagerError.commandFailed(-1, "아카이브 파일 목록을 읽지 못했습니다.")
+        }
+        let archiveEntries = listing
             .split(whereSeparator: \.isNewline)
             .map(String.init)
         try validateTarArchiveEntries(archiveEntries)
@@ -476,21 +499,8 @@ public struct EngineManager {
             }
             return stagingDir
         }()
-        guard fm.isExecutableFile(atPath: extractedRoot.appendingPathComponent("bin/wine").path) else {
-            throw EngineManagerError.wineBinaryNotFound(.djmaxPatched)
-        }
-
         progress(EngineInstallProgress(phase: "macOS 실행 권한 및 엔진 마무리 중...", fraction: 0.94))
         let targetDir = LauncherPaths.patchedWineRootURL
-        if let upgradingBottle {
-            // Steam could have been started during download or extraction.
-            try requireIdleLegacyEngine()
-            try updateLegacyASIO(engine: targetDir, bottle: upgradingBottle, verifiedEngine: extractedRoot)
-            logs.append("[MacCoreASIO] 기존 엔진과 Bottle의 드라이버 업데이트 완료")
-        } else {
-            try installExtractedEngine(extractedRoot, into: targetDir)
-        }
-
         let manifest: [String: String] = [
             "engine_release": release.tag,
             "engine_archive": archiveName,
@@ -498,44 +508,75 @@ public struct EngineManager {
             "installed_at": ISO8601DateFormatter().string(from: Date())
         ]
         let manifestData = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
-        try manifestData.write(to: enginesDir.appendingPathComponent("manifest.json"), options: .atomic)
+        func commitManifest() throws {
+            try manifestData.write(to: enginesDir.appendingPathComponent("manifest.json"), options: .atomic)
+        }
+        let ver: String
+        if let upgradingBottle {
+            ver = try validatedWineVersion(in: targetDir)
+            try requireIdleLegacyEngine()
+            try updateLegacyASIO(engine: targetDir, bottle: upgradingBottle, verifiedEngine: extractedRoot,
+                                 commit: commitManifest)
+            logs.append("[MacCoreASIO] 기존 엔진과 Bottle의 드라이버 업데이트 완료")
+        } else {
+            // Prepare the new copy while the current engine is still intact.
+            let xattrProc = Process()
+            xattrProc.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+            xattrProc.arguments = ["-dr", "com.apple.quarantine", extractedRoot.path]
+            xattrProc.standardOutput = FileHandle.nullDevice
+            xattrProc.standardError = FileHandle.nullDevice
+            try xattrProc.run()
+            xattrProc.waitUntilExit()
+            guard xattrProc.terminationStatus == 0 else {
+                throw EngineManagerError.commandFailed(xattrProc.terminationStatus, "엔진 실행 권한 설정 실패")
+            }
+            ver = try validatedWineVersion(in: extractedRoot)
+            try requireIdleEngine()
+            try installExtractedEngine(extractedRoot, into: targetDir, commit: commitManifest)
+        }
 
         try? fm.removeItem(at: archiveFile)
-        let wineBinPath = targetDir.appendingPathComponent("bin/wine").path
-        let ver = queryWineVersion(binaryPath: wineBinPath) ?? "wine-11.0"
         progress(EngineInstallProgress(phase: "엔진 설치 완료 (\(ver))", fraction: 1.0))
         logs.append("[엔진] 커스텀 저지연 엔진 설치 완료: \(ver) + DXMT v0.81 + MacCoreASIO")
         return logs
     }
 
-    private static func installExtractedEngine(_ extractedRoot: URL, into targetDir: URL) throws {
+    static func installExtractedEngine(_ extractedRoot: URL, into targetDir: URL,
+                                       commit: () throws -> Void) throws {
         let fm = FileManager.default
-        let enginesDir = targetDir.deletingLastPathComponent()
-        let backupDir = enginesDir.appendingPathComponent(".backup-patched-\(UUID().uuidString)", isDirectory: true)
-        var movedOldToBackup = false
-        if fm.fileExists(atPath: targetDir.path) {
-            try fm.moveItem(at: targetDir, to: backupDir)
-            movedOldToBackup = true
+        guard hasWinePair(extractedRoot.appendingPathComponent("bin/wine")) else {
+            throw EngineManagerError.wineBinaryNotFound(.djmaxPatched)
+        }
+        let replacing = fm.fileExists(atPath: targetDir.path)
+        // Keep the rollback copy outside the caller's auto-cleaned staging directory.
+        let backup = targetDir.deletingLastPathComponent()
+            .appendingPathComponent(".backup-patched-\(UUID().uuidString)", isDirectory: true)
+        func swap() throws {
+            guard renamex_np(backup.path, targetDir.path, UInt32(RENAME_SWAP)) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        if replacing {
+            try fm.moveItem(at: extractedRoot, to: backup)
+            do { try swap() } catch {
+                try? fm.removeItem(at: backup)
+                throw error
+            }
+        } else {
+            try fm.moveItem(at: extractedRoot, to: targetDir)
         }
         do {
-            try fm.moveItem(at: extractedRoot, to: targetDir)
-            if movedOldToBackup {
-                try? fm.removeItem(at: backupDir)
-            }
+            try commit()
         } catch {
-            if movedOldToBackup, !fm.fileExists(atPath: targetDir.path) {
-                try? fm.moveItem(at: backupDir, to: targetDir)
+            if replacing {
+                try swap()
+                try? fm.removeItem(at: backup)
+            } else {
+                try fm.moveItem(at: targetDir, to: extractedRoot)
             }
             throw error
         }
-
-        let xattrProc = Process()
-        xattrProc.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-        xattrProc.arguments = ["-dr", "com.apple.quarantine", targetDir.path]
-        xattrProc.standardOutput = FileHandle.nullDevice
-        xattrProc.standardError = FileHandle.nullDevice
-        try? xattrProc.run()
-        xattrProc.waitUntilExit()
+        if replacing { try? fm.removeItem(at: backup) }
     }
 
     /// Rejects archive entries that could escape the extraction root via absolute paths or `..` traversal.
@@ -716,7 +757,17 @@ public struct EngineManager {
         }
     }
 
+    private static func hasWinePair(_ wine: URL) -> Bool {
+        let server = wine.deletingLastPathComponent().appendingPathComponent("wineserver")
+        return [wine, server].allSatisfy { url in
+            FileManager.default.isExecutableFile(atPath: url.path) &&
+            (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }
+    }
+
     public static func locateWineBinary(in rootURL: URL) -> String? {
+        let direct = rootURL.appendingPathComponent("bin/wine")
+        if hasWinePair(direct) { return direct.path }
         guard let enumerator = FileManager.default.enumerator(
             at: rootURL,
             includingPropertiesForKeys: [.isExecutableKey],
@@ -730,23 +781,35 @@ public struct EngineManager {
             let last = fileURL.lastPathComponent
             let parent = fileURL.deletingLastPathComponent().lastPathComponent
             guard parent == "bin" else { continue }
-            if last == "wine", FileManager.default.isExecutableFile(atPath: fileURL.path) {
+            if last == "wine", hasWinePair(fileURL) {
                 return fileURL.path
             }
-            if last == "wine64", FileManager.default.isExecutableFile(atPath: fileURL.path) {
+            if last == "wine64", hasWinePair(fileURL) {
                 fallbackWine64 = fileURL.path
             }
         }
         return fallbackWine64
     }
 
-    private static func queryWineVersion(binaryPath: String) -> String? {
+    static func validatedWineVersion(in root: URL) throws -> String {
+        let wine = root.appendingPathComponent("bin/wine")
+        guard hasWinePair(wine) else { throw EngineManagerError.wineBinaryNotFound(.djmaxPatched) }
+        guard let version = queryWineVersion(binaryPath: wine.path), !version.isEmpty,
+              let server = queryWineVersion(binaryPath: root.appendingPathComponent("bin/wineserver").path,
+                                            readStandardError: true), !server.isEmpty else {
+            throw EngineManagerError.commandFailed(-1, "Wine 또는 wineserver 실행 확인 실패")
+        }
+        return version
+    }
+
+    private static func queryWineVersion(binaryPath: String, readStandardError: Bool = false) -> String? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binaryPath)
         proc.arguments = ["--version"]
         let outPipe = Pipe()
         proc.standardOutput = outPipe
-        proc.standardError = FileHandle.nullDevice
+        // Wine 11 prints the server's version to stderr.
+        proc.standardError = readStandardError ? outPipe : FileHandle.nullDevice
         do {
             try proc.run()
             let data = outPipe.fileHandleForReading.readDataToEndOfFile()

@@ -1,6 +1,6 @@
 --- a/dlls/mfplat/main.c
 +++ b/dlls/mfplat/main.c
-@@ -2610,6 +2610,16 @@
+@@ -9222,7 +9222,16 @@
  HRESULT WINAPI MFCreateDXGIDeviceManager(UINT *token, IMFDXGIDeviceManager **manager)
  {
      struct dxgi_device_manager *object;
@@ -13,7 +13,7 @@
 +    disable_env = getenv("WINE_DO_NOT_CREATE_DXGI_DEVICE_MANAGER");
 +    if (disable_env && atoi(disable_env))
 +        return E_NOTIMPL;
-+
+
      TRACE("%p, %p.\n", token, manager);
  
      if (!token || !manager)

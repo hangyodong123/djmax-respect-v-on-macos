@@ -17,13 +17,6 @@ struct DJMAXCLI {
             exit(1)
         }
         defer { withExtendedLifetime(lease) {} }
-        if ["launch", "init-bottle", "install-steam", "doctor"].contains(subcommand) {
-            do { _ = try LauncherPaths.readConfig() }
-            catch {
-                print("오류: config.json을 읽을 수 없습니다. 원본을 유지합니다. \(error.localizedDescription)")
-                exit(1)
-            }
-        }
         switch subcommand {
         case "doctor":
             runDoctor()
@@ -48,6 +41,10 @@ struct DJMAXCLI {
         case "hud-report":
             let latest = LauncherPaths.lastHUDLogURL
             if args.contains("--list") {
+                guard args.count == 2 else {
+                    print("--list는 다른 분석 옵션과 함께 사용할 수 없습니다.")
+                    exit(2)
+                }
                 let logs = [latest] + HUDLogHistory.previous(for: latest)
                 var found = false
                 for (index, path) in logs.enumerated() {
@@ -67,38 +64,48 @@ struct DJMAXCLI {
             var refreshHz: Double?
             let tail = Array(args.dropFirst())
             var i = 0
+            var seen = Set<String>()
             while i < tail.count {
-                if tail[i] == "--session" {
+                guard seen.insert(tail[i]).inserted else {
+                    print("같은 HUD 옵션을 여러 번 지정했습니다. \(tail[i])")
+                    exit(2)
+                }
+                if tail[i] == "--minutes" {
+                    i += 1
+                } else if tail[i] == "--session" {
                     guard i + 1 < tail.count, let index = Int(tail[i + 1]), index >= 0 else {
                         print("--session 뒤에 --list로 확인한 기록 번호를 입력해 주세요.")
-                        return
+                        exit(2)
                     }
                     session = index
                     i += 2
                 } else if tail[i] == "--hz" {
                     guard i + 1 < tail.count, let hz = Double(tail[i + 1]), hz.isFinite, (1...1000).contains(hz) else {
                         print("--hz 뒤에 모니터의 고정 주사율을 입력해 주세요. 예: --hz 165")
-                        return
+                        exit(2)
                     }
                     refreshHz = hz
                     i += 2
-                } else if tail[i] == "--skip", i + 1 < tail.count, let v = Int(tail[i + 1]) {
-                    skipLines = max(0, v); i += 2
-                } else if tail[i] == "--last", i + 1 < tail.count, let v = Int(tail[i + 1]) {
-                    lastLines = max(1, v); i += 2
-                } else if tail[i] == "--file", i + 1 < tail.count {
+                } else if tail[i] == "--skip", i + 1 < tail.count, let v = Int(tail[i + 1]), v >= 0 {
+                    skipLines = v; i += 2
+                } else if tail[i] == "--last", i + 1 < tail.count, let v = Int(tail[i + 1]), v > 0 {
+                    lastLines = v; i += 2
+                } else if tail[i] == "--file", i + 1 < tail.count,
+                          !tail[i + 1].isEmpty, !tail[i + 1].hasPrefix("--") {
                     customPath = tail[i + 1]; i += 2
-                } else if tail[i] == "--pid", i + 1 < tail.count {
+                } else if tail[i] == "--pid", i + 1 < tail.count,
+                          tail[i + 1] == "unknown" || (Int32(tail[i + 1]) ?? 0) > 0 {
                     pidFilter = tail[i + 1]; i += 2
                 } else {
-                    i += 1
+                    print("HUD 옵션 또는 값이 잘못되었습니다. \(tail[i])")
+                    exit(2)
                 }
             }
             if let session {
                 let logs = [latest] + HUDLogHistory.previous(for: latest)
                 guard customPath == nil, logs.indices.contains(session) else {
                     print("--file과 --session 중 하나만 사용하고 --list에서 기록 번호를 확인해 주세요.")
-                    return
+                    exit(2)
                 }
                 customPath = logs[session].path
             }
@@ -115,15 +122,25 @@ struct DJMAXCLI {
         }
     }
 
+    private static func configuration(hardware: HardwareProfile = HardwareDetector.detectHeadless()) -> LauncherConfig {
+        do {
+            return (try LauncherPaths.readConfig() ?? LauncherConfig()).forCurrentHardware(hardware)
+        } catch {
+            print("오류: config.json을 읽을 수 없습니다. 원본을 유지합니다. \(error.localizedDescription)")
+            exit(1)
+        }
+    }
+
     private static func runDoctor() {
         print("====================================================")
         print("  DJMAX-Mac Low-Latency Environment Doctor")
         print("====================================================")
 
         let hw = HardwareDetector.detectHeadless()
+        let cfg = configuration(hardware: hw).resolvingInstalledEngine()
         print("\n[0] 자동 감지된 맥 하드웨어")
         print("  • 시스템 요약        : \(hw.summaryText)")
-        print("  • 저전력 모드        : \(hw.isLowPowerMode ? "ON (자동 최적 시 60Hz · 128 Samples로 조정)" : "OFF (120Hz · 64 Samples 최대 성능)")")
+        print("  • 저전력 모드        : \(hw.isLowPowerMode ? "ON" : "OFF")")
 
         let engine = EngineManager.inspectStatus()
         print("\n[1] 구동 엔진 상태")
@@ -146,7 +163,7 @@ struct DJMAXCLI {
         }
 
         print("\n[4] 현재 런처 설정 프로파일")
-        let cfg = LauncherPaths.loadConfig()
+        print("  • 플레이 모드        : \(cfg.playMode.title)")
         print("  • 오디오 백엔드      : \(cfg.audioBackend.displayName)")
         print("  • 버퍼 프리셋        : \(cfg.latencyPreset.displayName)")
         let hzLabel = cfg.targetRefreshRate > 0 ? "\(cfg.targetRefreshRate) Hz" : "제한 없음"
@@ -183,7 +200,7 @@ struct DJMAXCLI {
     }
 
     private static func runInitBottle() {
-        let cfg = LauncherPaths.loadConfig()
+        let cfg = configuration()
         do {
             let logs = try BottleManager.provisionBottle(config: cfg)
             logs.forEach { print($0) }
@@ -194,7 +211,7 @@ struct DJMAXCLI {
     }
 
     private static func runInstallSteam() async {
-        let cfg = LauncherPaths.loadConfig()
+        let cfg = configuration()
         do {
             let logs = try await BottleManager.downloadAndInstallSteam(config: cfg)
             logs.forEach { print($0) }
@@ -205,7 +222,7 @@ struct DJMAXCLI {
     }
 
     private static func runLaunch(steamOnly: Bool) async {
-        let cfg = LauncherPaths.loadConfig()
+        let cfg = configuration().resolvingInstalledEngine()
         var launchFailed = false
         var activity: NSObjectProtocol?
         if !steamOnly {
@@ -291,7 +308,7 @@ struct DJMAXCLI {
             print("분석할 유효한 Metal HUD 로그가 없습니다 (\(logPath)).")
             print("사용법: 런처 고급 설정에서 'Metal Performance HUD 오버레이 표시'를 켜고 플레이한 뒤 실행하세요.")
             print("옵션: djmax-cli hud-report [--list] [--session 번호 | --file 경로] [--minutes] [--hz 주사율] [--skip 앞줄제외] [--last 뒤N줄] [--pid PID]")
-            return
+            exit(1)
         }
 
         let p999Text = report.intervalP999Ms.map { String(format: "%.2fms", $0) } ?? "표본 부족 (<1000)"

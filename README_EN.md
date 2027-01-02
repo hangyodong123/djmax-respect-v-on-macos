@@ -120,6 +120,7 @@ These settings are in use on a MacBook Pro with an M4 Pro and an external 165 Hz
 |---|---|---|
 | Convenience | Center game window · Ask which apps to quit · Hide other windows at launch | **On** |
 | | Hide reopened apps when returning to the game | **Off** |
+| | Auto-hide the menu bar during gameplay | **Optional** · Requires a compatible driver |
 | | Automate Do Not Disturb | **On** · [Requires two Shortcuts](#additional-guides) |
 | Engine and sound | Engine track | DJMAX Custom Low-Latency |
 | | Audio backend and buffer | MacCoreASIO direct · Ultra Low **64 samples** |
@@ -130,6 +131,8 @@ These settings are in use on a MacBook Pro with an M4 Pro and an external 165 Hz
 | | Metal Performance HUD | **Off** during play · Enable for frame diagnostics |
 
 ### If notes stutter during play
+
+**If notes briefly stutter at the start of each minute**, try Advanced Settings → Convenience → **게임 중 메뉴 막대 자동 숨기기** (Auto-hide the menu bar during gameplay). This can reduce frame delays when the clock and status icons refresh. It requires the custom engine with [patch 06](scripts/patches/README.md).
 
 Compare `Unlimited` and `240 fps` on the same song under **F10 → DISPLAY**. If stutter persists or the notes leave a more noticeable trail at `240 fps`, keep `Unlimited`. Leave the launcher's DXMT frame limit at `제한 없음` (unlimited).
 
@@ -197,6 +200,8 @@ Your preferred timing may change when you switch audio outputs or monitors. Clic
 
 - **Center the game window** — The launcher centers the window once on the display where it opens. You can move it freely afterward. To keep the previous position, turn off **게임 실행 시 창을 화면 중앙에 배치** before launching.
 - **Choose apps to quit before playing** — On by default. Click **DJMAX RESPECT V 실행** to see running desktop apps. Each launch starts with an empty selection. Choose **그대로 실행** to keep them open or **선택 종료 후 실행** to request a normal quit for the selected apps. Save your work first, as this affects all windows of each selected app. After eight seconds you can check again or launch with the remaining apps open. The launcher never forces a quit. Cancelling the game launch does not reopen apps. Turn this off in Advanced Settings with **게임 실행 전 종료할 앱 묻기**. The Steam and purchase buttons skip this step.
+- **Auto-hide the menu bar during gameplay** — In Advanced Settings → Convenience, enable **게임 중 메뉴 막대 자동 숨기기** to auto-hide both the menu bar and Dock when DJMAX is active, including in windowed mode. Move the pointer to the corresponding edge to reveal them. Switching apps or quitting restores the foreground app’s presentation. System Settings stay unchanged. This also works when launching the game later from a normal Steam session. Purchase sessions are excluded. If prompted after a change, quit Steam from its menu and launch again.
+  - Disabled by default. Requires the custom engine with [patch 06](scripts/patches/README.md). The option is unavailable with stock Wine or the original published v0.2.7 engine.
 - **Background windows** — In Advanced Settings, enable **게임 실행 시 다른 앱 창 숨기기** to reveal **게임 복귀 시 다시 연 앱도 숨기기**. The latter is off by default. Enable it before opening Steam to hide apps you switched to when you return to the game. This hides all windows of each affected app across displays. It skips purchase sessions on return. Builds, downloads, or video playback may continue in hidden apps.
 - **Automatic Do Not Disturb (Apple Shortcuts)**: Create two 1-action shortcuts in the **Shortcuts** app and enable Focus Mode Automation in Advanced Settings:
   1. `DJMAX 방해금지 켜기` → **Set Focus** → Turn **Do Not Disturb On** until **Turned Off**
@@ -205,7 +210,7 @@ Your preferred timing may change when you switch audio outputs or monitors. Clic
 </details>
 
 <details>
-<summary><b>⚙️ Technical Details (4 Wine Patches, MacCoreASIO, CLI)</b></summary>
+<summary><b>⚙️ Technical Details (Wine Patches, MacCoreASIO, CLI)</b></summary>
 
 <br>
 
@@ -214,6 +219,7 @@ Your preferred timing may change when you switch audio outputs or monitors. Clic
 - `02-kernelbase-steam-inproc-gpu.patch`: Appends `--in-process-gpu` to `steamwebhelper.exe` to fix black Steam windows under DXMT
 - `03-mfplat-dxmt-bga-video.patch`: Fixes Unity 6 `VideoPlayer` DXGI path for hardware Apple VideoToolbox BGA playback (`GPU < 1ms`)
 - `04-winemac-raw-key-fastpath.patch`: Direct fastpath for normal keys and Left/Right Shift, cached IME state, and in-process `NSActivityLatencyCritical`
+- Source builds include `05-wineserver-registry-cache.patch` to reuse unchanged sections of `system.reg` during periodic saves. The published v0.2.7 engine predates this change. [Conditions and tests](scripts/patches/README.md)
 
 #### Audio, Display & Process Isolation
 - **DXMT**: `d3d11.preferredMaxFrameRate=0` and `dxgi.forceSDR=True` are the recommended settings. Check the actual presentation mode in the Metal HUD

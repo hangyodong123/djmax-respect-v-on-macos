@@ -66,6 +66,29 @@ struct DisplayCalibrationTests {
         }
     }
 
+    @Test func invalidNestedCalibrationIsIsolatedFromOtherDisplays() throws {
+        try withStore(legacy) { file in
+            let other = SyncProfileStore.loadGearLayout(forDisplayKey: laptop, from: file)
+            try SyncProfileStore.saveGearLayout(other, to: file)
+            let data = try Data(contentsOf: file)
+            var json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            var records = try #require(json["displayCalibrations"] as? [String: [String: Any]])
+            records[laptop]?["ciHalfWidthMs"] = -1.0
+            records[laptop]?["biasMs"] = 4.0
+            records[laptop]?["confirmed"] = true
+            json["displayCalibrations"] = records
+            let damaged = try JSONSerialization.data(withJSONObject: json)
+            try damaged.write(to: file)
+            let invalid = SyncProfileStore.loadGearLayout(forDisplayKey: laptop, from: file)
+            #expect(invalid.selectedDisplayKey == laptop)
+            #expect(invalid.isValid && !invalid.hasConfirmedJudgmentLine)
+            #expect(invalid.calibratedCaptureZeroBiasMs == nil)
+            let healthy = SyncProfileStore.loadGearLayout(forDisplayKey: desktop, from: file)
+            #expect(healthy.calibratedCaptureZeroBiasMs == legacy.calibratedCaptureZeroBiasMs)
+            #expect(try Data(contentsOf: file) == damaged)
+        }
+    }
+
     @Test("A second window's stale copy cannot undo a newer save on another screen")
     func mergeOnSave() throws {
         try withStore(legacy) { file in

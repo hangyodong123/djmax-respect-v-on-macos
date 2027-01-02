@@ -45,10 +45,14 @@ public struct AudioDeviceTelemetry: Codable, Sendable, Equatable {
         self.safetyOffsetFrames = safetyOffsetFrames
     }
 
+    var fixedLatencyFrames: Double {
+        Double(deviceLatencyFrames) + Double(streamLatencyFrames) + Double(safetyOffsetFrames)
+    }
+
     /// Total estimated hardware + CoreAudio output buffer latency in milliseconds.
     public var totalEstimatedLatencyMs: Double {
         guard sampleRateHz > 0 else { return 0 }
-        let totalFrames = Double(bufferFrameSize + deviceLatencyFrames + streamLatencyFrames + safetyOffsetFrames)
+        let totalFrames = fixedLatencyFrames + Double(bufferFrameSize)
         return (totalFrames / sampleRateHz) * 1000.0
     }
 
@@ -66,12 +70,15 @@ public struct AudioDeviceTelemetry: Codable, Sendable, Equatable {
 
 public enum AudioOptimizerError: LocalizedError {
     case noDefaultOutputDevice
+    case deviceUnavailable
     case coreAudioStatus(OSStatus, String)
 
     public var errorDescription: String? {
         switch self {
         case .noDefaultOutputDevice:
             return "기본 macOS 오디오 출력 장치를 찾을 수 없습니다."
+        case .deviceUnavailable:
+            return "CoreAudio 장치 정보를 확인할 수 없습니다. 연결이 안정되면 다시 시도해 주세요."
         case .coreAudioStatus(let status, let context):
             return "CoreAudio 오류 (\(context)): OSStatus \(status)"
         }
@@ -85,7 +92,7 @@ public struct AudioOptimizer {
         let name = deviceName(for: deviceID) ?? "Unknown Output Device"
         let (transportLabel, isBT) = transportInfo(for: deviceID)
         let sampleRate = try nominalSampleRate(for: deviceID)
-        let bufferFrames = (try? ioBufferFrameSize(for: deviceID)) ?? 512
+        let bufferFrames = try ioBufferFrameSize(for: deviceID)
         let (minBuf, maxBuf) = bufferFrameSizeRange(for: deviceID)
         let devLat = u32Property(
             deviceID: deviceID,
@@ -98,6 +105,9 @@ public struct AudioOptimizer {
             scope: kAudioDevicePropertyScopeOutput
         ) ?? 0
         let streamLat = firstOutputStreamLatency(for: deviceID) ?? 0
+        // A device switch can occur between HAL reads. Never persist an
+        // estimate for the old device with the new output's settings.
+        guard try defaultOutputDeviceID() == deviceID else { throw AudioOptimizerError.deviceUnavailable }
 
         return AudioDeviceTelemetry(
             deviceID: deviceID,
@@ -235,6 +245,11 @@ public struct AudioOptimizer {
 
     /// Lists all currently connected CoreAudio device IDs.
     public static func allConnectedDeviceIDs() -> [AudioDeviceID] {
+        (try? connectedDeviceIDs()) ?? []
+    }
+
+    /// A failed HAL query must not retire a device from the recovery journal.
+    private static func connectedDeviceIDs() throws -> [AudioDeviceID] {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -242,15 +257,32 @@ public struct AudioOptimizer {
         )
         var dataSize: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize) == noErr,
-              dataSize >= MemoryLayout<AudioDeviceID>.size else {
-            return []
+              dataSize >= MemoryLayout<AudioDeviceID>.size,
+              Int(dataSize).isMultiple(of: MemoryLayout<AudioDeviceID>.size) else {
+            throw AudioOptimizerError.deviceUnavailable
         }
         let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
         var ids = [AudioDeviceID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize, &ids) == noErr else {
-            return []
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize, &ids) == noErr,
+              Int(dataSize) == count * MemoryLayout<AudioDeviceID>.size else {
+            throw AudioOptimizerError.deviceUnavailable
         }
         return ids
+    }
+
+    static func recoveryDeviceID(_ original: AudioDeviceID, _ uid: String?) throws -> AudioDeviceID? {
+        let ids = try connectedDeviceIDs()
+        guard let uid else { return ids.contains(original) ? original : nil }
+        var unknown = false
+        for id in ids {
+            guard let candidate = deviceUID(for: id), !candidate.isEmpty else {
+                unknown = true
+                continue
+            }
+            if candidate == uid { return id }
+        }
+        if unknown { throw AudioOptimizerError.deviceUnavailable }
+        return nil
     }
 
     public static func isDeviceConnected(_ deviceID: AudioDeviceID) -> Bool {
@@ -301,6 +333,7 @@ public struct AudioOptimizer {
         guard status == noErr else {
             throw AudioOptimizerError.coreAudioStatus(status, "NominalSampleRate 조회")
         }
+        guard rate.isFinite, rate > 0, rate < Double(Int.max) else { throw AudioOptimizerError.deviceUnavailable }
         return rate
     }
 
@@ -316,6 +349,7 @@ public struct AudioOptimizer {
         guard status == noErr else {
             throw AudioOptimizerError.coreAudioStatus(status, "BufferFrameSize 조회")
         }
+        guard frames > 0 else { throw AudioOptimizerError.deviceUnavailable }
         return frames
     }
 
@@ -328,7 +362,8 @@ public struct AudioOptimizer {
         var range = AudioValueRange(mMinimum: 32, mMaximum: 4096)
         var size = UInt32(MemoryLayout<AudioValueRange>.size)
         let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &range)
-        guard status == noErr else { return (32, 4096) }
+        guard status == noErr, range.mMinimum >= 1, range.mMaximum >= range.mMinimum,
+              range.mMaximum <= Double(UInt32.max) else { return (32, 4096) }
         return (UInt32(range.mMinimum), UInt32(range.mMaximum))
     }
 

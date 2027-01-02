@@ -366,6 +366,12 @@ public struct GearLayoutConfig: Codable, Sendable, Equatable {
     }
 
     public var isValid: Bool {
+        // Also validate the selected display's stored calibration. In particular
+        // a negative confidence width must never pass the verification check.
+        if let bias = calibratedCaptureZeroBiasMs, Int(exactly: bias.rounded()) == nil { return false }
+        if let width = calibratedCaptureZeroBiasCIHalfWidthMs, !width.isFinite || width < 0 { return false }
+        if let aspect = calibratedWindowAspect, !aspect.isFinite || aspect <= 0 { return false }
+        if let line = calibratedJudgmentLineY, !(line > gearTop + 0.25 && line <= 0.96) { return false }
         let altKeyValid: Bool = {
             guard buttonMode == .fiveB, let alt = secondaryCenterKeyCode else { return true }
             return !laneKeyCodes.contains(alt)
@@ -419,6 +425,10 @@ public struct DeviceSyncProfile: Codable, Sendable, Equatable, Identifiable {
     /// Independent of the quality of the display calibration. Old files have no source.
     public enum TimingSource: String, Codable, Sendable { case measured, manual, converted }
     public var timingSource: TimingSource?
+
+    package var isProvisionalTiming: Bool {
+        timingSource == .converted || isBaselineVerified == false
+    }
 
     private var sourceRank: Int {
         switch timingSource {
@@ -560,6 +570,9 @@ public enum DeviceSyncRecommendation: Sendable, Equatable {
         switch self {
         case .exactSaved(let p):
             let sign = p.judgmentTiming > 0 ? "+\(p.judgmentTiming)" : "\(p.judgmentTiming)"
+            if p.timingSource == .converted {
+                return "저장된 환산값: 판정 타이밍 \(sign) (직접 측정 권장)"
+            }
             if p.isBaselineVerified == false {
                 return "임시 저장된 영점: 판정 타이밍 \(sign) (미검증 B₀ · 1단계 재교정 권장)"
             }
@@ -613,6 +626,20 @@ public struct SyncProfileStore {
         try data.write(to: url, options: .atomic)
     }
 
+    // The panel can remain open during display migration or another edit.
+    // Never replace the whole file with an earlier UI snapshot when deleting one row.
+    package static func deleteProfile(_ profile: DeviceSyncProfile, at url: URL = profilesFileURL) throws -> [DeviceSyncProfile] {
+        var all = try JSONDecoder().decode([DeviceSyncProfile].self, from: Data(contentsOf: url))
+        guard let index = all.firstIndex(of: profile) else {
+            throw CocoaError(.fileWriteFileExists, userInfo: [
+                NSLocalizedDescriptionKey: "프로필이 변경되었습니다. 영점 조절기를 다시 열어 확인해 주세요."
+            ])
+        }
+        all.remove(at: index)
+        try saveProfiles(all, to: url)
+        return all
+    }
+
     public static func upsertProfile(_ profile: DeviceSyncProfile, at url: URL = profilesFileURL) throws -> [DeviceSyncProfile] {
         var all = FileManager.default.fileExists(atPath: url.path)
             ? try JSONDecoder().decode([DeviceSyncProfile].self, from: Data(contentsOf: url)) : []
@@ -648,10 +675,21 @@ public struct SyncProfileStore {
     ) -> GearLayoutConfig {
         var layout = GearLayoutConfig()
         if let data = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder().decode(GearLayoutConfig.self, from: data), decoded.isValid {
+           let decoded = try? JSONDecoder().decode(GearLayoutConfig.self, from: data) {
             layout = decoded
         }
         if let key { layout.selectDisplay(key) }
+        // The top-level fields are just the last screen's projection. Validate
+        // after selection so one broken record cannot affect a healthy screen.
+        if !layout.isValid {
+            layout.clearCalibrationPreservingJudgmentLine()
+            layout.isJudgmentLineConfirmed = false
+            layout.judgmentLineY = GearLayoutConfig().judgmentLineY
+            if !layout.isValid {
+                layout = GearLayoutConfig()
+                if let key { layout.selectDisplay(key) }
+            }
+        }
         return layout
     }
 
@@ -694,7 +732,7 @@ public struct SyncProfileStore {
         let effectiveBuf: UInt32 = (useObservedBuffer && telemetry.bufferFrameSize >= 16)
             ? telemetry.bufferFrameSize
             : targetBufferFrames
-        let totalFrames = Double(telemetry.deviceLatencyFrames + telemetry.streamLatencyFrames + telemetry.safetyOffsetFrames + effectiveBuf)
+        let totalFrames = telemetry.fixedLatencyFrames + Double(effectiveBuf)
         return (totalFrames / rate) * 1000.0
     }
 
@@ -718,16 +756,12 @@ public struct SyncProfileStore {
         let effectiveHW: UInt32 = (useObservedBuffer && telemetry.bufferFrameSize >= 16)
             ? telemetry.bufferFrameSize
             : clampedRequested
-        let fixed = telemetry.deviceLatencyFrames + telemetry.streamLatencyFrames + telemetry.safetyOffsetFrames
-        let totalFrames: UInt32
-        switch audioBackend {
-        case .macCoreASIO:
+        var totalFrames = telemetry.fixedLatencyFrames + Double(effectiveHW)
+        if audioBackend == .macCoreASIO {
             let queueTarget = max(UInt32(64), max(targetBufferFrames, effectiveHW))
-            totalFrames = fixed + effectiveHW + queueTarget
-        case .tunedCoreAudioWASAPI:
-            totalFrames = fixed + effectiveHW
+            totalFrames += Double(queueTarget)
         }
-        return (Double(totalFrames) / rate) * 1000.0
+        return totalFrames / rate * 1000.0
     }
 
     public static func exactProfile(
@@ -817,9 +851,14 @@ public struct SyncProfileStore {
                 : (currentLegacyAudioLatencyMs ?? currentAudioLatencyMs)
         }
 
-        // Sort newest-first so any pre-existing duplicate UID entries on disk always resolve to the latest calibration
-        let sortedProfiles = profiles.sorted(by: { $0.updatedAt > $1.updatedAt })
-        let exact = exactProfile(profiles: sortedProfiles, audioDeviceName: audioDeviceName, audioDeviceUID: audioDeviceUID,
+        // JSON can contain a finite Double much larger than Int.max. Ignore
+        // invalid inputs without removing any rows from the user's file.
+        func validLatency(_ ms: Double) -> Bool { ms >= 0 && Int(exactly: ms.rounded()) != nil }
+        let usable = profiles.filter { (-100...100).contains($0.judgmentTiming) && validLatency($0.measuredAudioLatencyMs) }
+        func convertedTiming(_ timing: Int, delta: Double) -> Int {
+            Int(max(-100, min(100, Double(timing) - delta.rounded())))
+        }
+        let exact = exactProfile(profiles: usable, audioDeviceName: audioDeviceName, audioDeviceUID: audioDeviceUID,
                                  audioBackend: audioBackend, displayName: displayName, displayRefreshHz: displayRefreshHz,
                                  displayUID: displayUID)
         func sameScreen(_ p: DeviceSyncProfile) -> Bool {
@@ -827,7 +866,8 @@ public struct SyncProfileStore {
             return p.displayUID == nil && p.displayName == displayName
         }
 
-        if !isAudioLatencyKnown {
+        if !isAudioLatencyKnown || !validLatency(currentAudioLatencyMs) ||
+            currentLegacyAudioLatencyMs.map(validLatency) == false {
             if let exact {
                 return .exactSaved(exact)
             }
@@ -840,8 +880,7 @@ public struct SyncProfileStore {
             let isExactVerified = exact.isBaselineVerified == true && exact.timingSource != .converted
             // If ASIO buffer size or driver latency changed on the same device (>= 0.5ms), convert automatically!
             if abs(bufferDeltaMs) >= 0.5 {
-                let converted = exact.judgmentTiming - Int(bufferDeltaMs.rounded())
-                let clamped = max(-100, min(100, converted))
+                let clamped = convertedTiming(exact.judgmentTiming, delta: bufferDeltaMs)
                 // If converting a legacy v1 profile across a buffer change where v1 and v2 models diverge,
                 // OR converting from a profile without explicit verified B₀ (`nil` or `false`), mark temporary (`displayMatched: false`)!
                 let isLegacyModelDivergence = ((exact.latencyModelVersion ?? 1) < 2)
@@ -870,7 +909,7 @@ public struct SyncProfileStore {
         }
 
         // Preserve exact matches above. Only rank the sources for a new environment.
-        let references = profiles.sorted(by: DeviceSyncProfile.preferredReference)
+        let references = usable.sorted(by: DeviceSyncProfile.preferredReference)
         func pickBestReference(matching predicate: (DeviceSyncProfile) -> Bool) -> DeviceSyncProfile? {
             references.first(where: predicate)
         }
@@ -889,8 +928,7 @@ public struct SyncProfileStore {
         // reported output delay. A player following visual cues may see no shift.
         let comparableLatency = latencyForProfileModel(ref)
         let deltaMs = comparableLatency - ref.measuredAudioLatencyMs
-        let converted = ref.judgmentTiming - Int(deltaMs.rounded())
-        let clamped = max(-100, min(100, converted))
+        let clamped = convertedTiming(ref.judgmentTiming, delta: deltaMs)
         let isLegacyCrossModel = ((ref.latencyModelVersion ?? 1) < 2)
             && (currentLegacyAudioLatencyMs != nil)
             && abs(currentAudioLatencyMs - (currentLegacyAudioLatencyMs ?? currentAudioLatencyMs)) >= 0.5

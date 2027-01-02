@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CoreGraphics
 
 public struct StorageVolumeInfo: Codable, Sendable, Equatable, Identifiable {
     public var id: String { path }
@@ -29,6 +30,8 @@ public enum BottleManagerError: LocalizedError {
     case steamNotInstalled(String)
     case wineInitializationFailed(Int32, String)
     case steamAppsNotEmpty(String)
+    case invalidLibraryPath
+    case steamSessionBusy
     case overlaySessionConflict
 
     public var errorDescription: String? {
@@ -41,6 +44,10 @@ public enum BottleManagerError: LocalizedError {
             return "Wine Bottle 초기화 실패 (코드 \(code)): \(log)"
         case .overlaySessionConflict:
             return "오버레이 설정을 바꾸려면 DJMAX를 종료하고 런처에서 연 Steam 메뉴에서 ‘종료’를 선택한 뒤 다시 시도해 주세요."
+        case .invalidLibraryPath:
+            return "Steam 라이브러리와 겹치지 않는 별도 폴더를 선택해 주세요."
+        case .steamSessionBusy:
+            return "DJMAX와 런처에서 실행한 Steam을 완전히 종료한 뒤 다시 시도해 주세요."
         case .steamAppsNotEmpty(let path):
             return "기존 steamapps 폴더에 이미 게임 파일이 있어 자동 심볼릭 링크 전환을 중단했습니다 (\(path)). 기존 데이터를 백업/이동한 뒤 다시 시도해 주세요."
         }
@@ -115,25 +122,31 @@ public struct BottleManager {
         return Double(bytes) / (1024.0 * 1024.0 * 1024.0)
     }
 
+    /// Maintenance can be requested after a launch timeout left Steam open.
+    /// The launcher's lease alone cannot protect a login, update or download.
+    package static func requireIdleBottle() throws {
+        guard !isProcessRunning(matching: "DJMAX RESPECT V.exe"),
+              !isProcessRunning(matching: "steam.exe"),
+              !isProcessRunning(matching: "steamwebhelper.exe") else {
+            throw BottleManagerError.steamSessionBusy
+        }
+    }
+
     /// Initializes or updates the dedicated DJMAX Wine Bottle:
     /// 1. Runs `wineboot -u` to build clean prefix structure.
     /// 2. Injects DXMT Metal DLLs (`winemetal.dll`, `d3d11.dll`, `dxgi.dll`) + `dxmt.conf`.
     /// 3. Links `steamapps` to an external SSD path if configured (solving 105 GiB internal SSD constraint!).
     /// 4. Applies DJMAX RESPECT V registry fixes (DLL overrides, Borderless Windowed Unity screen manager flags, Mouse/IME tweaks, GStreamer BGA media overrides).
     public static func provisionBottle(config: LauncherConfig) throws -> [String] {
+        try requireIdleBottle()
         var logs: [String] = []
         let bottleURL = URL(fileURLWithPath: config.bottleRootPath, isDirectory: true)
         try FileManager.default.createDirectory(at: bottleURL, withIntermediateDirectories: true)
 
         let resolved = try EngineManager.resolveActiveWineBinaryWithTrack(for: config.engineTrack)
         let wineBin = resolved.url
-        var effectiveConfig = config
+        let effectiveConfig = config.forEngine(resolved.actualTrack)
         if resolved.actualTrack != config.engineTrack {
-            effectiveConfig.engineTrack = resolved.actualTrack
-            if resolved.actualTrack == .stockBaseline {
-                effectiveConfig.audioBackend = .tunedCoreAudioWASAPI
-                effectiveConfig.rawKeyFastpath = false
-            }
             logs.append("[엔진 안내] 커스텀 패치 엔진이 없어 기본 Wine 엔진(\(resolved.actualTrack.rawValue))으로 대체 실행합니다.")
         }
         let winebootURL = wineBin.deletingLastPathComponent().appendingPathComponent("wineboot")
@@ -211,53 +224,83 @@ public struct BottleManager {
         return logs
     }
 
-    /// Maps `<bottle>/drive_c/Program Files (x86)/Steam/steamapps` to an External SSD folder when selected,
-    /// allowing DJMAX RESPECT V (~80GB) to live completely on an External SSD while keeping Wine boot fast.
-    public static func configureSteamLibraryStorage(bottleURL: URL, targetSteamLibraryPath: String) throws -> String {
+    public static func internalSteamLibrary(in bottle: URL) -> URL {
+        bottle.appendingPathComponent("drive_c/Program Files (x86)/Steam/steamapps", isDirectory: true)
+    }
+
+    /// Never delete the old link before the new path and the launcher's config are committed.
+    public static func configureSteamLibraryStorage(
+        bottleURL: URL, targetSteamLibraryPath: String, commit: () throws -> Void = {}
+    ) throws -> String {
         let fm = FileManager.default
-        let steamDir = bottleURL.appendingPathComponent("drive_c/Program Files (x86)/Steam", isDirectory: true)
+        let apps = internalSteamLibrary(in: bottleURL).standardizedFileURL
+        let steamDir = apps.deletingLastPathComponent()
+        let target = URL(fileURLWithPath: targetSteamLibraryPath, isDirectory: true).standardizedFileURL
+        let useInternal = apps.path == target.path
+        let message = useInternal
+            ? "[Storage] 기본 Bottle 내부 Steam 라이브러리 경로 사용 (\(apps.path))"
+            : "[Storage] 대용량 게임 데이터(steamapps) 외부 경로 연결 완료 -> \(target.path)"
+        guard targetSteamLibraryPath.hasPrefix("/"),
+              !target.path.hasPrefix(apps.path + "/"), !apps.path.hasPrefix(target.path + "/"),
+              target.path != "/" else { throw BottleManagerError.invalidLibraryPath }
         try fm.createDirectory(at: steamDir, withIntermediateDirectories: true)
-
-        let defaultSteamApps = steamDir.appendingPathComponent("steamapps", isDirectory: true)
-        let standardizedDefault = defaultSteamApps.standardizedFileURL.path
-        let standardizedTarget = URL(fileURLWithPath: targetSteamLibraryPath, isDirectory: true).standardizedFileURL.path
-
-        if standardizedDefault == standardizedTarget {
-            if let attrs = try? fm.attributesOfItem(atPath: defaultSteamApps.path),
-               attrs[.type] as? FileAttributeType == .typeSymbolicLink {
-                try fm.removeItem(at: defaultSteamApps)
+        var info = stat()
+        let exists = lstat(apps.path, &info) == 0
+        guard exists || errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let isLink = exists && info.st_mode & S_IFMT == S_IFLNK
+        if exists && !isLink {
+            guard info.st_mode & S_IFMT == S_IFDIR else { throw BottleManagerError.invalidLibraryPath }
+            if useInternal {
+                try commit()
+                return message
             }
-            try fm.createDirectory(at: defaultSteamApps, withIntermediateDirectories: true)
-            return "[Storage] 기본 Bottle 내부 Steam 라이브러리 경로 사용 (\(standardizedDefault))"
-        }
-
-        try fm.createDirectory(atPath: standardizedTarget, withIntermediateDirectories: true)
-
-        // If defaultSteamApps is already a symlink, remember previous destination so we can roll back if relinking fails
-        var previousSymlinkDestination: String?
-        if let attrs = try? fm.attributesOfItem(atPath: defaultSteamApps.path),
-           attrs[.type] as? FileAttributeType == .typeSymbolicLink {
-            previousSymlinkDestination = try? fm.destinationOfSymbolicLink(atPath: defaultSteamApps.path)
-            try fm.removeItem(at: defaultSteamApps)
-        } else if fm.fileExists(atPath: defaultSteamApps.path) {
-            // Strictly propagate directory-listing errors (never treat permission/IO failures as an empty folder!)
-            let contents = try fm.contentsOfDirectory(atPath: defaultSteamApps.path)
-            if contents.isEmpty {
-                try fm.removeItem(at: defaultSteamApps)
-            } else {
-                throw BottleManagerError.steamAppsNotEmpty(defaultSteamApps.path)
+            guard try fm.contentsOfDirectory(atPath: apps.path).isEmpty else {
+                throw BottleManagerError.steamAppsNotEmpty(apps.path)
             }
         }
 
-        do {
-            try fm.createSymbolicLink(atPath: defaultSteamApps.path, withDestinationPath: standardizedTarget)
-        } catch {
-            if let prev = previousSymlinkDestination {
-                try? fm.createSymbolicLink(atPath: defaultSteamApps.path, withDestinationPath: prev)
+        let staged = steamDir.appendingPathComponent(".steamapps-\(UUID().uuidString)")
+        if useInternal {
+            try fm.createDirectory(at: staged, withIntermediateDirectories: false)
+        } else {
+            // Resolve aliases through an existing link before exchanging it. Never
+            // point steamapps at itself, its parent, or a directory inside itself.
+            let location = steamDir.resolvingSymlinksInPath().appendingPathComponent("steamapps").path
+            let destination = target.resolvingSymlinksInPath().path
+            guard destination != location, destination != "/",
+                  !destination.hasPrefix(location + "/"), !location.hasPrefix(destination + "/") else {
+                throw BottleManagerError.invalidLibraryPath
             }
+            try fm.createDirectory(at: target, withIntermediateDirectories: true)
+            try fm.createSymbolicLink(atPath: staged.path, withDestinationPath: target.resolvingSymlinksInPath().path)
+        }
+        // Only unlink a symlink or remove an empty directory. Never recursively
+        // remove a library if Steam populated it during the operation.
+        func removeStaged() {
+            if unlink(staged.path) != 0 { _ = rmdir(staged.path) }
+        }
+        func move(_ from: URL, _ to: URL) throws {
+            let flags = UInt32(exists ? RENAME_SWAP : RENAME_EXCL)
+            guard renamex_np(from.path, to.path, flags) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        do { try move(staged, apps) } catch {
+            removeStaged()
             throw error
         }
-        return "[Storage] 대용량 게임 데이터(steamapps) 외부 경로 연결 완료 -> \(standardizedTarget)"
+        do {
+            if exists, !isLink, try !fm.contentsOfDirectory(atPath: staged.path).isEmpty {
+                throw BottleManagerError.steamAppsNotEmpty(apps.path)
+            }
+            try commit()
+        } catch {
+            try move(apps, staged)
+            removeStaged()
+            throw error
+        }
+        if exists { removeStaged() }
+        return message
     }
 
     /// Generates Windows Registry `.reg` preset tailored specifically for DJMAX RESPECT V (Unity D3D11 + Media Foundation BGAs).
@@ -321,6 +364,7 @@ public struct BottleManager {
             logs.append("[Steam] 정품 Steam 클라이언트가 이미 설치되어 있습니다 (\(existingSteam.path)).")
             return logs
         }
+        try requireIdleBottle()
 
         let bottleURL = URL(fileURLWithPath: config.bottleRootPath, isDirectory: true)
         try FileManager.default.createDirectory(at: bottleURL, withIntermediateDirectories: true)
@@ -333,17 +377,12 @@ public struct BottleManager {
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw BottleManagerError.steamInstallerDownloadFailed("HTTP \(http.statusCode)")
         }
+        try requireIdleBottle()
         try? FileManager.default.removeItem(at: installerURL)
         try FileManager.default.moveItem(at: tempURL, to: installerURL)
 
         let wineBin = try EngineManager.resolveActiveWineBinary(for: config.engineTrack)
-        let wineserverBin = wineBin.deletingLastPathComponent().appendingPathComponent("wineserver")
         let env = config.buildLaunchEnvironment(winePrefix: bottleURL.path)
-
-        // Ensure no locked steam.exe process blocks NSIS file extraction
-        if FileManager.default.isExecutableFile(atPath: wineserverBin.path) {
-            try? runWineProcess(executable: wineserverBin, arguments: ["-k"], environment: env)
-        }
 
         logs.append("[Steam] 조용한 설치(/S) 실행 중...")
         try runWineProcess(executable: wineBin, arguments: [installerURL.path, "/S"], environment: env)
@@ -375,57 +414,24 @@ public struct BottleManager {
 
         let resolved = try EngineManager.resolveActiveWineBinaryWithTrack(for: config.engineTrack)
         let wineBin = resolved.url
-        var effectiveConfig = config
-        if resolved.actualTrack != config.engineTrack {
-            effectiveConfig.engineTrack = resolved.actualTrack
-            if resolved.actualTrack == .stockBaseline {
-                effectiveConfig.audioBackend = .tunedCoreAudioWASAPI
-                effectiveConfig.rawKeyFastpath = false
-            }
-        }
+        let effectiveConfig = config.forEngine(resolved.actualTrack)
         var baseEnv = effectiveConfig.buildLaunchEnvironment(winePrefix: effectiveConfig.bottleRootPath, mode: mode)
         if launcherManagesHotplugAudio {
             baseEnv["DJMAX_LAUNCHER_HOTPLUG_WATCHDOG"] = "1"
         }
         let env = mergeWineLibraryPaths(baseEnv, wineBin: wineBin)
 
-        // Always write fresh dxmt.conf right before launch so refresh-rate (60/120/144Hz) & forceSDR
-        // changes take effect immediately without requiring manual Bottle re-provisioning!
-        let dxmtConfContent = """
-        # Auto-generated by DJMAX-Mac Launcher
-        dxgi.forceSDR = \(effectiveConfig.forceSDR ? "True" : "False")
-        d3d11.preferredMaxFrameRate = \(effectiveConfig.targetRefreshRate)
-        """
         let bottleURL = URL(fileURLWithPath: effectiveConfig.bottleRootPath, isDirectory: true)
-        EngineManager.ensureBottleSystem32DXMT(bottleURL: bottleURL, wineBin: wineBin)
-        let dxmtConfBottle = bottleURL.appendingPathComponent("dxmt.conf")
-        do {
-            try dxmtConfContent.write(to: dxmtConfBottle, atomically: true, encoding: .utf8)
-        } catch {
-            fputs("[DJMAXCore 경고] Bottle dxmt.conf 쓰기 실패 (\(dxmtConfBottle.path)): \(error.localizedDescription)\n", stderr)
-        }
-
-        let djmaxDir = URL(fileURLWithPath: effectiveConfig.steamLibraryPath)
-            .appendingPathComponent("common/DJMAX RESPECT V", isDirectory: true)
-        if FileManager.default.fileExists(atPath: djmaxDir.path) {
-            let dst = djmaxDir.appendingPathComponent("dxmt.conf")
-            do {
-                try dxmtConfContent.write(to: dst, atomically: true, encoding: .utf8)
-            } catch {
-                fputs("[DJMAXCore 경고] 게임 폴더 dxmt.conf 쓰기 실패 (\(dst.path)): \(error.localizedDescription)\n", stderr)
-            }
-        }
-
-        // Synchronize Steam session environment: if an older steam.exe is already running with stale
-        // audio buffer / 48kHz lock / Metal HUD / engine settings (and DJMAX is not actively running), cleanly restart
-        // Steam so DJMAX RESPECT V inherits the exact newly selected DJMAX_AUDIO_* & MTL_HUD_ENABLED!
+        // Steam passes its original environment to DJMAX even when launched via IPC.
         let stampURL = bottleURL.appendingPathComponent("active-steam-env.json")
         let desiredStamp = SteamEnvStamp(
             engineTrack: effectiveConfig.engineTrack.rawValue,
             audioPeriodFrames: effectiveConfig.latencyPreset.audioPeriodFrames,
             lockSampleRate48k: effectiveConfig.lockSampleRate48k,
             launcherManagesHotplugAudio: launcherManagesHotplugAudio,
+            lightweightSteamMode: effectiveConfig.lightweightSteamMode && mode != .purchase,
             showMetalHUD: effectiveConfig.showMetalHUD,
+            autoHideGameMenuBar: env["DJMAX_AUTO_HIDE_MENU_BAR"] == "1",
             hardwareBGADecoding: effectiveConfig.hardwareBGADecoding,
             targetRefreshRate: effectiveConfig.targetRefreshRate,
             forceSDR: effectiveConfig.forceSDR,
@@ -437,29 +443,40 @@ public struct BottleManager {
         let steamActive = isProcessRunning(matching: "steam.exe") || isProcessRunning(matching: "steamwebhelper.exe")
         let gameActive = isProcessRunning(matching: "DJMAX RESPECT V.exe")
         let previousStamp = (steamActive || gameActive) ? readSteamStamp(at: stampURL) : nil
-        try validateOverlaySession(mode: mode, previousStamp: previousStamp,
-                                   steamActive: steamActive, gameActive: gameActive)
-        if steamActive && !gameActive {
-            let isSilentBg = hasSilentBackgroundSteam()
-            if shouldRestartExistingSteam(
-                previousStamp: previousStamp,
-                desiredStamp: desiredStamp,
-                isSilentBackgroundSteam: isSilentBg
-            ) {
-                // Cleanly terminate the entire Wine session before relaunching Steam.
-                // This prevents stale `-silent` background Steam sessions (which frequently lose IPC
-                // responsiveness across macOS sleep/wake cycles) from silently ignoring `-applaunch`.
-                terminateWineSession(config: effectiveConfig, wineBin: wineBin, environment: env)
-            }
+        try prepareSteamSession(mode: mode, previous: previousStamp, desired: desiredStamp,
+                                steamActive: steamActive, gameActive: gameActive,
+                                silent: steamActive && hasSilentBackgroundSteam()) {
+            terminateWineSession(config: effectiveConfig, wineBin: wineBin, environment: env)
         }
-        // Clean up any leftover orphaned winedevice.exe from earlier terminated sessions (only if no wineserver is alive).
+        // Neither the stamp nor DXMT files should change on a rejected launch.
         cleanupOrphanedWineDevices()
-        // Never start an overlay-enabled session if its policy cannot be recorded.
-        let stampData = try JSONEncoder().encode(desiredStamp)
-        if mode == .purchase {
-            try stampData.write(to: stampURL, options: .atomic)
-        } else {
-            try? stampData.write(to: stampURL, options: .atomic)
+
+        // Always write fresh dxmt.conf right before launch so refresh-rate (60/120/144Hz) & forceSDR
+        // changes take effect immediately without requiring manual Bottle re-provisioning!
+        let dxmtConfContent = """
+        # Auto-generated by DJMAX-Mac Launcher
+        dxgi.forceSDR = \(effectiveConfig.forceSDR ? "True" : "False")
+        d3d11.preferredMaxFrameRate = \(effectiveConfig.targetRefreshRate)
+        """
+        EngineManager.ensureBottleSystem32DXMT(bottleURL: bottleURL, wineBin: wineBin)
+        let dxmtConfBottle = bottleURL.appendingPathComponent("dxmt.conf")
+        do {
+            try dxmtConfContent.write(to: dxmtConfBottle, atomically: true, encoding: .utf8)
+        } catch {
+            fputs("[DJMAXCore 경고] Bottle dxmt.conf 쓰기 실패 (\(dxmtConfBottle.path)): \(error.localizedDescription)\n", stderr)
+        }
+
+        // Follow Steam's actual path, including its external link. Provisioning
+        // may have kept a non-empty internal library despite a different config.
+        let djmaxDir = internalSteamLibrary(in: bottleURL)
+            .appendingPathComponent("common/DJMAX RESPECT V", isDirectory: true)
+        if FileManager.default.fileExists(atPath: djmaxDir.path) {
+            let dst = djmaxDir.appendingPathComponent("dxmt.conf")
+            do {
+                try dxmtConfContent.write(to: dst, atomically: true, encoding: .utf8)
+            } catch {
+                fputs("[DJMAXCore 경고] 게임 폴더 dxmt.conf 쓰기 실패 (\(dst.path)): \(error.localizedDescription)\n", stderr)
+            }
         }
 
         let proc = Process()
@@ -481,8 +498,29 @@ public struct BottleManager {
                 proc.standardError = fh
             }
         }
-        try proc.run()
+        try startWithSteamStamp(desiredStamp, at: stampURL) { try proc.run() }
         return proc
+    }
+
+    static func startWithSteamStamp(_ stamp: SteamEnvStamp, at url: URL, launch: () throws -> Void) throws {
+        let original: Data?
+        do { original = try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { original = nil }
+        let next = try JSONEncoder().encode(stamp)
+        guard next != original else { return try launch() }
+        // Validate the write before starting an unmanaged process. If spawning
+        // fails, restore the exact previous bytes, including legacy fields.
+        try next.write(to: url, options: .atomic)
+        do {
+            try launch()
+        } catch {
+            if let original {
+                try original.write(to: url, options: .atomic)
+            } else {
+                try FileManager.default.removeItem(at: url)
+            }
+            throw error
+        }
     }
 
     static func steamArguments(config: LauncherConfig, mode: SteamLaunchMode) -> [String] {
@@ -509,6 +547,21 @@ public struct BottleManager {
         guard steamActive || gameActive else { return }
         if mode == .purchase || previousStamp?.allowsOverlay == true {
             throw BottleManagerError.overlaySessionConflict
+        }
+    }
+
+    static func prepareSteamSession(mode: SteamLaunchMode, previous: SteamEnvStamp?, desired: SteamEnvStamp,
+                                    steamActive: Bool, gameActive: Bool, silent: Bool,
+                                    restart: () -> Bool) throws {
+        try validateOverlaySession(mode: mode, previousStamp: previous,
+                                   steamActive: steamActive, gameActive: gameActive)
+        guard !gameActive else { throw BottleManagerError.steamSessionBusy }
+        guard steamActive, shouldRestartExistingSteam(previousStamp: previous, desiredStamp: desired,
+                                                     isSilentBackgroundSteam: silent) else { return }
+        // A missing/old stamp or a configuration change is not permission to
+        // terminate a visible Steam session (login, update or download).
+        guard silent, restart() else {
+            throw BottleManagerError.steamSessionBusy
         }
     }
 
@@ -562,43 +615,78 @@ public struct BottleManager {
     /// IPC requests after macOS sleep/wake cycles.
     public static func hasSilentBackgroundSteam() -> Bool {
         var scratch: [UInt8] = []
-        for pid in matchingProcessIDs(matching: "steam.exe") {
-            guard let info = processInfo(for: pid, scratch: &scratch, executableOnly: false) else { continue }
-            let tokens = info.fullCommandLine.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            if tokens.contains(where: { $0.caseInsensitiveCompare("-silent") == .orderedSame }) {
-                return true
-            }
+        let clients = matchingProcessIDs(matching: "steam.exe")
+        guard clients.count == 1, let pid = clients.first,
+              let info = processInfo(for: pid, scratch: &scratch, executableOnly: false) else { return false }
+        let tokens = info.fullCommandLine.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard tokens.contains(where: { $0.caseInsensitiveCompare("-silent") == .orderedSame }) else { return false }
+        // Steam can still show login/update UI after a -silent launch. Its CEF
+        // windows may belong to a helper. Only inspect window metadata on cleanup.
+        let owners = Set([pid] + matchingProcessIDs(matching: "steamwebhelper.exe"))
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        return steamWindowsAreHidden(owners: owners, windows: windows as? [[String: Any]])
+    }
+
+    static func steamWindowsAreHidden(owners: Set<pid_t>, windows: [[String: Any]]?) -> Bool {
+        guard !owners.isEmpty, let windows, !windows.isEmpty else { return false }
+        return !windows.contains { item in
+            guard let pid = item["kCGWindowOwnerPID"] as? pid_t, owners.contains(pid),
+                  item["kCGWindowLayer"] as? Int == 0 else { return false }
+            guard let bounds = item["kCGWindowBounds"] as? [String: Any],
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return true }
+            return frame.width > 1 && frame.height > 1 && (item["kCGWindowAlpha"] as? Double ?? 1) > 0
         }
-        return false
     }
 
     /// Cleanly shuts down the active Wine session (`wineserver -k` + `-w`) for the DJMAX Bottle
     /// so invisible `-silent` Steam sessions never linger across days of sleep/wake draining battery
     /// or blocking subsequent `-applaunch` requests.
+    @discardableResult
     public static func terminateWineSession(
         config: LauncherConfig,
         wineBin: URL? = nil,
         environment: [String: String]? = nil
-    ) {
-        guard let resolvedWineBin = wineBin ?? (try? EngineManager.resolveActiveWineBinary(for: config.engineTrack)) else {
-            return
+    ) -> Bool {
+        guard hasSilentBackgroundSteam(), !isProcessRunning(matching: "DJMAX RESPECT V.exe"),
+              let resolvedWineBin = wineBin ?? (try? EngineManager.resolveActiveWineBinary(for: config.engineTrack)) else {
+            return false
         }
         let env = environment ?? mergeWineLibraryPaths(
             config.buildLaunchEnvironment(winePrefix: config.bottleRootPath),
             wineBin: resolvedWineBin
         )
         let wineserverBin = resolvedWineBin.deletingLastPathComponent().appendingPathComponent("wineserver")
-        if FileManager.default.isExecutableFile(atPath: wineserverBin.path) {
-            try? runWineProcess(executable: wineserverBin, arguments: ["-k"], environment: env)
-            try? runWineProcess(executable: wineserverBin, arguments: ["-w"], environment: env)
+        for flag in ["-k", "-w"] {
+            let command = Process()
+            command.executableURL = wineserverBin
+            command.arguments = [flag]
+            command.environment = ProcessInfo.processInfo.environment.merging(env) { _, override in override }
+            guard runServerCommand(command) else { return false }
         }
         for _ in 0..<10 {
             if !isProcessRunning(matching: "steam.exe") && !isProcessRunning(matching: "steamwebhelper.exe") {
-                break
+                guard !isProcessRunning(matching: "DJMAX RESPECT V.exe") else { return false }
+                cleanupOrphanedWineDevices()
+                return true
             }
             Thread.sleep(forTimeInterval: 0.3)
         }
-        cleanupOrphanedWineDevices()
+        return false
+    }
+
+    // Bound the short-lived control process, especially wineserver -w. On
+    // timeout, terminate only our waiter and do not start a replacement client.
+    static func runServerCommand(_ command: Process, timeout: TimeInterval = 8) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        command.standardOutput = FileHandle.nullDevice
+        command.standardError = FileHandle.nullDevice
+        command.terminationHandler = { _ in done.signal() }
+        do { try command.run() } catch { return false }
+        guard done.wait(timeout: .now() + timeout) == .success else {
+            if command.isRunning { command.terminate() }
+            return false
+        }
+        return command.terminationStatus == 0
     }
 
     // MARK: - Internal Helpers
@@ -608,7 +696,10 @@ public struct BottleManager {
         let audioPeriodFrames: UInt32
         let lockSampleRate48k: Bool?
         let launcherManagesHotplugAudio: Bool?
+        let lightweightSteamMode: Bool?
         let showMetalHUD: Bool
+        // nil also represents off in stamps from before this option existed.
+        let autoHideGameMenuBar: Bool?
         let hardwareBGADecoding: Bool
         let targetRefreshRate: Int
         let forceSDR: Bool
@@ -624,7 +715,9 @@ public struct BottleManager {
             audioPeriodFrames: UInt32,
             lockSampleRate48k: Bool? = nil,
             launcherManagesHotplugAudio: Bool? = nil,
+            lightweightSteamMode: Bool? = nil,
             showMetalHUD: Bool,
+            autoHideGameMenuBar: Bool = false,
             hardwareBGADecoding: Bool,
             targetRefreshRate: Int,
             forceSDR: Bool,
@@ -635,7 +728,9 @@ public struct BottleManager {
             self.audioPeriodFrames = audioPeriodFrames
             self.lockSampleRate48k = lockSampleRate48k
             self.launcherManagesHotplugAudio = launcherManagesHotplugAudio
+            self.lightweightSteamMode = lightweightSteamMode
             self.showMetalHUD = showMetalHUD
+            self.autoHideGameMenuBar = autoHideGameMenuBar ? true : nil
             self.hardwareBGADecoding = hardwareBGADecoding
             self.targetRefreshRate = targetRefreshRate
             self.forceSDR = forceSDR

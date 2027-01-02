@@ -1,5 +1,44 @@
 # 변경 이력 · Release notes
 
+## v0.2.11 · Build 20 · Local build
+
+- 사용자 편의 옵션에 **게임 중 메뉴 막대 자동 숨기기**를 추가했습니다. 지원하는 전용 엔진에서 DJMAX가 활성화된 동안 메뉴 막대와 Dock을 함께 자동으로 숨깁니다. 다른 앱으로 전환하거나 게임을 종료하면 원래 표시 방식이 적용됩니다. 기본값은 꺼짐이며 결제용 세션은 제외됩니다.
+- Added an opt-in menu bar and Dock auto-hide setting for DJMAX on compatible custom engines. Switching apps or exiting restores the foreground app’s presentation. Purchase sessions are excluded.
+
+## v0.2.11 · Build 19 · Local build
+
+### 한국어
+
+- 게임이 끝나면 열려 있는 영점 조절기도 게임 창과 오디오 버퍼 정보를 비웁니다. 측정 종료 시 창을 확인하는 동안 새 입력을 수집하지 않으며, 취소 후 재시작한 측정은 별도 버퍼를 사용합니다.
+- 같은 판정값을 다시 저장할 때 기존 표본과 측정 당시의 B₀ 검증 상태를 함께 보존합니다. 화면 눈금 초기화는 장치별 측정 기록을 유지합니다. 잘못된 모니터별 눈금은 다시 확인하도록 안내합니다.
+- Steam 로그인이나 다운로드 창이 보이면 강제 재시작을 피합니다. 설정 변경으로 재시작이 필요하면 Steam 메뉴에서 종료한 후 다시 실행하세요. Wine 종료 대기에 시간 제한을 두고, 프로세스 실행 실패 시 이전 세션 설정을 복원합니다.
+- 사용자 지정 Bottle의 기본 게임 경로와 DXMT 설정 파일 위치를 바로잡았습니다. Steam이나 게임이 실행 중이면 Bottle 초기화와 Steam 재설치를 중단합니다.
+- CLI와 GUI가 현재 전원 상태와 엔진에 맞춰 같은 실행 설정을 사용합니다. 잘못된 HUD 분석 옵션은 오류로 처리합니다.
+
+### English
+
+- Clear the game window and observed audio buffer when play ends with calibration open. Stop sampling while checking the final window and isolate retries from cancelled captures.
+- Keep the original samples and B₀ verification together when saving an unchanged timing. Resetting a screen's baseline preserves device history. Invalid display calibrations require confirmation.
+- Protect visible Steam windows during restarts. If settings changed, exit Steam from its menu and retry. Bound Wine shutdown waits and restore the previous environment record if process creation fails.
+- Use the custom Bottle's own default Steam library and follow its active game path for DXMT settings. Defer Bottle setup and Steam reinstallation while Steam or DJMAX is running.
+- Resolve power presets and engine fallback consistently in the CLI and GUI. Reject invalid HUD report options.
+
+## v0.2.11 · Build 18 · Local build
+
+### 한국어
+
+- 레인 키나 기어 위치가 바뀌면 이전 측정 결과와 누적 표본을 비웁니다. 저장한 환산값을 별도로 표시하고, 프로필 삭제 시 다른 장치의 최신 기록을 유지합니다.
+- 오디오 버퍼 조회에 실패하면 임의의 값으로 판정을 환산하지 않습니다. 장치 목록을 읽을 수 없으면 다음 복구를 위해 원래 설정을 보존합니다.
+- Steam 라이브러리 연결이 자기 자신을 가리키는 경로를 차단합니다. 설정 저장에 실패하면 기존 폴더 연결을 복원합니다.
+- Steam 경량 모드 변경을 세션 재시작 판단에 반영합니다. 기존 세션 종료에 실패하면 새 실행을 중단하고 설정을 보존합니다.
+
+### English
+
+- Changing lane bindings or gear geometry clears earlier measurement samples. Saved estimates are labeled separately. Deleting a profile preserves recent changes to other devices.
+- Calibration skips estimates when the audio buffer cannot be read. Recovery keeps the original settings if CoreAudio cannot enumerate devices.
+- Reject recursive Steam library links and restore the original location if saving the new configuration fails.
+- Check lightweight Steam mode when deciding whether to restart the client. If the previous session cannot be stopped, leave its settings intact and stop the new launch.
+
 ## v0.2.11 · Build 16 · Local build
 
 ### 한국어

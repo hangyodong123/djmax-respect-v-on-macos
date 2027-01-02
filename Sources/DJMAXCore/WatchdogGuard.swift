@@ -283,12 +283,18 @@ public struct WatchdogGuard {
     }
 
     package static func recoverSession(journalURL: URL = LauncherPaths.restoreJournalURL) -> Recovery {
-        journalLock.lock()
-        defer { journalLock.unlock() }
-        return recoverIfNeededUnlocked(journalURL: journalURL)
+        recoverSession(journalURL: journalURL, resolveDevice: AudioOptimizer.recoveryDeviceID)
     }
 
-    private static func recoverIfNeededUnlocked(journalURL: URL) -> Recovery {
+    static func recoverSession(journalURL: URL, resolveDevice: (UInt32, String?) throws -> UInt32?) -> Recovery {
+        journalLock.lock()
+        defer { journalLock.unlock() }
+        return recoverIfNeededUnlocked(journalURL: journalURL, resolveDevice: resolveDevice)
+    }
+
+    private static func recoverIfNeededUnlocked(
+        journalURL: URL, resolveDevice: (UInt32, String?) throws -> UInt32? = AudioOptimizer.recoveryDeviceID
+    ) -> Recovery {
         guard FileManager.default.fileExists(atPath: journalURL.path) else { return Recovery(state: .clean, logs: []) }
         guard let data = try? Data(contentsOf: journalURL),
               let journal = try? JSONDecoder().decode(SystemRestoreJournal.self, from: data) else {
@@ -306,12 +312,14 @@ public struct WatchdogGuard {
             for entry in devices {
                 // Resolve by persistent hardware UID when available so we never touch a recycled AudioDeviceID
                 // belonging to another device, and cleanly retire entries for disconnected/unplugged hardware.
-                let resolvedDeviceID: UInt32? = {
-                    if let uid = entry.deviceUID {
-                        return AudioOptimizer.deviceID(forUID: uid)
-                    }
-                    return AudioOptimizer.isDeviceConnected(entry.deviceID) ? entry.deviceID : nil
-                }()
+                let resolvedDeviceID: UInt32?
+                do {
+                    resolvedDeviceID = try resolveDevice(entry.deviceID, entry.deviceUID)
+                } catch {
+                    remainingAudioDevices.append(entry)
+                    logs.append("[Watchdog 경고] 오디오 장치 조회 실패로 복구 기록을 유지합니다.")
+                    continue
+                }
                 guard let targetDeviceID = resolvedDeviceID else {
                     let label = entry.deviceUID ?? String(entry.deviceID)
                     logs.append("[Watchdog] 분리된 CoreAudio 장치(\(label))는 복구 대상에서 정리했습니다.")
@@ -345,11 +353,17 @@ public struct WatchdogGuard {
                 }
             }
         } else {
-            let legacyDeviceConnected: Bool = {
-                guard let devID = journal.previousAudioDeviceID else { return true }
-                return AudioOptimizer.isDeviceConnected(devID)
-            }()
-            if !legacyDeviceConnected {
+            let legacyDeviceConnected: Bool?
+            do {
+                legacyDeviceConnected = try journal.previousAudioDeviceID.map { try resolveDevice($0, nil) != nil } ?? true
+            } catch {
+                legacyDeviceConnected = nil
+            }
+            if legacyDeviceConnected == nil {
+                remainingLegacySampleRateHz = journal.previousSampleRateHz
+                remainingLegacyBufferFrames = journal.previousBufferFrames
+                logs.append("[Watchdog 경고] 이전 오디오 장치 조회 실패로 복구 기록을 유지합니다.")
+            } else if legacyDeviceConnected == false {
                 logs.append("[Watchdog] 분리된 이전 CoreAudio 장치(\(journal.previousAudioDeviceID ?? 0))는 복구 대상에서 정리했습니다.")
             } else {
                 if let prevHz = journal.previousSampleRateHz {

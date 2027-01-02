@@ -149,6 +149,7 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
     public var showMetalHUD: Bool
     public var borderlessWindowed: Bool
     public var centerGameWindowOnLaunch: Bool
+    public var autoHideGameMenuBar: Bool
     public var hardwareBGADecoding: Bool
     public var lightweightSteamMode: Bool
     public var askBeforeGameLaunch: Bool
@@ -160,7 +161,7 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
     public init(
         playMode: PlayMode = .autoOptimal,
         bottleRootPath: String = LauncherPaths.defaultBottleURL.path,
-        steamLibraryPath: String = LauncherPaths.defaultSteamLibraryURL.path,
+        steamLibraryPath: String? = nil,
         audioBackend: AudioBackendMode = .macCoreASIO,
         latencyPreset: LatencyPreset = .ultraLow,
         engineTrack: EngineTrack = .djmaxPatched,
@@ -171,6 +172,7 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
         showMetalHUD: Bool = false,
         borderlessWindowed: Bool = true,
         centerGameWindowOnLaunch: Bool = true,
+        autoHideGameMenuBar: Bool = false,
         hardwareBGADecoding: Bool = true,
         lightweightSteamMode: Bool = true,
         askBeforeGameLaunch: Bool = true,
@@ -181,7 +183,7 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
     ) {
         self.playMode = playMode
         self.bottleRootPath = bottleRootPath
-        self.steamLibraryPath = steamLibraryPath
+        self.steamLibraryPath = steamLibraryPath ?? Self.internalLibraryPath(for: bottleRootPath)
         self.audioBackend = audioBackend
         self.latencyPreset = latencyPreset
         self.engineTrack = engineTrack
@@ -192,6 +194,7 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
         self.showMetalHUD = showMetalHUD
         self.borderlessWindowed = borderlessWindowed
         self.centerGameWindowOnLaunch = centerGameWindowOnLaunch
+        self.autoHideGameMenuBar = autoHideGameMenuBar
         self.hardwareBGADecoding = hardwareBGADecoding
         self.lightweightSteamMode = lightweightSteamMode
         self.askBeforeGameLaunch = askBeforeGameLaunch
@@ -201,12 +204,17 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
         self.rawKeyFastpath = rawKeyFastpath
     }
 
+    private static func internalLibraryPath(for bottleRootPath: String) -> String {
+        BottleManager.internalSteamLibrary(in: URL(fileURLWithPath: bottleRootPath, isDirectory: true)).path
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = LauncherConfig()
         self.playMode = try c.decodeIfPresent(PlayMode.self, forKey: .playMode) ?? defaults.playMode
         self.bottleRootPath = try c.decodeIfPresent(String.self, forKey: .bottleRootPath) ?? defaults.bottleRootPath
-        self.steamLibraryPath = try c.decodeIfPresent(String.self, forKey: .steamLibraryPath) ?? defaults.steamLibraryPath
+        self.steamLibraryPath = try c.decodeIfPresent(String.self, forKey: .steamLibraryPath)
+            ?? Self.internalLibraryPath(for: bottleRootPath)
         self.audioBackend = try c.decodeIfPresent(AudioBackendMode.self, forKey: .audioBackend) ?? defaults.audioBackend
         self.latencyPreset = try c.decodeIfPresent(LatencyPreset.self, forKey: .latencyPreset) ?? defaults.latencyPreset
         self.engineTrack = try c.decodeIfPresent(EngineTrack.self, forKey: .engineTrack) ?? defaults.engineTrack
@@ -217,6 +225,7 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
         self.showMetalHUD = try c.decodeIfPresent(Bool.self, forKey: .showMetalHUD) ?? defaults.showMetalHUD
         self.borderlessWindowed = try c.decodeIfPresent(Bool.self, forKey: .borderlessWindowed) ?? defaults.borderlessWindowed
         self.centerGameWindowOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .centerGameWindowOnLaunch) ?? defaults.centerGameWindowOnLaunch
+        self.autoHideGameMenuBar = try c.decodeIfPresent(Bool.self, forKey: .autoHideGameMenuBar) ?? defaults.autoHideGameMenuBar
         self.hardwareBGADecoding = try c.decodeIfPresent(Bool.self, forKey: .hardwareBGADecoding) ?? defaults.hardwareBGADecoding
         self.lightweightSteamMode = try c.decodeIfPresent(Bool.self, forKey: .lightweightSteamMode) ?? defaults.lightweightSteamMode
         self.askBeforeGameLaunch = try c.decodeIfPresent(Bool.self, forKey: .askBeforeGameLaunch) ?? defaults.askBeforeGameLaunch
@@ -224,6 +233,29 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
         self.rehideAppsOnGameReturn = try c.decodeIfPresent(Bool.self, forKey: .rehideAppsOnGameReturn) ?? false
         self.autoFocusModeWithShortcuts = try c.decodeIfPresent(Bool.self, forKey: .autoFocusModeWithShortcuts) ?? false
         self.rawKeyFastpath = try c.decodeIfPresent(Bool.self, forKey: .rawKeyFastpath) ?? true
+    }
+
+    /// Stored presets may have been saved on AC power or another Mac. Both
+    /// entry points resolve them for this launch without rewriting preferences.
+    package func forCurrentHardware(_ hardware: HardwareProfile) -> LauncherConfig {
+        var result = self
+        result.applyPlayMode(playMode, hardware: hardware)
+        return result
+    }
+
+    package func forEngine(_ track: EngineTrack) -> LauncherConfig {
+        var result = self
+        result.engineTrack = track
+        if track == .stockBaseline {
+            result.audioBackend = .tunedCoreAudioWASAPI
+            result.rawKeyFastpath = false
+        }
+        return result
+    }
+
+    package func resolvingInstalledEngine() -> LauncherConfig {
+        let resolved = try? EngineManager.resolveActiveWineBinaryWithTrack(for: engineTrack)
+        return forEngine(resolved?.actualTrack ?? engineTrack)
     }
 
     /// Automatically configures every underlying audio, display, input, and thermal parameter
@@ -271,10 +303,7 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
             self.lightweightSteamMode = true
             self.rawKeyFastpath = true
         case .custom:
-            if self.engineTrack == .stockBaseline {
-                self.audioBackend = .tunedCoreAudioWASAPI
-                self.rawKeyFastpath = false
-            }
+            self = forEngine(engineTrack)
         }
     }
 
@@ -315,6 +344,9 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
             "DJMAX_AUDIO_PERIOD_FRAMES": String(latencyPreset.audioPeriodFrames),
             "DJMAX_AUDIO_LOCK_48K": lockSampleRate48k ? "1" : "0",
             "DJMAX_RAW_KEY_FASTPATH": (rawKeyFastpath && engineTrack == .djmaxPatched) ? "1" : "0",
+            // Steam can start DJMAX later. The Mac driver checks the PE image name
+            // before applying presentation options to the game's NSApplication.
+            "DJMAX_AUTO_HIDE_MENU_BAR": (autoHideGameMenuBar && engineTrack == .djmaxPatched && mode != .purchase) ? "1" : "0",
             "DJMAX_STEAM_INPROC_GPU": "1",
             "WINE_DO_NOT_CREATE_DXGI_DEVICE_MANAGER": "1",
             // Keep Steam Overlay Present hooks out of normal gameplay.
@@ -366,7 +398,7 @@ public enum LauncherPaths {
     }
 
     public static var defaultSteamLibraryURL: URL {
-        defaultBottleURL.appendingPathComponent("drive_c/Program Files (x86)/Steam/steamapps", isDirectory: true)
+        BottleManager.internalSteamLibrary(in: defaultBottleURL)
     }
 
     public static var configFileURL: URL {

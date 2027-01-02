@@ -5,6 +5,56 @@ import CoreGraphics
 
 @Suite("Window management during play")
 struct GameplayWindowTests {
+    @Test("Menu bar auto-hide is opt-in, independent of app hiding and scoped to normal patched sessions")
+    func menuBarLaunchEnvironment() throws {
+        var config = try JSONDecoder().decode(LauncherConfig.self, from: Data("{}".utf8))
+        let key = "DJMAX_AUTO_HIDE_MENU_BAR"
+        #expect(!config.autoHideGameMenuBar)
+        #expect(config.buildLaunchEnvironment(winePrefix: "/test")[key] == "0")
+        config.autoHideGameMenuBar = true
+        config.rawKeyFastpath = false
+        let saved = try JSONEncoder().encode(config)
+        let restored = try JSONDecoder().decode(LauncherConfig.self, from: saved)
+        #expect(restored.autoHideGameMenuBar && !restored.hideOtherAppsOnLaunch)
+        for mode in [SteamLaunchMode.game, .steamOnly, .purchase] {
+            let env = restored.buildLaunchEnvironment(winePrefix: "/test", mode: mode)
+            #expect(env[key] == (mode == .purchase ? "0" : "1"))
+            let stock = restored.forEngine(.stockBaseline)
+            #expect(stock.buildLaunchEnvironment(winePrefix: "/test", mode: mode)[key] == "0")
+        }
+    }
+
+    @Test("Steam cannot reuse an earlier menu bar preference and legacy stamps match off")
+    func menuBarStamp() throws {
+        func stamp(_ on: Bool) -> BottleManager.SteamEnvStamp {
+            .init(engineTrack: "djmax_patched", audioPeriodFrames: 64, showMetalHUD: false,
+                  autoHideGameMenuBar: on, hardwareBGADecoding: true, targetRefreshRate: 0,
+                  forceSDR: true, dllOverrides: "", rawKeyFastpath: "1")
+        }
+        let legacy = try JSONEncoder().encode(stamp(false))
+        #expect(!String(decoding: legacy, as: UTF8.self).contains("autoHideGameMenuBar"))
+        let old = try JSONDecoder().decode(BottleManager.SteamEnvStamp.self, from: legacy)
+        #expect(old == stamp(false))
+        for (previous, next) in [(old, stamp(true)), (stamp(true), stamp(false))] {
+            #expect(BottleManager.shouldRestartExistingSteam(previousStamp: previous, desiredStamp: next,
+                                                            isSilentBackgroundSteam: false))
+        }
+    }
+
+    @Test("Check the installed Mac driver independently of the prebuilt archive tag")
+    func menuBarDriverSupport() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let driver = root.appendingPathComponent("lib/wine/x86_64-unix/winemac.so")
+        let binary = root.appendingPathComponent("bin/wine").path
+        try FileManager.default.createDirectory(at: driver.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(!EngineManager.supportsGameMenuBar(wineBinaryPath: binary))
+        try Data("DJMAX_RAW_KEY_FASTPATH\0".utf8).write(to: driver)
+        #expect(!EngineManager.supportsGameMenuBar(wineBinaryPath: binary))
+        try Data("DJMAX_AUTO_HIDE_MENU_BAR\0".utf8).write(to: driver)
+        #expect(EngineManager.supportsGameMenuBar(wineBinaryPath: binary))
+    }
+
     @Test("Old settings preserve launch-only behavior and the return option persists")
     func legacyConfig() throws {
         let json = Data(#"{"hideOtherAppsOnLaunch":true}"#.utf8)

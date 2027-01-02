@@ -224,18 +224,19 @@ struct DJMAXCoreTests {
         #expect(BottleManager.isProcessRunning(matching: marker))
 
         await BottleManager.waitForProcessExit(pid: pid, periodicIntervalSeconds: 5.0)
-        child.waitUntilExit()
+        // The kernel already reported exit. A second wait on a different
+        // cooperative thread can hang Foundation's Process run loop.
         #expect(!BottleManager.isProcessRunning(matching: marker))
 
         // Verify a non-Wine shell mentioning "DJMAX RESPECT V.exe" in its arguments never triggers false positives
         let decoy = Process()
         decoy.executableURL = URL(fileURLWithPath: "/bin/sh")
-        decoy.arguments = ["-c", "sleep 0.35; printf '' 'DJMAX RESPECT V.exe'"]
+        decoy.arguments = ["-c", "sleep 0.35; printf '' 'DJMAX RESPECT V.exe' '\(marker)'"]
         try decoy.run()
         let decoyPID = decoy.processIdentifier
         #expect(!BottleManager.matchingProcessIDs(matching: "DJMAX RESPECT V.exe").contains(decoyPID))
         await BottleManager.waitForProcessExit(pid: decoyPID, periodicIntervalSeconds: 5.0)
-        decoy.waitUntilExit()
+        #expect(!BottleManager.isProcessRunning(matching: marker))
 
         // Verify proc_listallpids scans ALL running processes (including user-owned launchd children across full PID table)
         #expect(!BottleManager.matchingProcessIDs(matching: "Finder").isEmpty || !BottleManager.matchingProcessIDs(matching: "Dock").isEmpty)
@@ -1354,7 +1355,12 @@ struct DJMAXCoreTests {
             modifiedPressAndHold: false
         )
         try WatchdogGuard.saveJournal(wdJournal, to: journalURL)
-        let wdLogs = WatchdogGuard.recoverIfNeeded(journalURL: journalURL)
+        // Simulate an authoritative "not connected" even when CoreAudio is
+        // unavailable to the test runner. A failed query has its own tests.
+        let wdLogs = WatchdogGuard.recoverSession(journalURL: journalURL) { id, uid in
+            #expect(id == disconnectedEntry.deviceID && uid == disconnectedEntry.deviceUID)
+            return nil
+        }.logs
         #expect(wdLogs.contains(where: { $0.contains("분리된 CoreAudio 장치") }))
         #expect(!FileManager.default.fileExists(atPath: journalURL.path))
 

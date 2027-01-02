@@ -7,19 +7,22 @@ set -euo pipefail
 #   2. 02-kernelbase-steam-inproc-gpu.patch (DXMT Steam CEF in-process Metal UI fix)
 #   3. 03-mfplat-dxmt-bga-video.patch (Unity 6 VideoToolbox BGA video fix on DXMT)
 #   4. 04-winemac-raw-key-fastpath.patch (Cocoa key/flags direct dispatch + IME cache)
-#   5. DXMT builtin overlay (+x winemetal.so)
-#   6. GStreamer + Apple VideoToolbox hardware BGA decoding
-#   7. MacCoreASIO native Wine builtin ASIO 2.3 COM driver (3.58ms output latency)
+#   5. 05-wineserver-registry-cache.patch (reuse unchanged system.reg subtrees)
+#   6. 06-winemac-game-menu-bar.patch (DJMAX-only menu bar and Dock auto-hide)
+#   7. DXMT builtin overlay (+x winemetal.so)
+#   8. GStreamer + Apple VideoToolbox hardware BGA decoding
+#   9. MacCoreASIO native Wine builtin ASIO 2.3 COM driver (3.58ms output latency)
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 ENGINES_DIR="${DJMAX_ENGINES_DIR:-$HOME/Library/Application Support/DJMAXMac/Engines}"
+case "$ENGINES_DIR" in /*) ;; *) ENGINES_DIR="$PWD/$ENGINES_DIR" ;; esac
 BASELINE_WINE="$ENGINES_DIR/wine-baseline/Wine Staging.app/Contents/Resources/wine"
 DXMT_ROOT="$ENGINES_DIR/dxmt-baseline"
-INSTALL_DIR="$ENGINES_DIR/wine-djmax-patched"
-WORK_DIR="${DJMAX_BUILD_WORK_DIR:-/tmp/djmax-crossover-build}"
+TARGET_DIR="$ENGINES_DIR/wine-djmax-patched"
+WORK_ROOT="${DJMAX_BUILD_WORK_DIR:-/tmp/djmax-crossover-build}"
 CX_TARBALL_URL="https://media.codeweavers.com/pub/crossover/source/crossover-sources-26.3.0.tar.gz"
-CX_TARBALL_SHA256="${DJMAX_CX_TARBALL_SHA256:-}"
+CX_TARBALL_SHA256="${DJMAX_CX_TARBALL_SHA256:-ac99c8ca4b3848f3e81784135f023df266b61c2345726ea55a50b3e030dd6872}"
 NCPU="$(sysctl -n hw.ncpu)"
 
 assert_safe_dir() {
@@ -31,8 +34,7 @@ assert_safe_dir() {
 }
 
 assert_safe_dir "$ENGINES_DIR"
-assert_safe_dir "$INSTALL_DIR"
-assert_safe_dir "$WORK_DIR"
+assert_safe_dir "$TARGET_DIR"
 
 if [ ! -d "$BASELINE_WINE/lib" ] || [ ! -d "$DXMT_ROOT" ]; then
   echo "Baseline runtime libs or DXMT not found. Running ./scripts/install-engine.sh first..."
@@ -47,13 +49,27 @@ for formula in mingw-w64 bison gnutls sdl2 vulkan-headers; do
   fi
 done
 
-mkdir -p "$WORK_DIR" "$INSTALL_DIR"
+mkdir -p "$WORK_ROOT" "$ENGINES_DIR"
+WORK_ROOT="$(cd "$WORK_ROOT" && pwd -P)"
+# Only remove private directories created by this invocation.
+WORK_DIR="$(mktemp -d "$WORK_ROOT/build.XXXXXXXX")"
+STAGE_DIR=""
+cleanup_build() {
+  rm -rf -- "$WORK_DIR"
+  if [ -n "$STAGE_DIR" ]; then rm -rf -- "$STAGE_DIR"; fi
+}
+trap cleanup_build EXIT
+STAGE_DIR="$(mktemp -d "$ENGINES_DIR/.djmax-engine.XXXXXXXX")"
+INSTALL_DIR="$STAGE_DIR/wine-djmax-patched"
+mkdir "$INSTALL_DIR"
 ln -sfn "$BASELINE_WINE/lib" "$WORK_DIR/shared-lib"
 ln -sfn "$INSTALL_DIR" "$WORK_DIR/install-prefix"
 
 TARBALL="$WORK_DIR/crossover-sources-26.3.0.tar.gz"
 echo "==> [2/7] Fetching open-source CrossOver 26.3.0 sources (LGPL-2.1, ~142 MB)..."
-if [ ! -s "$TARBALL" ]; then
+if [ -s "$WORK_ROOT/${TARBALL##*/}" ]; then
+  cp "$WORK_ROOT/${TARBALL##*/}" "$TARBALL"
+else
   curl -L --fail --progress-bar -o "$TARBALL.part" "$CX_TARBALL_URL"
   mv "$TARBALL.part" "$TARBALL"
 fi
@@ -68,7 +84,6 @@ if [ -n "$CX_TARBALL_SHA256" ]; then
 fi
 
 echo "==> [3/7] Extracting Wine & FreeType headers and applying DJMAX-Mac patches..."
-rm -rf "$WORK_DIR/sources" "$WORK_DIR/obj-wine"
 tar -xzf "$TARBALL" -C "$WORK_DIR" sources/wine sources/freetype/include
 
 cd "$WORK_DIR/sources/wine"
@@ -76,9 +91,11 @@ for p in \
   "$REPO_ROOT/scripts/patches/01-winecoreaudio-lowlatency-period.patch" \
   "$REPO_ROOT/scripts/patches/02-kernelbase-steam-inproc-gpu.patch" \
   "$REPO_ROOT/scripts/patches/03-mfplat-dxmt-bga-video.patch" \
-  "$REPO_ROOT/scripts/patches/04-winemac-raw-key-fastpath.patch"; do
+  "$REPO_ROOT/scripts/patches/04-winemac-raw-key-fastpath.patch" \
+  "$REPO_ROOT/scripts/patches/05-wineserver-registry-cache.patch" \
+  "$REPO_ROOT/scripts/patches/06-winemac-game-menu-bar.patch"; do
   echo "    Applying $(basename "$p")..."
-  patch -p1 < "$p"
+  patch -p1 -F0 < "$p"
 done
 
 echo "==> [4/7] Configuring & compiling Wine ($NCPU cores)..."
@@ -220,10 +237,32 @@ done
 cp -f "$DXMT_SUB/x86_64-unix/winemetal.so" "$INSTALL_DIR/lib/wine/x86_64-unix/winemetal.so"
 chmod 755 "$INSTALL_DIR/lib/wine/x86_64-unix/winemetal.so"
 
-"$REPO_ROOT/driver/maccoreasio/build.sh" "$INSTALL_DIR"
-rm -rf "$REPO_ROOT/driver/maccoreasio/build"
+"$REPO_ROOT/driver/maccoreasio/build.sh" "$INSTALL_DIR" "$WORK_DIR/driver-build"
 
-echo "==> [7/7] Cleaning up temporary build directory..."
-rm -rf "$WORK_DIR"
-echo "Custom DJMAX-Mac engine installed at: $INSTALL_DIR"
+echo "==> [7/7] Checking and activating the staged engine..."
+unset DYLD_FALLBACK_LIBRARY_PATH
 "$INSTALL_DIR/bin/wine" --version
+"$INSTALL_DIR/bin/wineserver" --version
+python3 - "$INSTALL_DIR" "$TARGET_DIR" <<'PY'
+import ctypes, fcntl, os, subprocess, sys
+from pathlib import Path
+
+staged, target = map(Path, sys.argv[1:])
+base = Path.home() / "Library/Application Support/DJMAXMac"
+if target.parent.resolve() == (base / "Engines").resolve():
+    lock = os.open(base / "session.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+if target.is_symlink() or (target.exists() and not target.is_dir()):
+    sys.exit("Unexpected engine target")
+if target.exists():
+    commands = subprocess.check_output(["/bin/ps", "-axww", "-o", "comm="], text=True, errors="replace")
+    if any(os.path.realpath(line.strip()).startswith(str(target.resolve()) + os.sep)
+           for line in commands.splitlines() if line.strip().startswith("/")):
+        sys.exit("Close the active DJMAX engine before replacing it")
+    # RENAME_SWAP keeps the active directory intact on failure.
+    if ctypes.CDLL(None, use_errno=True).renamex_np(os.fsencode(staged), os.fsencode(target), 2):
+        raise OSError(ctypes.get_errno(), "Cannot swap engine directories")
+else:
+    staged.rename(target)
+PY
+echo "Custom DJMAX-Mac engine installed at: $TARGET_DIR"

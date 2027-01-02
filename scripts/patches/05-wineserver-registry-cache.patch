@@ -1,0 +1,259 @@
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -89,6 +89,7 @@
+     struct key_value *values;      /* values array */
+     unsigned int      flags;       /* flags */
+     timeout_t         modif;       /* last modification time */
++    unsigned int      saved_offset, saved_len; /* immutable system.reg slice, zero length if invalid */
+     struct list       notify_list; /* list of notifications */
+ };
+
+@@ -338,12 +339,42 @@
+     return 1;
+ }
+
++/* Pre-format the initial machine hive once, before the first client connects.
++ * A slice includes the entire subtree, with paths relative to HKLM. There is no
++ * background writer and no cached copy of user.reg. A change only invalidates
++ * slices. The original dirty flags still control when and what Wine saves. */
++#define MACHINE_CACHE_LIMIT (8 * 1024 * 1024)
++static char *machine_cache;
++enum save_mode { SAVE_PLAIN, SAVE_PREPARE, SAVE_CACHED };
++
++static void invalidate_path( struct key *key )
++{
++    if (!machine_cache) return;
++    for (; key && key->obj.name; key = get_parent( key )) key->saved_len = 0;
++}
++
++/* A rename changes the serialized path of every descendant. */
++static void invalidate_subtree( struct key *key )
++{
++    int i;
++    if (!machine_cache) return;
++    key->saved_len = 0;
++    for (i = 0; i <= key->last_subkey; i++) invalidate_subtree( key->subkeys[i] );
++}
++
+ /* save a registry and all its subkeys to a text file */
+-static void save_subkeys( const struct key *key, const struct key *base, FILE *f )
+-{
++static void save_subkeys( struct key *key, const struct key *base, FILE *f, enum save_mode mode )
++{
++    long start = 0;
+     int i;
+
+     if (key->flags & KEY_VOLATILE) return;
++    if (mode == SAVE_CACHED && key->saved_len)
++    {
++        fwrite( machine_cache + key->saved_offset, 1, key->saved_len, f );
++        return;
++    }
++    if (mode == SAVE_PREPARE) start = ftell( f );
+     /* save key if it has either some values or no subkeys, or needs special options */
+     /* keys with no values but subkeys are saved implicitly by saving the subkeys */
+     if ((key->last_value >= 0) || (key->last_subkey == -1) || key->class || (key->flags & KEY_SYMLINK))
+@@ -361,7 +392,38 @@
+         if (key->flags & KEY_SYMLINK) fputs( "#link\n", f );
+         for (i = 0; i <= key->last_value; i++) dump_value( &key->values[i], f );
+     }
+-    for (i = 0; i <= key->last_subkey; i++) save_subkeys( key->subkeys[i], base, f );
++    for (i = 0; i <= key->last_subkey; i++) save_subkeys( key->subkeys[i], base, f, mode );
++    if (mode == SAVE_PREPARE)
++    {
++        long end = ftell( f );
++        if (start >= 0 && end > start && end <= MACHINE_CACHE_LIMIT)
++        {
++            key->saved_offset = start;
++            key->saved_len = end - start;
++        }
++    }
++}
++
++static void prepare_machine_cache( struct key *key )
++{
++    const char *opt = getenv( "DJMAX_REGISTRY_CACHE" );
++    struct stat st;
++    FILE *f;
++    int failed;
++
++    /* Only normal, already populated bottles. Reserve one byte for fmemopen's NUL. */
++    if (opt && !strcmp( opt, "0" )) return;
++    if (lstat( "system.reg", &st ) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
++        st.st_size <= 0 || st.st_size > MACHINE_CACHE_LIMIT) return;
++    if (!(machine_cache = malloc( MACHINE_CACHE_LIMIT + 1 ))) return;
++    if ((f = fmemopen( machine_cache, MACHINE_CACHE_LIMIT + 1, "w" )))
++    {
++        save_subkeys( key, key, f, SAVE_PREPARE );
++        failed = fflush( f ) || ferror( f ) || !key->saved_len || ftell( f ) != key->saved_len;
++        if (!fclose( f ) && !failed) return;
++    }
++    free( machine_cache );
++    machine_cache = NULL;
+ }
+
+ static void dump_operation( const struct key *key, const struct key_value *value, const char *op )
+@@ -605,6 +667,7 @@
+
+     for (i = ++parent_key->last_subkey; i > index; i--)
+         parent_key->subkeys[i] = parent_key->subkeys[i - 1];
++    invalidate_path( parent_key );
+     parent_key->subkeys[index] = (struct key *)grab_object( key );
+     if (is_wow6432node( name->name, name->len ) &&
+         !is_wow6432node( parent_key->obj.name->name, parent_key->obj.name->len ))
+@@ -630,6 +693,7 @@
+     for (i = 0; i <= parent->last_subkey; i++) if (parent->subkeys[i] == key) break;
+     assert( i <= parent->last_subkey );
+     for ( ; i < parent->last_subkey; i++) parent->subkeys[i] = parent->subkeys[i + 1];
++    invalidate_path( parent );
+     parent->last_subkey--;
+     name->parent = NULL;
+     if (parent->wow6432node == key) parent->wow6432node = NULL;
+@@ -709,6 +773,7 @@
+             key->nb_values   = 0;
+             key->last_value  = -1;
+             key->values      = NULL;
++            key->saved_len   = 0;
+             key->modif       = modif;
+             list_init( &key->notify_list );
+
+@@ -765,6 +830,7 @@
+ /* update key modification time */
+ static void touch_key( struct key *key, unsigned int change )
+ {
++    invalidate_path( key );
+     key->modif = current_time;
+     make_dirty( key );
+
+@@ -1052,6 +1118,7 @@
+
+     free( key->obj.name );
+     key->obj.name = new_name_ptr;
++    invalidate_subtree( key );
+
+     if (debug_level > 1) dump_operation( key, NULL, "Rename" );
+     touch_key( key, REG_NOTIFY_CHANGE_NAME );
+@@ -1800,6 +1867,9 @@
+         FILE *f = fdopen( fd, "r" );
+         if (f)
+         {
++            /* Restoring a hive bypasses touch_key(), including for existing values. */
++            free( machine_cache );
++            machine_cache = NULL;
+             load_keys( key, NULL, f, -1 );
+             fclose( f );
+         }
+@@ -1990,6 +2060,7 @@
+         release_object( key );
+     }
+
++    prepare_machine_cache( hklm );
+     release_object( hklm );
+     release_object( hkcu );
+
+@@ -2016,7 +2087,7 @@
+ }
+
+ /* save a registry branch to a file */
+-static void save_all_subkeys( struct key *key, FILE *f )
++static void save_all_subkeys( struct key *key, FILE *f, enum save_mode mode )
+ {
+     fprintf( f, "WINE REGISTRY Version 2\n" );
+     fprintf( f, ";; All keys relative to " );
+@@ -2033,7 +2104,7 @@
+     default:
+         break;
+     }
+-    save_subkeys( key, key, f );
++    save_subkeys( key, key, f, mode );
+ }
+
+ /* save a registry branch to a file handle */
+@@ -2050,8 +2121,10 @@
+         FILE *f = fdopen( fd, "w" );
+         if (f)
+         {
+-            save_all_subkeys( key, f );
+-            if (fclose( f )) file_set_error();
++            int failed;
++            save_all_subkeys( key, f, SAVE_PLAIN );
++            failed = ferror( f );
++            if (fclose( f ) || failed) file_set_error();
+         }
+         else
+         {
+@@ -2067,6 +2140,7 @@
+     struct stat st;
+     char tmp[32];
+     int fd, count = 0, ret = 0;
++    enum save_mode mode = SAVE_PLAIN;
+     FILE *f;
+
+     if (!(key->flags & KEY_DIRTY))
+@@ -2084,7 +2158,11 @@
+          * via symbolic links, write directly into it; otherwise use a temp file */
+         if (!lstat( filename, &st ) && (!S_ISREG(st.st_mode) || st.st_nlink > 1))
+         {
+-            ftruncate( fd, 0 );
++            if (ftruncate( fd, 0 ) == -1)
++            {
++                close( fd );
++                return 0;
++            }
+             goto save;
+         }
+         close( fd );
+@@ -2097,7 +2175,6 @@
+         snprintf( tmp, sizeof(tmp), "reg%lx%04x.tmp", (long) getpid(), count++ );
+         if ((fd = open( tmp, O_CREAT | O_EXCL | O_WRONLY, 0666 )) != -1) break;
+         if (errno != EEXIST) goto done;
+-        close( fd );
+     }
+
+     /* now save to it */
+@@ -2116,8 +2193,15 @@
+         dump_operation( key, NULL, "saving" );
+     }
+
+-    save_all_subkeys( key, f );
+-    ret = !fclose(f);
++    if (machine_cache && tmp[0] && !strcmp( filename, "system.reg" ))
++    {
++        /* Coalesce adjacent slices. Failure just leaves stdio's default buffering. */
++        setvbuf( f, NULL, _IOFBF, 256 * 1024 );
++        mode = SAVE_CACHED;
++    }
++    save_all_subkeys( key, f, mode );
++    ret = !ferror( f );
++    if (fclose( f )) ret = 0;
+
+     if (tmp[0])
+     {
+@@ -2136,8 +2220,14 @@
+ {
+     int i;
+
+-    if (fchdir( config_dir_fd ) == -1) return;
++    /* The timer was removed before this callback. Never leave its expired
++     * handle installed, or lose all future saves after a transient failure. */
+     save_timeout_user = NULL;
++    if (fchdir( config_dir_fd ) == -1)
++    {
++        set_periodic_save_timer();
++        return;
++    }
+     for (i = 0; i < save_branch_count; i++)
+         save_branch( save_branch_info[i].key, save_branch_info[i].filename );
+     if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
+@@ -2191,7 +2281,10 @@
+
+     if ((key = create_key( parent, &name, req->options, access, objattr->attributes, sd )))
+     {
+-        if ((class = get_req_data_after_objattr( objattr, &key->classlen )))
++        /* The class applies only to a newly created key. Even asking for the
++         * request payload can zero classlen on an existing key. */
++        if (name.len && get_error() == STATUS_SUCCESS &&
++            (class = get_req_data_after_objattr( objattr, &key->classlen )))
+         {
+             key->classlen = (key->classlen / sizeof(WCHAR)) * sizeof(WCHAR);
+             if (!(key->class = memdup( class, key->classlen ))) key->classlen = 0;

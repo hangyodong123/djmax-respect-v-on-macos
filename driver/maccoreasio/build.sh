@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WINE_DIR="${1:-$HOME/Library/Application Support/DJMAXMac/Engines/wine-djmax-patched}"
-BUILD_DIR="$SCRIPT_DIR/build"
+BUILD_DIR="${2:-$SCRIPT_DIR/build}"
 
 if [ ! -x "$WINE_DIR/bin/winegcc" ]; then
   echo "ERROR: winegcc not found under $WINE_DIR/bin"
@@ -12,6 +12,7 @@ fi
 
 mkdir -p "$BUILD_DIR"
 cd "$BUILD_DIR"
+BUILD_DIR="$PWD"
 export TMPDIR="$BUILD_DIR"
 export PATH="/opt/homebrew/bin:$WINE_DIR/bin:$PATH"
 

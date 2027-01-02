@@ -56,7 +56,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundleShortVersionString</key>
     <string>0.2.11</string>
     <key>CFBundleVersion</key>
-    <string>16</string>
+    <string>20</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -76,14 +76,26 @@ if [ "${DJMAX_CODESIGN_ADHOC:-0}" != "1" ] && grep -Fq "\"$SIGN_IDENTITY\"" <<<"
     codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
 else
     # Ad-hoc codesign for clean local Apple Silicon execution
-    codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+    codesign --force --deep --sign - "$APP_DIR"
 fi
+codesign --verify --deep --strict "$APP_DIR"
 
 echo "==> Packaged native macOS app at: $APP_DIR"
 
 if [ "${DJMAX_SKIP_APPLICATIONS_SYNC:-0}" != "1" ] && [ -d "/Applications/$APP_NAME" ] && [ -w "/Applications" ] && [ -w "/Applications/$APP_NAME" ]; then
-    rm -rf "/Applications/$APP_NAME"
-    cp -R "$APP_DIR" "/Applications/$APP_NAME"
-    touch "/Applications/$APP_NAME"
+    # A failed copy or signature check must leave the running installation intact.
+    python3 - "$APP_DIR" "/Applications/$APP_NAME" <<'PY'
+import ctypes, os, plistlib, subprocess, sys, tempfile
+from pathlib import Path
+source, target = map(Path, sys.argv[1:])
+if target.is_symlink() or plistlib.loads((target / "Contents/Info.plist").read_bytes()).get("CFBundleIdentifier") != "org.djmaxmac.launcher":
+    sys.exit("Unexpected application at installation path")
+with tempfile.TemporaryDirectory(dir=target.parent, prefix=".djmax-install-") as folder:
+    staged = Path(folder) / target.name
+    subprocess.run(["/usr/bin/ditto", source, staged], check=True)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", staged], check=True)
+    if ctypes.CDLL(None, use_errno=True).renamex_np(os.fsencode(staged), os.fsencode(target), 2):  # RENAME_SWAP
+        raise OSError(ctypes.get_errno(), "Cannot swap application bundles")
+PY
     echo "==> Synced existing install at: /Applications/$APP_NAME"
 fi

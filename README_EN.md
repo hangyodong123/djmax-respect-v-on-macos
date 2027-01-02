@@ -52,13 +52,13 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 
 **Requirements**: Apple Silicon Mac (M1 to M4), macOS 14.0+, official Steam copy of DJMAX RESPECT V
 
-1. Download **DJMAX-Launcher-v0.2.10.dmg** from [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest), open it and drag **DJMAX Launcher.app** into **Applications**.
+1. Download **DJMAX-Launcher-v0.2.11.dmg** from [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest), open it and drag **DJMAX Launcher.app** into **Applications**.
 2. Open the app and click through in order:
    - **One-Click Engine Install** → **One-Click Steam Install** → install game in **Open Steam** → **Launch DJMAX RESPECT V**
 3. Low on internal SSD space? Use **Change Storage Folder (External SSD)...** inside the launcher.
 
 > [!TIP]
-> **To update**, quit DJMAX, Steam and the launcher before replacing the app. Keep the v0.2.7 engine. If an older installation shows **엔진 업데이트** (Update Engine), click it once. Installed games and saved calibration profiles stay intact. ([Release notes](CHANGELOG.md))
+> **To update**, quit DJMAX, Steam and the launcher before replacing the app. For custom engines v0.2.0 and v0.2.7, click **엔진 업데이트** (Update Engine) once in the new launcher to install v0.2.11. If Steam is still running in the background, exit it from its menu and retry. Installed games and saved calibration profiles stay intact. ([Release notes](CHANGELOG.md))
 
 > [!NOTE]
 > The public build is ad hoc signed. macOS Gatekeeper may warn on first launch. Click **System Settings > Privacy & Security > Open Anyway**, or run once in Terminal:
@@ -73,7 +73,7 @@ A free, open-source launcher for playing [DJMAX RESPECT V](https://store.steampo
 3. Check the overlay with `Shift+Tab` (default) in the game. Review and authorize purchases in Steam.
 4. After the game exits, the launcher asks the checkout Steam client to exit. If Steam remains open, exit it manually. The next normal game launch blocks the overlay again.
 
-The launcher leaves your Steam settings and Wine registry intact. Use normal launches for gameplay and calibration. Overlay availability can vary with Steam and Wine. If you have the v0.2.7 engine, update only the app.
+The launcher leaves your Steam settings and Wine registry intact. Use normal launches for gameplay and calibration. Overlay availability can vary with Steam and Wine.
 
 <details>
 <summary><b>🛠 Build From Source (For Developers, Requires Homebrew)</b></summary>
@@ -201,7 +201,7 @@ Your preferred timing may change when you switch audio outputs or monitors. Clic
 - **Center the game window** — The launcher centers the window once on the display where it opens. You can move it freely afterward. To keep the previous position, turn off **게임 실행 시 창을 화면 중앙에 배치** before launching.
 - **Choose apps to quit before playing** — On by default. Click **DJMAX RESPECT V 실행** to see running desktop apps. Each launch starts with an empty selection. Choose **그대로 실행** to keep them open or **선택 종료 후 실행** to request a normal quit for the selected apps. Save your work first, as this affects all windows of each selected app. After eight seconds you can check again or launch with the remaining apps open. The launcher never forces a quit. Cancelling the game launch does not reopen apps. Turn this off in Advanced Settings with **게임 실행 전 종료할 앱 묻기**. The Steam and purchase buttons skip this step.
 - **Auto-hide the menu bar during gameplay** — In Advanced Settings → Convenience, enable **게임 중 메뉴 막대 자동 숨기기** to auto-hide both the menu bar and Dock when DJMAX is active, including in windowed mode. Move the pointer to the corresponding edge to reveal them. Switching apps or quitting restores the foreground app’s presentation. System Settings stay unchanged. This also works when launching the game later from a normal Steam session. Purchase sessions are excluded. If prompted after a change, quit Steam from its menu and launch again.
-  - Disabled by default. Requires the custom engine with [patch 06](scripts/patches/README.md). The option is unavailable with stock Wine or the original published v0.2.7 engine.
+  - Disabled by default. Requires the custom engine with [patch 06](scripts/patches/README.md). The v0.2.11 custom engine includes this patch. The option is unavailable with stock Wine or older public engine builds.
 - **Background windows** — In Advanced Settings, enable **게임 실행 시 다른 앱 창 숨기기** to reveal **게임 복귀 시 다시 연 앱도 숨기기**. The latter is off by default. Enable it before opening Steam to hide apps you switched to when you return to the game. This hides all windows of each affected app across displays. It skips purchase sessions on return. Builds, downloads, or video playback may continue in hidden apps.
 - **Automatic Do Not Disturb (Apple Shortcuts)**: Create two 1-action shortcuts in the **Shortcuts** app and enable Focus Mode Automation in Advanced Settings:
   1. `DJMAX 방해금지 켜기` → **Set Focus** → Turn **Do Not Disturb On** until **Turned Off**
@@ -215,16 +215,19 @@ Your preferred timing may change when you switch audio outputs or monitors. Clic
 <br>
 
 #### Custom CrossOver 26.3.0 Wine Patches (`scripts/patches/`)
-- `01-winecoreaudio-lowlatency-period.patch`: Lowers Wine audio period floor (`5~10ms`) down to `DJMAX_AUDIO_PERIOD_FRAMES` (`0.67~2.67ms`)
+- `01-winecoreaudio-lowlatency-period.patch` sets the minimum WASAPI period from `DJMAX_AUDIO_PERIOD_FRAMES` (about 1.33 ms for 64 frames at 48 kHz). Wine’s `mmdevapi` keeps a 10 ms default period. MacCoreASIO uses a separate path.
 - `02-kernelbase-steam-inproc-gpu.patch`: Appends `--in-process-gpu` to `steamwebhelper.exe` to fix black Steam windows under DXMT
 - `03-mfplat-dxmt-bga-video.patch`: Fixes Unity 6 `VideoPlayer` DXGI path for hardware Apple VideoToolbox BGA playback (`GPU < 1ms`)
 - `04-winemac-raw-key-fastpath.patch`: Direct fastpath for normal keys and Left/Right Shift, cached IME state, and in-process `NSActivityLatencyCritical`
-- Source builds include `05-wineserver-registry-cache.patch` to reuse unchanged sections of `system.reg` during periodic saves. The published v0.2.7 engine predates this change. [Conditions and tests](scripts/patches/README.md)
+- The v0.2.11 custom engine includes `05-wineserver-registry-cache.patch` to reuse unchanged sections of `system.reg` during periodic saves. [Conditions and tests](scripts/patches/README.md)
+- `06-winemac-game-menu-bar.patch` optionally hides the menu bar and Dock while DJMAX is active. macOS restores the foreground app’s presentation when switching away.
 
 #### Audio, Display & Process Isolation
 - **DXMT**: `d3d11.preferredMaxFrameRate=0` and `dxgi.forceSDR=True` are the recommended settings. Check the actual presentation mode in the Metal HUD
 - **MacCoreASIO (`driver/maccoreasio/`)**: Expanded lock-free SPSC ring buffer (handles large 4096-frame callbacks cleanly), unified `mach_continuous_time` clock, pre-start priming, underrun resync
-- **WatchdogGuard**: Prioritizes game and `wineserver` on P-cores, checks for new `steamwebhelper` processes every 20 seconds and lowers their scheduling priority, and auto-restores macOS settings on exit or crash
+- **Scheduling** boosts the game, leaves the shared `wineserver` priority unchanged and checks for new `steamwebhelper` processes every 20 seconds to lower their priority.
+- **Recovery** runs on exit and retries at the next launch after a crash. If it still fails, the recovery management button lets you review and back up pending entries before skipping them.
+- **With the v0.2.11 custom engine**, the launcher records the original audio settings before adjusting the sample rate and buffer. **Update Engine** also refreshes the existing ASIO driver in the Bottle. With older engines, the launcher disables ASIO for Steam-only launches and when it cannot record the original buffer.
 
 #### CLI Diagnostics (`djmax-cli`)
 

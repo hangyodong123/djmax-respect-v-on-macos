@@ -15,6 +15,7 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #include <pthread/qos.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -66,8 +67,24 @@ typedef struct {
     float                  ring_r[RING_CAPACITY_FRAMES];
 } coreaudio_asio_ctx_t;
 
+/* The launcher checks the binary, including when drivers are upgraded in place. */
+__attribute__((used)) static const char managed_audio[] = "DJMAX_ASIO_DEVICE_READ_ONLY_V1";
 static coreaudio_asio_ctx_t g_ctx;
-static int g_initialized = 0;
+static _Atomic int g_initialized;
+/* Control paths only. The render callback and pump never acquire these locks. */
+static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t notifications = PTHREAD_MUTEX_INITIALIZER;
+static uintptr_t generation;
+static _Atomic uintptr_t active_listener;
+static _Atomic int refresh_pending;
+static AudioDeviceID rate_device;
+static const AudioObjectPropertyAddress default_address = {
+    kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+};
+static const AudioObjectPropertyAddress rate_address = {
+    kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+};
+
 
 static inline uint64_t sample_sleep_offset_ticks(void) {
     /* Bracket mach_continuous_time() with two mach_absolute_time() reads for sub-microsecond alignment */
@@ -305,7 +322,7 @@ static uint32_t query_device_fixed_output_latency(AudioDeviceID devID) {
     return total;
 }
 
-static AudioDeviceID apply_low_latency_to_default_device(coreaudio_asio_ctx_t *ctx, int is_hotplug) {
+static AudioDeviceID refresh_default_device(coreaudio_asio_ctx_t *ctx) {
     AudioDeviceID devID = kAudioObjectUnknown;
     UInt32 devSize = sizeof(devID);
     AudioObjectPropertyAddress defAddr = {
@@ -318,65 +335,14 @@ static AudioDeviceID apply_low_latency_to_default_device(coreaudio_asio_ctx_t *c
         return kAudioObjectUnknown;
     }
 
-    /* Respect explicit opt-in DJMAX_AUDIO_LOCK_48K=1 ONLY (never silently mutate sample rate when unset or 0).
-       When launched from DJMAX Launcher with Watchdog active (`DJMAX_LAUNCHER_HOTPLUG_WATCHDOG=1`),
-       defer hot-plug system-device SR/buffer mutations to WatchdogGuard so its write-ahead restore journal
-       always captures the original pre-change sample rate & buffer before applying 48kHz / low latency! */
-    const char *lock_48k_env = getenv("DJMAX_AUDIO_LOCK_48K");
-    const char *wd_hotplug_env = getenv("DJMAX_LAUNCHER_HOTPLUG_WATCHDOG");
-    int watchdog_owns_hotplug = is_hotplug && (wd_hotplug_env && strcmp(wd_hotplug_env, "1") == 0);
-    int should_lock_48k = (!watchdog_owns_hotplug) && (lock_48k_env && strcmp(lock_48k_env, "1") == 0);
-    if (should_lock_48k && ctx->sample_rate > 0.0) {
-        Float64 currentRate = 0.0;
-        UInt32 rateSz = sizeof(currentRate);
-        AudioObjectPropertyAddress rateAddr = {
-            kAudioDevicePropertyNominalSampleRate,
-            kAudioObjectPropertyScopeGlobal,
-            kAudioObjectPropertyElementMain
-        };
-        if (AudioObjectGetPropertyData(devID, &rateAddr, 0, NULL, &rateSz, &currentRate) == noErr) {
-            double diff = currentRate - ctx->sample_rate;
-            if (diff < 0.0) diff = -diff;
-            if (diff >= 1.0) {
-                Float64 desiredRate = ctx->sample_rate;
-                AudioObjectSetPropertyData(devID, &rateAddr, 0, NULL, sizeof(desiredRate), &desiredRate);
-            }
-        }
-    }
-
-    /* Clamp requested period frames safely to the device's supported CoreAudio buffer range */
+    /* DJMAX_LAUNCHER_MANAGED_AUDIO. Only the launcher has the original
+       values and a restore journal. ASIO never changes a shared device. */
     UInt32 frames = ctx->period_frames;
-    AudioValueRange range = { 16.0, 4096.0 };
-    UInt32 rangeSz = sizeof(range);
-    AudioObjectPropertyAddress rangeAddr = {
-        kAudioDevicePropertyBufferFrameSizeRange,
-        kAudioDevicePropertyScopeOutput,
-        kAudioObjectPropertyElementMain
-    };
-    if (AudioObjectGetPropertyData(devID, &rangeAddr, 0, NULL, &rangeSz, &range) == noErr) {
-        if (frames < (UInt32)range.mMinimum) frames = (UInt32)range.mMinimum;
-        if (frames > (UInt32)range.mMaximum) frames = (UInt32)range.mMaximum;
-    }
-
     AudioObjectPropertyAddress bufAddr = {
         kAudioDevicePropertyBufferFrameSize,
         kAudioDevicePropertyScopeOutput,
         kAudioObjectPropertyElementMain
     };
-    if (!watchdog_owns_hotplug) {
-        AudioObjectSetPropertyData(devID, &bufAddr, 0, NULL, sizeof(frames), &frames);
-        if (ctx->audio_unit) {
-            AudioUnitSetProperty(
-                ctx->audio_unit,
-                kAudioDevicePropertyBufferFrameSize,
-                kAudioUnitScope_Global,
-                0,
-                &frames,
-                sizeof(frames)
-            );
-        }
-    }
-
     /* Read back actual negotiated CoreAudio HAL buffer size instead of assuming request succeeded */
     UInt32 actual = frames;
     UInt32 actSz = sizeof(actual);
@@ -400,33 +366,60 @@ static AudioDeviceID apply_low_latency_to_default_device(coreaudio_asio_ctx_t *c
     return devID;
 }
 
+static OSStatus default_output_device_changed_cb(AudioObjectID, UInt32,
+                                                 const AudioObjectPropertyAddress *, void *);
+
+static void watch_rate(AudioDeviceID device, void *token) {
+    if (rate_device == device) return;
+    if (rate_device != kAudioObjectUnknown)
+        AudioObjectRemovePropertyListener(rate_device, &rate_address, default_output_device_changed_cb, token);
+    rate_device = kAudioObjectUnknown;
+    if (device != kAudioObjectUnknown &&
+        AudioObjectAddPropertyListener(device, &rate_address, default_output_device_changed_cb, token) == noErr)
+        rate_device = device;
+}
+
 static OSStatus default_output_device_changed_cb(
-    AudioObjectID inObjectID,
-    UInt32 inNumberAddresses,
-    const AudioObjectPropertyAddress *inAddresses,
-    void *inClientData
+    AudioObjectID object, UInt32 count, const AudioObjectPropertyAddress *addresses, void *token
 ) {
-    (void)inObjectID;
-    (void)inNumberAddresses;
-    (void)inAddresses;
-    coreaudio_asio_ctx_t *ctx = (coreaudio_asio_ctx_t *)inClientData;
-    if (!ctx || !g_initialized) return noErr;
-    /* Re-apply low-latency buffer size, 48kHz, clock offset, and updated stream/device latency when output changes mid-game */
-    refresh_sleep_offset(ctx);
-    apply_low_latency_to_default_device(ctx, 1);
+    (void)object; (void)count; (void)addresses;
+    if (!token || (uintptr_t)token != atomic_load(&active_listener)) return noErr;
+    /* HAL can deliver a second notification during listener removal. A
+       callback must never wait on the thread that is unregistering it. */
+    atomic_store(&refresh_pending, 1);
+    do {
+        if (pthread_mutex_trylock(&notifications)) return noErr;
+        if ((uintptr_t)token != atomic_load(&active_listener)) {
+            pthread_mutex_unlock(&notifications);
+            return noErr;
+        }
+        atomic_store(&refresh_pending, 0);
+        refresh_sleep_offset(&g_ctx);
+        AudioDeviceID device = refresh_default_device(&g_ctx);
+        if (device != rate_device) {
+            watch_rate(device, token);
+            refresh_default_device(&g_ctx);
+        }
+        pthread_mutex_unlock(&notifications);
+    } while (atomic_load(&refresh_pending));
     return noErr;
 }
 
-static NTSTATUS unix_open(void *args) {
-    struct maccoreasio_open_params *p = (struct maccoreasio_open_params *)args;
-    if (!p) return STATUS_UNSUCCESSFUL;
+static void dispose_context(void) {
+    if (g_ctx.audio_unit) {
+        AudioComponentInstanceDispose(g_ctx.audio_unit);
+        g_ctx.audio_unit = NULL;
+    }
+    if (g_ctx.cycle_sem) {
+        dispatch_release(g_ctx.cycle_sem);
+        g_ctx.cycle_sem = NULL;
+    }
+}
 
+static NTSTATUS open_locked(struct maccoreasio_open_params *p) {
     if (g_initialized) {
-        p->actual_frames = atomic_load_explicit(&g_ctx.actual_hw_frames, memory_order_relaxed);
-        p->input_latency_frames = g_ctx.period_frames;
-        p->output_latency_frames = atomic_load_explicit(&g_ctx.hw_latency_frames, memory_order_relaxed);
-        p->status = 0;
-        return STATUS_SUCCESS;
+        p->status = -5; /* another COM object owns the single output stream */
+        return STATUS_UNSUCCESSFUL;
     }
 
     memset(&g_ctx, 0, sizeof(g_ctx));
@@ -451,6 +444,7 @@ static NTSTATUS unix_open(void *args) {
     g_ctx.sample_rate = (p->sample_rate > 0.0) ? p->sample_rate : MACCOREASIO_DEFAULT_SR;
     g_ctx.period_frames = target_frames;
     g_ctx.cycle_sem = dispatch_semaphore_create(0);
+    if (!g_ctx.cycle_sem) { p->status = -6; return STATUS_UNSUCCESSFUL; }
 
     AudioComponentDescription desc = {
         .componentType = kAudioUnitType_Output,
@@ -461,14 +455,11 @@ static NTSTATUS unix_open(void *args) {
     };
 
     AudioComponent comp = AudioComponentFindNext(NULL, &desc);
-    if (!comp) { p->status = -1; return STATUS_UNSUCCESSFUL; }
+    if (!comp) { p->status = -1; goto failed; }
     if (AudioComponentInstanceNew(comp, &g_ctx.audio_unit) != noErr) {
         p->status = -2;
-        return STATUS_UNSUCCESSFUL;
+        goto failed;
     }
-
-    /* Request low-latency per-client CoreAudio HAL buffer frame size, sample rate, and stream latency */
-    (void)apply_low_latency_to_default_device(&g_ctx, 0);
 
     AudioStreamBasicDescription asbd = {
         .mSampleRate = g_ctx.sample_rate,
@@ -488,59 +479,69 @@ static NTSTATUS unix_open(void *args) {
             0,
             &asbd,
             sizeof(asbd)) != noErr) {
-        AudioComponentInstanceDispose(g_ctx.audio_unit);
         p->status = -3;
-        return STATUS_UNSUCCESSFUL;
+        goto failed;
     }
 
     AURenderCallbackStruct cb = {
         .inputProc = maccoreasio_render_cb,
         .inputProcRefCon = &g_ctx
     };
-    AudioUnitSetProperty(
+    if (AudioUnitSetProperty(
         g_ctx.audio_unit,
         kAudioUnitProperty_SetRenderCallback,
         kAudioUnitScope_Input,
         0,
         &cb,
-        sizeof(cb)
-    );
+        sizeof(cb)) != noErr) {
+        p->status = -7;
+        goto failed;
+    }
 
     UInt32 maxFrames = 4096;
-    AudioUnitSetProperty(
+    if (AudioUnitSetProperty(
         g_ctx.audio_unit,
         kAudioUnitProperty_MaximumFramesPerSlice,
         kAudioUnitScope_Global,
         0,
         &maxFrames,
-        sizeof(maxFrames)
-    );
-
-    if (AudioUnitInitialize(g_ctx.audio_unit) != noErr) {
-        AudioComponentInstanceDispose(g_ctx.audio_unit);
-        p->status = -4;
-        return STATUS_UNSUCCESSFUL;
+        sizeof(maxFrames)) != noErr) {
+        p->status = -8;
+        goto failed;
     }
 
+    if (AudioUnitInitialize(g_ctx.audio_unit) != noErr) {
+        p->status = -4;
+        goto failed;
+    }
+
+    void *token = (void *)++generation;
+    pthread_mutex_lock(&notifications);
+    if (AudioObjectAddPropertyListener(kAudioObjectSystemObject, &default_address,
+                                       default_output_device_changed_cb, token) == noErr)
+        g_ctx.device_listener_installed = 1;
+    watch_rate(refresh_default_device(&g_ctx), token);
+    atomic_store(&active_listener, generation);
+    refresh_default_device(&g_ctx);
     p->actual_frames = atomic_load_explicit(&g_ctx.actual_hw_frames, memory_order_relaxed);
     p->input_latency_frames = g_ctx.period_frames;
     p->output_latency_frames = atomic_load_explicit(&g_ctx.hw_latency_frames, memory_order_relaxed);
     p->status = 0;
     g_initialized = 1;
-
-    AudioObjectPropertyAddress defOutAddr = {
-        kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyElementMain
-    };
-    if (AudioObjectAddPropertyListener(
-            kAudioObjectSystemObject,
-            &defOutAddr,
-            default_output_device_changed_cb,
-            &g_ctx) == noErr) {
-        g_ctx.device_listener_installed = 1;
-    }
+    pthread_mutex_unlock(&notifications);
+    if (atomic_load(&refresh_pending)) default_output_device_changed_cb(0, 0, NULL, token);
     return STATUS_SUCCESS;
+failed:
+    dispose_context();
+    return STATUS_UNSUCCESSFUL;
+}
+
+static NTSTATUS unix_open(void *args) {
+    if (!args) return STATUS_UNSUCCESSFUL;
+    pthread_mutex_lock(&lifecycle);
+    NTSTATUS result = open_locked(args);
+    pthread_mutex_unlock(&lifecycle);
+    return result;
 }
 
 static NTSTATUS unix_stop(void *args) {
@@ -567,30 +568,25 @@ static NTSTATUS unix_stop(void *args) {
 
 static NTSTATUS unix_close(void *args) {
     (void)args;
-    if (!g_initialized) return STATUS_SUCCESS;
-    if (g_ctx.device_listener_installed) {
-        AudioObjectPropertyAddress defOutAddr = {
-            kAudioHardwarePropertyDefaultOutputDevice,
-            kAudioObjectPropertyScopeGlobal,
-            kAudioObjectPropertyElementMain
-        };
-        AudioObjectRemovePropertyListener(
-            kAudioObjectSystemObject,
-            &defOutAddr,
-            default_output_device_changed_cb,
-            &g_ctx
-        );
-        g_ctx.device_listener_installed = 0;
+    pthread_mutex_lock(&lifecycle);
+    if (g_initialized) {
+        void *token = (void *)atomic_exchange(&active_listener, 0);
+        /* Drain an in-flight refresh, without holding its lock during removal.
+           Delayed notifications carry the old token and cannot access a reopen. */
+        pthread_mutex_lock(&notifications);
+        pthread_mutex_unlock(&notifications);
+        if (g_ctx.device_listener_installed) {
+            AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &default_address,
+                                              default_output_device_changed_cb, token);
+            g_ctx.device_listener_installed = 0;
+        }
+        watch_rate(kAudioObjectUnknown, token);
+        unix_stop(NULL);
+        g_initialized = 0;
+        AudioUnitUninitialize(g_ctx.audio_unit);
+        dispose_context();
     }
-    unix_stop(NULL);
-    AudioUnitUninitialize(g_ctx.audio_unit);
-    AudioComponentInstanceDispose(g_ctx.audio_unit);
-    g_ctx.audio_unit = NULL;
-    if (g_ctx.cycle_sem) {
-        dispatch_release(g_ctx.cycle_sem);
-        g_ctx.cycle_sem = NULL;
-    }
-    g_initialized = 0;
+    pthread_mutex_unlock(&lifecycle);
     return STATUS_SUCCESS;
 }
 

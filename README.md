@@ -52,13 +52,13 @@ Apple Silicon(M1~M4) 맥북에서 [DJMAX RESPECT V](https://store.steampowered.c
 
 **지원 환경**: Apple Silicon Mac (M1~M4), macOS 14.0+, 정품 Steam DJMAX RESPECT V
 
-1. [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest)에서 **DJMAX-Launcher-v0.2.10.dmg**를 내려받아 열고 **DJMAX Launcher.app**을 **Applications** 폴더로 옮깁니다.
+1. [GitHub Releases](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/latest)에서 **DJMAX-Launcher-v0.2.11.dmg**를 내려받아 열고 **DJMAX Launcher.app**을 **Applications** 폴더로 옮깁니다.
 2. 앱을 열고 화면 순서대로 클릭합니다.
    - **원클릭 엔진 설치** → **원클릭 Steam 설치** → **Steam 열기**로 게임 설치 → **DJMAX RESPECT V 실행**
 3. 내장 SSD 용량이 부족하면 런처의 **저장 폴더 변경 (외장 SSD)...** 버튼으로 게임 폴더만 외장 SSD에 연결할 수 있습니다.
 
 > [!TIP]
-> **기존 사용자**는 DJMAX, Steam, 런처를 완전히 종료한 뒤 앱을 교체하세요. v0.2.7 엔진은 그대로 사용합니다. 이전 엔진에서 **엔진 업데이트** 버튼이 보이면 한 번 눌러 주세요. 설치된 게임과 영점 설정은 유지됩니다. ([변경 이력](CHANGELOG.md))
+> **기존 사용자**는 DJMAX, Steam, 런처를 완전히 종료한 뒤 앱을 교체하세요. 기존 전용 엔진이 v0.2.0 또는 v0.2.7이면 새 런처에서 **엔진 업데이트**를 한 번 눌러 v0.2.11로 갱신하세요. 백그라운드에 Steam이 남아 있으면 Steam 메뉴에서 종료하고 다시 시도하세요. 설치된 게임과 영점 설정은 유지됩니다. ([변경 이력](CHANGELOG.md))
 
 > [!NOTE]
 > 무료 오픈소스 앱이라 처음 실행 시 macOS 보안 경고가 뜰 수 있습니다. **시스템 설정 > 개인정보 보호 및 보안 > 확인 없이 열기**를 누르거나 터미널에 아래 명령을 한 번 입력해 주세요.
@@ -73,7 +73,7 @@ Apple Silicon(M1~M4) 맥북에서 [DJMAX RESPECT V](https://store.steampowered.c
 3. 게임에서 `Shift+Tab`(기본 단축키)으로 오버레이가 열리는지 확인하세요. 구매 승인은 Steam에서 직접 진행합니다.
 4. 게임 종료 후 런처가 결제용 Steam에 종료를 요청합니다. Steam이 남아 있으면 직접 종료하세요. 다음 **DJMAX RESPECT V 실행**부터는 오버레이가 다시 차단됩니다.
 
-Steam 설정과 Wine 레지스트리는 런처가 변경하지 않습니다. 일반 플레이와 영점 측정에는 일반 실행을 권장합니다. 오버레이 표시 여부는 Steam과 Wine 환경에 따라 다를 수 있습니다. v0.2.7 엔진을 이미 사용 중이면 앱만 교체하세요.
+Steam 설정과 Wine 레지스트리는 런처가 변경하지 않습니다. 일반 플레이와 영점 측정에는 일반 실행을 권장합니다. 오버레이 표시 여부는 Steam과 Wine 환경에 따라 다를 수 있습니다.
 
 <details>
 <summary><b>🛠 소스 코드에서 직접 빌드하기 (개발자용, Homebrew 필요)</b></summary>
@@ -204,7 +204,7 @@ MacBook Pro M4 Pro와 외장 165Hz 모니터에서 실제로 사용하는 설정
 - **게임 실행 시 창을 화면 중앙에 배치** — 기본값은 켜짐입니다. 창모드로 실행하면 게임 창이 열린 모니터의 중앙에 한 번만 배치합니다. 이후에는 자유롭게 이동할 수 있습니다. 마지막 위치를 유지하려면 실행 전에 이 옵션을 끄세요.
 - **게임 실행 전 종료할 앱 묻기** — 기본값은 켜짐입니다. 런처에서 **DJMAX RESPECT V 실행**을 누르면 현재 실행 중인 일반 앱 목록이 열립니다. 매번 선택이 비어 있으며 **그대로 실행**하거나 앱을 골라 **선택 종료 후 실행**을 누를 수 있습니다. 선택한 앱의 모든 창에 영향을 주므로 먼저 작업을 저장하세요. 8초 안에 닫히지 않으면 직접 확인하거나 남은 앱을 두고 실행할 수 있습니다. 강제 종료하지 않으며 게임 시작을 취소해도 이미 종료한 앱은 다시 열리지 않습니다. Steam 열기와 결제용 실행에는 적용되지 않습니다.
 - **게임 중 메뉴 막대 자동 숨기기** — 고급 설정 → 사용자 편의 옵션에서 켜면 창모드에서도 DJMAX가 앞에 있는 동안 메뉴 막대와 Dock이 함께 숨겨집니다. 포인터를 화면 가장자리로 가져가면 다시 나타납니다. 다른 앱으로 전환하거나 게임을 종료하면 해당 앱의 표시 방식으로 돌아갑니다. macOS의 메뉴 막대 설정은 그대로 유지합니다. 일반 Steam에서 게임을 나중에 시작해도 적용되며, 결제용 실행은 제외됩니다. 변경 후 기존 Steam 세션을 종료해야 한다는 안내가 나오면 Steam 메뉴에서 종료하고 다시 실행하세요.
-  - 기본값은 꺼짐입니다. [06번 패치](scripts/patches/README.md)가 포함된 전용 엔진이 필요합니다. 기존 공개 v0.2.7 엔진 그대로이거나 기본 Wine을 선택하면 옵션이 비활성화됩니다.
+  - 기본값은 꺼짐입니다. [06번 패치](scripts/patches/README.md)가 포함된 전용 엔진이 필요합니다. v0.2.11 전용 엔진에 포함되어 있습니다. 구형 공개 엔진 또는 기본 Wine에서는 옵션이 비활성화됩니다.
 - **게임 실행 시 다른 앱 창 숨기기** — 이 옵션을 켜면 아래에 **게임 복귀 시 다시 연 앱도 숨기기**가 나타납니다. 두 번째 옵션은 기본값이 꺼짐입니다. Steam을 열기 전에 켜 두면 게임에서 다른 앱으로 전환했다가 돌아올 때 그 앱의 모든 창을 숨깁니다. 다른 모니터의 창도 포함됩니다. Steam 결제용 세션에서는 복귀 시 숨기기를 건너뜁니다. 숨긴 앱에서 실행 중인 빌드, 다운로드, 동영상 등은 계속될 수 있습니다.
 - **게임 중 방해 금지 모드 자동화 (Apple 단축어 연동)** — 게임 중 알림 배너로 인한 끊김을 줄이려면 macOS **단축어** 앱에서 아래 두 단축어를 만들고 이 옵션을 켜세요. 게임 실행과 종료에 맞춰 방해 금지 모드가 자동으로 전환됩니다.
   1. `DJMAX 방해금지 켜기` → 액션: **집중 모드 설정** → 방해 금지 모드를 **끌 때까지 켬**
@@ -218,16 +218,19 @@ MacBook Pro M4 Pro와 외장 165Hz 모니터에서 실제로 사용하는 설정
 <br>
 
 #### 커스텀 CrossOver 26.3.0 Wine 패치 (`scripts/patches/`)
-- `01-winecoreaudio-lowlatency-period.patch`: 기본 Wine 오디오 버퍼 하한(`5~10ms`)을 `DJMAX_AUDIO_PERIOD_FRAMES`(`0.67~2.67ms`)로 축소
+- `01-winecoreaudio-lowlatency-period.patch`는 WASAPI의 최소 주기를 `DJMAX_AUDIO_PERIOD_FRAMES`에 맞춥니다. 48kHz에서 64샘플은 약 1.33ms입니다. Wine의 `mmdevapi` 기본 주기는 10ms이며 MacCoreASIO는 별도 경로를 사용합니다.
 - `02-kernelbase-steam-inproc-gpu.patch`: `steamwebhelper.exe`에 `--in-process-gpu` 자동 적용 (DXMT Steam 검은 화면 해결)
 - `03-mfplat-dxmt-bga-video.patch`: Unity 6 `VideoPlayer` 경로 정리로 Apple VideoToolbox 풀컬러 BGA 지원 (`GPU < 1ms`)
 - `04-winemac-raw-key-fastpath.patch`: 일반 키 및 좌/우 Shift 직결, IME 상태 캐싱, 게임 프로세스 내부 `NSActivityLatencyCritical` 적용
-- `05-wineserver-registry-cache.patch`는 소스 빌드에서 변경되지 않은 `system.reg` 구간을 재사용해 주기적 저장 시간을 줄입니다. 기존 배포 엔진 v0.2.7에는 포함되지 않습니다. [적용 조건과 검증 방법](scripts/patches/README.md)
+- `05-wineserver-registry-cache.patch`는 v0.2.11 전용 엔진에서 변경되지 않은 `system.reg` 구간을 재사용해 주기적 저장 시간을 줄입니다. [적용 조건과 검증 방법](scripts/patches/README.md)
+- `06-winemac-game-menu-bar.patch`는 게임이 활성화된 동안 선택적으로 메뉴 막대와 Dock을 자동으로 숨깁니다. 다른 앱으로 전환하면 macOS가 표시 방식을 복원합니다.
 
 #### 오디오, 화면, 프로세스 격리
 - **DXMT**: `d3d11.preferredMaxFrameRate=0`, `dxgi.forceSDR=True` 설정 사용. 실제 출력 방식은 Metal HUD에서 확인
 - **MacCoreASIO (`driver/maccoreasio/`)**: 확장형 락프리 링버퍼(대형 4096프레임 콜백 대응) + 원자 시계(`mach_continuous_time`), 시작 전 사전 충전, 언더런 자동 재동기화
-- **WatchdogGuard**: 게임과 `wineserver`는 P-코어 최우선, `steamwebhelper`는 20초 간격으로 새 프로세스를 확인해 백그라운드 우선순위 적용, 비정상 종료 시 macOS 설정 자동 복구
+- **프로세스 우선순위**를 높이는 대상은 게임입니다. 공유 `wineserver`의 우선순위는 유지하며 20초마다 새 `steamwebhelper`를 확인해 백그라운드 우선순위를 적용합니다.
+- **설정 복구**는 게임 종료 시 수행하며 비정상 종료 후에는 다음 실행 시 재시도합니다. 복구가 계속 실패하면 **복구 재시도 및 관리**에서 남은 항목을 확인하고 백업 후 자동 복구 대상에서 제외할 수 있습니다.
+- **v0.2.11 전용 엔진**에서는 런처가 원래 오디오 설정을 기록한 뒤 샘플레이트와 버퍼를 조정합니다. **엔진 업데이트**는 기존 Bottle에 설치된 ASIO 드라이버도 함께 갱신합니다. 구형 엔진에서는 원래 버퍼를 기록하지 못했거나 **Steam 열기**로 시작한 경우에 ASIO를 비활성화합니다.
 
 #### CLI 진단 명령어 (`djmax-cli`)
 

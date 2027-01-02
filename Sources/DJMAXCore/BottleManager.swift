@@ -150,7 +150,7 @@ public struct BottleManager {
             logs.append("[엔진 안내] 커스텀 패치 엔진이 없어 기본 Wine 엔진(\(resolved.actualTrack.rawValue))으로 대체 실행합니다.")
         }
         let winebootURL = wineBin.deletingLastPathComponent().appendingPathComponent("wineboot")
-        let env = effectiveConfig.buildLaunchEnvironment(winePrefix: bottleURL.path)
+        let env = maintenanceEnvironment(effectiveConfig, wine: wineBin)
 
         logs.append("[Bottle] Wine Prefix 초기화 실행 중 (\(bottleURL.path))...")
         if FileManager.default.isExecutableFile(atPath: winebootURL.path) {
@@ -382,12 +382,45 @@ public struct BottleManager {
         try FileManager.default.moveItem(at: tempURL, to: installerURL)
 
         let wineBin = try EngineManager.resolveActiveWineBinary(for: config.engineTrack)
-        let env = config.buildLaunchEnvironment(winePrefix: bottleURL.path)
+        let env = maintenanceEnvironment(config, wine: wineBin)
 
         logs.append("[Steam] 조용한 설치(/S) 실행 중...")
-        try runWineProcess(executable: wineBin, arguments: [installerURL.path, "/S"], environment: env)
+        try runWineProcess(executable: wineBin, arguments: [installerURL.path, "/S"], environment: env, timeout: 300)
         logs.append("[Steam] Steam 기본 클라이언트 설치 완료! 이제 런처에서 디제이맥스를 설치·실행할 수 있습니다.")
         return logs
+    }
+
+    // Legacy Wine writes the requested period directly to any render device.
+    // Only a driver with the read-only contract may inherit this outside a
+    // recorded output session. Never change the user's saved backend.
+    static func protectAudio(_ env: inout [String: String], readOnly: Bool, recorded: Bool) {
+        env["DJMAX_AUDIO_LOCK_48K"] = "0"
+        env["DJMAX_LAUNCHER_HOTPLUG_WATCHDOG"] = "1"
+        if !recorded && !readOnly {
+            env["DJMAX_AUDIO_PERIOD_FRAMES"] = "0"
+            if !(env["WINEDLLOVERRIDES"] ?? "").contains("maccoreasio=d") {
+                env["WINEDLLOVERRIDES", default: ""] += ";maccoreasio=d"
+            }
+        }
+    }
+
+    static func protectedDriverPair(_ wine: URL) -> Bool {
+        let root = wine.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("lib/wine/x86_64-unix")
+        func hasMarker(_ name: String, _ marker: String) -> Bool {
+            guard let data = try? Data(contentsOf: root.appendingPathComponent(name), options: .mappedIfSafe)
+            else { return false }
+            return data.range(of: Data((marker + "\0").utf8)) != nil
+        }
+        return hasMarker("maccoreasio.so", "DJMAX_ASIO_DEVICE_READ_ONLY_V1")
+            && hasMarker("winecoreaudio.so", "DJMAX_WASAPI_DEVICE_READ_ONLY_V1")
+    }
+
+    static func maintenanceEnvironment(_ config: LauncherConfig, wine: URL) -> [String: String] {
+        var env = config.buildLaunchEnvironment(winePrefix: config.bottleRootPath)
+        env["DJMAX_AUDIO_PERIOD_FRAMES"] = "0"
+        env["DJMAX_RAW_KEY_FASTPATH"] = "0"
+        return mergeWineLibraryPaths(env, wineBin: wine)
     }
 
     /// Launches DJMAX RESPECT V (`AppID 960170`) via Steam with macOS host audio/input boosters & Watchdog protection.
@@ -395,17 +428,19 @@ public struct BottleManager {
     public static func launchDJMAX(
         config: LauncherConfig,
         launchSteamOnly: Bool = false,
-        launcherManagesHotplugAudio: Bool = false
+        launcherManagesHotplugAudio: Bool = false,
+        recordedOutput: UInt32? = nil
     ) throws -> Process {
         try launchDJMAX(config: config, mode: launchSteamOnly ? .steamOnly : .game,
-                        launcherManagesHotplugAudio: launcherManagesHotplugAudio)
+                        launcherManagesHotplugAudio: launcherManagesHotplugAudio, recordedOutput: recordedOutput)
     }
 
     @discardableResult
     public static func launchDJMAX(
         config: LauncherConfig,
         mode: SteamLaunchMode,
-        launcherManagesHotplugAudio: Bool = false
+        launcherManagesHotplugAudio: Bool = false,
+        recordedOutput: UInt32? = nil
     ) throws -> Process {
         let steamExe = steamExecutableURL(bottleRootPath: config.bottleRootPath)
         guard FileManager.default.fileExists(atPath: steamExe.path) else {
@@ -416,9 +451,9 @@ public struct BottleManager {
         let wineBin = resolved.url
         let effectiveConfig = config.forEngine(resolved.actualTrack)
         var baseEnv = effectiveConfig.buildLaunchEnvironment(winePrefix: effectiveConfig.bottleRootPath, mode: mode)
-        if launcherManagesHotplugAudio {
-            baseEnv["DJMAX_LAUNCHER_HOTPLUG_WATCHDOG"] = "1"
-        }
+        let managed = protectedDriverPair(wineBin)
+        let recorded = recordedOutput != nil && recordedOutput == (try? AudioOptimizer.defaultOutputDeviceID())
+        protectAudio(&baseEnv, readOnly: managed, recorded: recorded)
         let env = mergeWineLibraryPaths(baseEnv, wineBin: wineBin)
 
         let bottleURL = URL(fileURLWithPath: effectiveConfig.bottleRootPath, isDirectory: true)
@@ -426,7 +461,8 @@ public struct BottleManager {
         let stampURL = bottleURL.appendingPathComponent("active-steam-env.json")
         let desiredStamp = SteamEnvStamp(
             engineTrack: effectiveConfig.engineTrack.rawValue,
-            audioPeriodFrames: effectiveConfig.latencyPreset.audioPeriodFrames,
+            audioPeriodFrames: UInt32(env["DJMAX_AUDIO_PERIOD_FRAMES"] ?? "") ?? 0,
+            managedAudio: managed,
             lockSampleRate48k: effectiveConfig.lockSampleRate48k,
             launcherManagesHotplugAudio: launcherManagesHotplugAudio,
             lightweightSteamMode: effectiveConfig.lightweightSteamMode && mode != .purchase,
@@ -441,12 +477,13 @@ public struct BottleManager {
         // Steam IPC reuses the environment of the existing client. Keep purchases
         // isolated from normal launches, including Steam-only and CLI launches.
         let steamActive = isProcessRunning(matching: "steam.exe") || isProcessRunning(matching: "steamwebhelper.exe")
+        let existingClient = steamActive ? currentPurchaseClient() : nil
         let gameActive = isProcessRunning(matching: "DJMAX RESPECT V.exe")
         let previousStamp = (steamActive || gameActive) ? readSteamStamp(at: stampURL) : nil
         try prepareSteamSession(mode: mode, previous: previousStamp, desired: desiredStamp,
                                 steamActive: steamActive, gameActive: gameActive,
                                 silent: steamActive && hasSilentBackgroundSteam()) {
-            terminateWineSession(config: effectiveConfig, wineBin: wineBin, environment: env)
+            terminateWineSession(config: effectiveConfig, wineBin: wineBin, client: existingClient)
         }
         // Neither the stamp nor DXMT files should change on a rejected launch.
         cleanupOrphanedWineDevices()
@@ -458,7 +495,7 @@ public struct BottleManager {
         dxgi.forceSDR = \(effectiveConfig.forceSDR ? "True" : "False")
         d3d11.preferredMaxFrameRate = \(effectiveConfig.targetRefreshRate)
         """
-        EngineManager.ensureBottleSystem32DXMT(bottleURL: bottleURL, wineBin: wineBin)
+        try EngineManager.ensureBottleSystem32DXMT(bottleURL: bottleURL, wineBin: wineBin)
         let dxmtConfBottle = bottleURL.appendingPathComponent("dxmt.conf")
         do {
             try dxmtConfContent.write(to: dxmtConfBottle, atomically: true, encoding: .utf8)
@@ -591,7 +628,7 @@ public struct BottleManager {
         let request = Process()
         request.executableURL = wine
         request.arguments = [steamExecutableURL(bottleRootPath: config.bottleRootPath).path, "-shutdown"]
-        let env = mergeWineLibraryPaths(config.buildLaunchEnvironment(winePrefix: config.bottleRootPath), wineBin: wine)
+        let env = maintenanceEnvironment(config, wine: wine)
         request.environment = ProcessInfo.processInfo.environment.merging(env) { _, override in override }
         request.standardOutput = FileHandle.nullDevice
         request.standardError = FileHandle.nullDevice
@@ -623,7 +660,7 @@ public struct BottleManager {
         // Steam can still show login/update UI after a -silent launch. Its CEF
         // windows may belong to a helper. Only inspect window metadata on cleanup.
         let owners = Set([pid] + matchingProcessIDs(matching: "steamwebhelper.exe"))
-        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        let windows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
         return steamWindowsAreHidden(owners: owners, windows: windows as? [[String: Any]])
     }
 
@@ -634,42 +671,33 @@ public struct BottleManager {
                   item["kCGWindowLayer"] as? Int == 0 else { return false }
             guard let bounds = item["kCGWindowBounds"] as? [String: Any],
                   let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return true }
-            return frame.width > 1 && frame.height > 1 && (item["kCGWindowAlpha"] as? Double ?? 1) > 0
+            // Off-screen and minimized windows may report zero alpha.
+            return frame.width > 1 && frame.height > 1
         }
     }
 
-    /// Cleanly shuts down the active Wine session (`wineserver -k` + `-w`) for the DJMAX Bottle
-    /// so invisible `-silent` Steam sessions never linger across days of sleep/wake draining battery
-    /// or blocking subsequent `-applaunch` requests.
+    /// Only request a clean exit of the same silent Steam. A hidden window
+    /// does not establish that Steam is idle. Never kill the entire bottle.
     @discardableResult
     public static func terminateWineSession(
-        config: LauncherConfig,
-        wineBin: URL? = nil,
-        environment: [String: String]? = nil
+        config: LauncherConfig, wineBin: URL? = nil,
+        client: PurchaseClient?
     ) -> Bool {
-        guard hasSilentBackgroundSteam(), !isProcessRunning(matching: "DJMAX RESPECT V.exe"),
-              let resolvedWineBin = wineBin ?? (try? EngineManager.resolveActiveWineBinary(for: config.engineTrack)) else {
-            return false
-        }
-        let env = environment ?? mergeWineLibraryPaths(
-            config.buildLaunchEnvironment(winePrefix: config.bottleRootPath),
-            wineBin: resolvedWineBin
-        )
-        let wineserverBin = resolvedWineBin.deletingLastPathComponent().appendingPathComponent("wineserver")
-        for flag in ["-k", "-w"] {
-            let command = Process()
-            command.executableURL = wineserverBin
-            command.arguments = [flag]
-            command.environment = ProcessInfo.processInfo.environment.merging(env) { _, override in override }
-            guard runServerCommand(command) else { return false }
-        }
-        for _ in 0..<10 {
+        guard let client, let wine = wineBin ?? (try? EngineManager.resolveActiveWineBinary(for: config.engineTrack)),
+              hasSilentBackgroundSteam(), !isProcessRunning(matching: "DJMAX RESPECT V.exe"),
+              matchesCurrentProcess(client.pid, startedAt: client.startedAt, pattern: "steam.exe") else { return false }
+        let request = Process()
+        request.executableURL = wine
+        request.arguments = [steamExecutableURL(bottleRootPath: config.bottleRootPath).path, "-shutdown"]
+        let env = maintenanceEnvironment(config, wine: wine)
+        request.environment = ProcessInfo.processInfo.environment.merging(env) { _, value in value }
+        guard runServerCommand(request) else { return false }
+        for _ in 0..<24 {
+            guard !isProcessRunning(matching: "DJMAX RESPECT V.exe") else { return false }
             if !isProcessRunning(matching: "steam.exe") && !isProcessRunning(matching: "steamwebhelper.exe") {
-                guard !isProcessRunning(matching: "DJMAX RESPECT V.exe") else { return false }
-                cleanupOrphanedWineDevices()
                 return true
             }
-            Thread.sleep(forTimeInterval: 0.3)
+            Thread.sleep(forTimeInterval: 0.5)
         }
         return false
     }
@@ -694,6 +722,7 @@ public struct BottleManager {
     struct SteamEnvStamp: Codable, Equatable {
         let engineTrack: String
         let audioPeriodFrames: UInt32
+        let managedAudio: Bool?
         let lockSampleRate48k: Bool?
         let launcherManagesHotplugAudio: Bool?
         let lightweightSteamMode: Bool?
@@ -713,6 +742,7 @@ public struct BottleManager {
         init(
             engineTrack: String,
             audioPeriodFrames: UInt32,
+            managedAudio: Bool? = nil,
             lockSampleRate48k: Bool? = nil,
             launcherManagesHotplugAudio: Bool? = nil,
             lightweightSteamMode: Bool? = nil,
@@ -726,6 +756,7 @@ public struct BottleManager {
         ) {
             self.engineTrack = engineTrack
             self.audioPeriodFrames = audioPeriodFrames
+            self.managedAudio = managedAudio
             self.lockSampleRate48k = lockSampleRate48k
             self.launcherManagesHotplugAudio = launcherManagesHotplugAudio
             self.lightweightSteamMode = lightweightSteamMode
@@ -872,12 +903,29 @@ public struct BottleManager {
         matchingProcessIDs(matching: pattern, within: listCurrentUserPIDs())
     }
 
-    private static let enginePrefixBytes = LauncherPaths.enginesRootURL.standardizedFileURL.path.utf8.map(asciiLowerByte)
+    /// Steam-only sessions observe both clients in one pass, outside the UI thread.
+    package static func steamProcesses() async -> (steam: pid_t?, game: pid_t?) {
+        var steam: pid_t?
+        let game = matchingProcessIDs(matching: "DJMAX RESPECT V.exe", within: listCurrentUserPIDs(),
+                                      onSteam: { steam = $0 }).first
+        return (steam, game)
+    }
+
+    // Match the kernel's physical path (including /private/tmp). Resolve
+    // once per scan, not once per PID or once for the lifetime of the app.
+    static func physicalEnginePrefix(_ root: URL) -> [UInt8] {
+        guard let path = realpath(root.path, nil) else { return [] }
+        defer { free(path) }
+        let count = strlen(path)
+        guard count > 1 else { return [] }
+        return (0..<count).map { asciiLowerByte(UInt8(bitPattern: path[$0])) }
+    }
 
     private static func matchingProcessIDs(
         matching pattern: String,
         within pids: [pid_t],
-        onNonWineName: ((pid_t) -> Void)? = nil
+        onNonWineName: ((pid_t) -> Void)? = nil,
+        onSteam: ((pid_t) -> Void)? = nil
     ) -> [Int32] {
         guard !pattern.isEmpty, !pids.isEmpty else { return [] }
         let selfPID = getpid()
@@ -885,7 +933,9 @@ public struct BottleManager {
         let lowerPattern = pattern.lowercased()
         let isExeTarget = lowerPattern.hasSuffix(".exe")
         let targetExe = isExeTarget ? Array(lowerPattern.utf8) : []
+        let steamName = onSteam == nil ? [] : Array("steam.exe".utf8)
         let isWineserverTarget = (lowerPattern == "wineserver")
+        let enginePrefixBytes = physicalEnginePrefix(LauncherPaths.enginesRootURL)
 
         var matches: [Int32] = []
         var nameBuffer = [CChar](repeating: 0, count: 64)
@@ -904,6 +954,7 @@ public struct BottleManager {
                     let isWineName = nameBuffer.withUnsafeBufferPointer { ptr -> Bool in
                         guard let base = ptr.baseAddress else { return true }
                         return procNameLooksLikeWine(base, length: Int(nameLen), targetExe: targetExe)
+                            || (onSteam != nil && procNameLooksLikeWine(base, length: Int(nameLen), targetExe: steamName))
                     }
                     if !isWineName {
                         onNonWineName?(pid)
@@ -928,6 +979,9 @@ public struct BottleManager {
                 let matchesExe = lowerArgv0 == lowerPattern
                     || lowerArgv0.hasSuffix("\\\(lowerPattern)")
                     || lowerArgv0.hasSuffix("/\(lowerPattern)")
+                if let onSteam, isWineHost, lowerArgv0.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last == "steam.exe" {
+                    onSteam(pid)
+                }
                 if isWineHost && matchesExe {
                     matches.append(pid)
                 }
@@ -1061,22 +1115,16 @@ public struct BottleManager {
         public let isolatedHelperPIDs: [Int32]
     }
 
-    /// Elevates the actual Wine game process (`DJMAX RESPECT V.exe`) and `wineserver` to macOS Tier-0
-    /// throughput & latency QoS (`taskpolicy -B -t 0 -l 0 -p <pid>`) while isolating background Steam
-    /// Chromium helpers (`steamwebhelper.exe`, never `steam.exe`) onto Apple Silicon E-cores (`-b -t 5 -l 5`).
-    /// Returns both logs and the exact PIDs where E-core isolation actually succeeded (preventing init race).
+    /// A shared wineserver can outlive the game. macOS does not reliably
+    /// expose its prior tiers, so leave them unchanged throughout the session.
+    static let gamePriorityTarget = "DJMAX RESPECT V.exe"
+
     @discardableResult
     public static func boostWineGameProcessPriorityDetailed() -> PriorityBoostResult {
         var logs: [String] = []
-        let targets: [(label: String, pattern: String)] = [
-            ("DJMAX RESPECT V.exe", "DJMAX RESPECT V.exe"),
-            ("wineserver", "wineserver")
-        ]
-        for target in targets {
-            for pid in matchingProcessIDs(matching: target.pattern) {
-                if applyTaskPolicy(arguments: ["-B", "-t", "0", "-l", "0", "-p", String(pid)]) {
-                    logs.append("[우선순위] \(target.label) (PID \(pid)) -> macOS Tier-0 P-코어 최고 우선순위 적용")
-                }
+        for pid in matchingProcessIDs(matching: gamePriorityTarget) {
+            if applyTaskPolicy(arguments: ["-B", "-t", "0", "-l", "0", "-p", String(pid)]) {
+                logs.append("[우선순위] DJMAX (PID \(pid))에 저지연 우선순위를 적용했습니다.")
             }
         }
         var isolatedPIDs: [Int32] = []
@@ -1218,7 +1266,7 @@ public struct BottleManager {
         }
     }
 
-    /// Reaps orphaned `winedevice.exe` processes owned by DJMAXMac's engine tree after `wineserver -k`.
+    /// Reap orphaned devices only after the server exits.
     /// Scoped strictly via `matchingProcessIDs` (never uses global `pkill` across unrelated Wine bottles).
     public static func cleanupOrphanedWineDevices() {
         guard !isProcessRunning(matching: "wineserver") else { return }
@@ -1230,28 +1278,44 @@ public struct BottleManager {
         }
     }
 
-    private static func runWineProcess(executable: URL, arguments: [String], environment: [String: String]) throws {
+    /// The client can leave its log pipe open in a long-lived Wine child.
+    /// Stop on client exit and bound retained output and each read batch.
+    static func runWineProcess(executable: URL, arguments: [String], environment: [String: String],
+                               timeout: TimeInterval = 90) throws {
         let proc = Process()
         proc.executableURL = executable
         proc.arguments = arguments
-
-        var mergedEnv = ProcessInfo.processInfo.environment
-        for (k, v) in environment {
-            mergedEnv[k] = v
-        }
-        proc.environment = mergedEnv
-
+        let env = mergeWineLibraryPaths(environment, wineBin: executable)
+        proc.environment = ProcessInfo.processInfo.environment.merging(env) { _, value in value }
         let pipe = Pipe()
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw CocoaError(.fileReadUnknown) }
         proc.standardOutput = pipe
         proc.standardError = pipe
-
+        let done = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in done.signal() }
         try proc.run()
-        // Drain pipe BEFORE waitUntilExit() to prevent 64KB kernel pipe-buffer deadlocks on verbose Wine logs.
-        let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
+        let deadline = DispatchTime.now() + timeout
+        var buffer = [UInt8](repeating: 0, count: 16384)
+        var output = Data()
+        func drain() {
+            for _ in 0..<16 {
+                let count = read(fd, &buffer, buffer.count)
+                guard count > 0 else { break }
+                output.append(contentsOf: buffer.prefix(count))
+            }
+            if output.count > 65536 { output = Data(output.suffix(65536)) }
+        }
+        while done.wait(timeout: .now() + .milliseconds(20)) == .timedOut {
+            drain()
+            if DispatchTime.now() >= deadline {
+                if proc.isRunning { proc.terminate() }
+                throw BottleManagerError.wineInitializationFailed(-1, "실행 시간 초과. 설치 상태를 확인해 주세요.")
+            }
+        }
+        drain()
         if proc.terminationStatus != 0 {
-            let out = String(data: outputData, encoding: .utf8) ?? ""
-            throw BottleManagerError.wineInitializationFailed(proc.terminationStatus, out)
+            throw BottleManagerError.wineInitializationFailed(proc.terminationStatus, String(decoding: output, as: UTF8.self))
         }
     }
 

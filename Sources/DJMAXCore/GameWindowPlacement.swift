@@ -74,6 +74,10 @@ package enum GameWindowPlacement {
         return (false, nil)
     }
 
+    static func confirms(_ actual: CGPoint, requested: CGPoint) -> Bool {
+        abs(actual.x - requested.x) <= 2 && abs(actual.y - requested.y) <= 2
+    }
+
     private enum Attempt {
         case waitingForUnity
         case finished(String?)
@@ -117,7 +121,7 @@ package enum GameWindowPlacement {
             if origin == window.frame.origin { return .finished(nil) }
             for _ in 0..<5 {
                 guard !Task.isCancelled, let after = currentWindow(pid), after.id == window.id else { return .finished(nil) }
-                if after.frame.origin == origin { return .finished("[화면] 게임 창을 모니터 중앙에 배치했습니다.") }
+                if confirms(after.frame.origin, requested: origin) { return .finished("[화면] 게임 창을 모니터 중앙에 배치했습니다.") }
                 try? await Task.sleep(for: .milliseconds(100))
             }
         }

@@ -4,18 +4,18 @@ import CryptoKit
 
 public struct PrebuiltEngineRelease: Sendable, Equatable {
     public static let defaultRepo = "hangyodong123/djmax-respect-v-on-macos"
-    public static let defaultTag = "v0.2.7"
-    /// Verified SHA-256 of the published `djmax-mac-engine-v0.2.7.tar.xz` release artifact (with bundled LGPL/MIT notices),
+    public static let defaultTag = "v0.2.11"
+    /// Verified SHA-256 of the published `djmax-mac-engine-v0.2.11.tar.xz` release artifact (with bundled LGPL/MIT notices),
     /// pinned in source so even a compromised release asset + sidecar checksum file cannot pass verification.
-    public static let defaultPinnedSHA256 = "1096c1a83f438380309d975617bd9d9a0cd53272669d0617995e6fd146c5e31c"
+    public static let defaultPinnedSHA256 = "23b9155b85705f739b0b0f11178733c831572110e55634c9f02d123d053cf836"
 
     public let tag: String
     public let archiveURL: URL
     public let checksumURL: URL
     public let pinnedSHA256: String?
 
-    public static func supportsASIOUpdate(from installedTag: String?) -> Bool {
-        installedTag == "v0.2.0" && defaultTag == "v0.2.7"
+    public static func supportsEngineUpdate(from installedTag: String?) -> Bool {
+        defaultTag == "v0.2.11" && (installedTag == "v0.2.0" || installedTag == "v0.2.7")
     }
 
     public init(tag: String, archiveURL: URL, checksumURL: URL, pinnedSHA256: String? = nil) {
@@ -84,7 +84,7 @@ public enum EngineManagerError: LocalizedError {
     case unsafeArchiveEntry(String)
     case rosettaRequired
     case engineInUse
-    case unsupportedASIOUpgrade(String)
+    case unsupportedEngineUpgrade(String)
 
     public var errorDescription: String? {
         switch self {
@@ -106,7 +106,7 @@ public enum EngineManagerError: LocalizedError {
             return "Rosetta 2가 필요합니다. 터미널에서 `softwareupdate --install-rosetta --agree-to-license`를 실행한 뒤 다시 시도해 주세요."
         case .engineInUse:
             return "DJMAX와 Wine에서 실행한 Steam을 완전히 종료하고 잠시 후 다시 시도해 주세요."
-        case .unsupportedASIOUpgrade(let name):
+        case .unsupportedEngineUpgrade(let name):
             return "기존 설치 파일을 확인할 수 없어 업데이트를 중단했습니다 (\(name))."
         }
     }
@@ -192,87 +192,100 @@ public struct EngineManager {
     public static func injectDXMTIntoBottle(bottleURL: URL, track: EngineTrack) throws -> [String] {
         var logs: [String] = []
         let fm = FileManager.default
-        let dxmtRoot: URL = {
-            if track == .djmaxPatched,
-               fm.fileExists(atPath: LauncherPaths.patchedDXMTRootURL.path) {
-                return LauncherPaths.patchedDXMTRootURL
-            }
-            return LauncherPaths.stockDXMTRootURL
-        }()
-
+        // A stock overlay must not replace a custom engine's bundled DLLs.
+        let dxmtRoot = track == .djmaxPatched ? LauncherPaths.patchedDXMTRootURL : LauncherPaths.stockDXMTRootURL
         let wineBin = try resolveActiveWineBinary(for: track)
-        let wineLibDir = wineBin.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("lib/wine", isDirectory: true)
-        let x64Win = wineLibDir.appendingPathComponent("x86_64-windows", isDirectory: true)
-        let i386Win = wineLibDir.appendingPathComponent("i386-windows", isDirectory: true)
-        let x64Unix = wineLibDir.appendingPathComponent("x86_64-unix", isDirectory: true)
-
-        if fm.fileExists(atPath: dxmtRoot.path) {
-            for dllName in ["winemetal.dll", "d3d11.dll", "dxgi.dll"] {
-                if let src = findFile(named: dllName, under: dxmtRoot, pathContains: "x86_64-windows") {
-                    let dst = x64Win.appendingPathComponent(dllName)
-                    try? fm.removeItem(at: dst)
-                    try fm.copyItem(at: src, to: dst)
-                }
-            }
-            for dllName in ["d3d11.dll", "dxgi.dll"] {
-                if let src32 = findFile(named: dllName, under: dxmtRoot, pathContains: "i386-windows") {
-                    let dst = i386Win.appendingPathComponent(dllName)
-                    try? fm.removeItem(at: dst)
-                    try fm.copyItem(at: src32, to: dst)
-                }
-            }
-            if let srcSO = findFile(named: "winemetal.so", under: dxmtRoot, pathContains: "x86_64-unix") {
-                let dst = x64Unix.appendingPathComponent("winemetal.so")
-                try? fm.removeItem(at: dst)
-                try fm.copyItem(at: srcSO, to: dst)
-                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dst.path)
-            }
-        } else {
-            logs.append("[DXMT] 로컬 DXMT 디렉토리가 없어 엔진 내장 builtin DLL을 그대로 사용합니다.")
-        }
-
-        ensureBottleSystem32DXMT(bottleURL: bottleURL, wineBin: wineBin)
-        logs.append("[DXMT] Wine builtin 엔진 오버레이 및 system32/syswow64 동기화 완료 (d3d11/dxgi/winemetal +x)")
+        let overlay = fm.fileExists(atPath: dxmtRoot.path) ? dxmtRoot : nil
+        if overlay == nil { logs.append("[DXMT] 엔진 내장 DLL을 그대로 사용합니다.") }
+        try syncDXMT(bottleURL: bottleURL, wineBin: wineBin, overlay: overlay)
+        logs.append("[DXMT] 엔진과 system32/syswow64 동기화 완료")
         return logs
     }
 
-    /// Mirrors the active engine's builtin DXMT PE DLLs into `system32` and `syswow64` if missing or stale.
-    public static func ensureBottleSystem32DXMT(bottleURL: URL, wineBin: URL) {
+    public static func ensureBottleSystem32DXMT(bottleURL: URL, wineBin: URL) throws {
+        try syncDXMT(bottleURL: bottleURL, wineBin: wineBin, overlay: nil)
+    }
+
+    private static func syncDXMT(bottleURL: URL, wineBin: URL, overlay: URL?) throws {
+        let lib = wineBin.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("lib/wine")
         let fm = FileManager.default
-        let wineLibDir = wineBin.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("lib/wine", isDirectory: true)
-        let x64Win = wineLibDir.appendingPathComponent("x86_64-windows", isDirectory: true)
-        let i386Win = wineLibDir.appendingPathComponent("i386-windows", isDirectory: true)
-
-        let sys32 = bottleURL.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
-        let syswow64 = bottleURL.appendingPathComponent("drive_c/windows/syswow64", isDirectory: true)
-
-        if fm.fileExists(atPath: sys32.path) {
-            for dllName in ["winemetal.dll", "d3d11.dll", "dxgi.dll"] {
-                let src = x64Win.appendingPathComponent(dllName)
-                let dst = sys32.appendingPathComponent(dllName)
-                if fm.fileExists(atPath: src.path) {
-                    let srcSize = (try? fm.attributesOfItem(atPath: src.path)[.size] as? NSNumber)?.intValue
-                    let dstSize = (try? fm.attributesOfItem(atPath: dst.path)[.size] as? NSNumber)?.intValue
-                    if !fm.fileExists(atPath: dst.path) || srcSize != dstSize {
-                        try? fm.removeItem(at: dst)
-                        try? fm.copyItem(at: src, to: dst)
+        var files: [(URL, URL)] = []
+        let groups = [
+            ("x86_64-windows", "system32", ["winemetal.dll", "d3d11.dll", "dxgi.dll"]),
+            ("i386-windows", "syswow64", ["d3d11.dll", "dxgi.dll"]),
+            ("x86_64-unix", "", ["winemetal.so"])
+        ]
+        for (arch, system, names) in groups {
+            let destination = bottleURL.appendingPathComponent("drive_c/windows").appendingPathComponent(system)
+            for name in names {
+                let embedded = lib.appendingPathComponent(arch).appendingPathComponent(name)
+                var source = embedded
+                if let overlay {
+                    guard let candidate = findFile(named: name, under: overlay, pathContains: arch) else {
+                        throw CocoaError(.fileNoSuchFile)
                     }
+                    source = candidate
+                    files.append((source, embedded))
+                }
+                if !system.isEmpty && fm.fileExists(atPath: destination.path) && fm.fileExists(atPath: source.path) {
+                    files.append((source, destination.appendingPathComponent(name)))
                 }
             }
         }
-        if fm.fileExists(atPath: syswow64.path) {
-            for dllName in ["d3d11.dll", "dxgi.dll"] {
-                let src = i386Win.appendingPathComponent(dllName)
-                let dst = syswow64.appendingPathComponent(dllName)
-                if fm.fileExists(atPath: src.path) {
-                    let srcSize = (try? fm.attributesOfItem(atPath: src.path)[.size] as? NSNumber)?.intValue
-                    let dstSize = (try? fm.attributesOfItem(atPath: dst.path)[.size] as? NSNumber)?.intValue
-                    if !fm.fileExists(atPath: dst.path) || srcSize != dstSize {
-                        try? fm.removeItem(at: dst)
-                        try? fm.copyItem(at: src, to: dst)
-                    }
+        try installEngineFiles(files)
+    }
+
+    /// Stage beside each destination so cross-volume bottles also get atomic
+    /// replacement. Keep the swapped originals until the entire set succeeds.
+    static func installEngineFiles(_ files: [(URL, URL)], commit: () throws -> Void = {},
+                                   beforeExchange: (Int) throws -> Void = { _ in }) throws {
+        let fm = FileManager.default
+        var staged: [(temp: URL, dst: URL, exists: Bool)] = []
+        var installed = 0
+        var keep = Set<URL>()
+        defer {
+            for item in staged where !keep.contains(item.temp) { try? fm.removeItem(at: item.temp) }
+        }
+        for (src, dst) in files {
+            let attributes = try fm.attributesOfItem(atPath: src.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  (attributes[.size] as? NSNumber)?.intValue ?? 0 > 0 else { throw CocoaError(.fileReadCorruptFile) }
+            let old = try? fm.attributesOfItem(atPath: dst.path)
+            let native = dst.pathExtension == "so" || dst.lastPathComponent == "wineserver"
+            if let old {
+                guard old[.type] as? FileAttributeType == .typeRegular else { throw CocoaError(.fileWriteNoPermission) }
+                if (!native || fm.isExecutableFile(atPath: dst.path)), fm.contentsEqual(atPath: src.path, andPath: dst.path) {
+                    continue
                 }
             }
+            let temp = dst.deletingLastPathComponent().appendingPathComponent(".engine-file-" + UUID().uuidString)
+            staged.append((temp, dst, old != nil))
+            try fm.copyItem(at: src, to: temp)
+            if native { try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: temp.path) }
+            guard fm.contentsEqual(atPath: src.path, andPath: temp.path) else { throw CocoaError(.fileWriteUnknown) }
+        }
+        do {
+            for item in staged {
+                try beforeExchange(installed)
+                if item.exists {
+                    guard renamex_np(item.temp.path, item.dst.path, UInt32(RENAME_SWAP)) == 0 else {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                } else {
+                    try fm.moveItem(at: item.temp, to: item.dst)
+                }
+                installed += 1
+            }
+            try commit()
+        } catch {
+            for item in staged.prefix(installed).reversed() {
+                if item.exists {
+                    if renamex_np(item.temp.path, item.dst.path, UInt32(RENAME_SWAP)) != 0 { keep.insert(item.temp) }
+                } else {
+                    try? fm.removeItem(at: item.dst)
+                }
+            }
+            throw error
         }
     }
 
@@ -281,8 +294,8 @@ public struct EngineManager {
     private static func requireIdleLegacyEngine() throws {
         let manifest = LauncherPaths.enginesRootURL.appendingPathComponent("manifest.json")
         let installed = try JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [String: Any]
-        guard PrebuiltEngineRelease.supportsASIOUpdate(from: installed?["engine_release"] as? String) else {
-            throw EngineManagerError.unsupportedASIOUpgrade("manifest.json")
+        guard PrebuiltEngineRelease.supportsEngineUpdate(from: installed?["engine_release"] as? String) else {
+            throw EngineManagerError.unsupportedEngineUpgrade("manifest.json")
         }
         try requireIdleEngine()
     }
@@ -295,56 +308,75 @@ public struct EngineManager {
         }
     }
 
-    // The two official engine archives differ only in the ASIO pair. Keep the
-    // existing engine tree and update the registered Bottle copy in the same pass.
-    static func updateLegacyASIO(engine: URL, bottle: URL, verifiedEngine: URL,
-                                 commit: () throws -> Void = {}) throws {
+    // Update only known distribution files. Custom drivers, broken links and
+    // unfamiliar builds must survive an update attempt unchanged. The old
+    // releases use the same Wine base, DXMT files and ASIO registration.
+    static let legacyEngineHashes: [String: Set<String>] = [
+        "bin/wineserver": [
+            "239642dbd48365d102939ce33df268b3479c1f4a86ca6b37e0b74a4216698b27",
+            // Locally tested registry-cache build, before distribution signing.
+            "52d8683277f0257936af14ab87c5ca0ea8e57cfb9857acc7e25d7c34cfcf82f0"
+        ],
+        "lib/wine/x86_64-unix/winemac.so": [
+            "71441e115514a533c9783e2d871817bed6643e182379e6fa234d37b3703fdcd3",
+            "7186c5c035e7fb39e801f8196308ff27a8120c61675e5131e63cc64ce07a6cc3"
+        ],
+        "lib/wine/x86_64-unix/winecoreaudio.so": [
+            "55b23494f4b8d81108cbac9e2a67ee60793182bac34421962f299d76b05853d8"
+        ],
+        "lib/wine/x86_64-unix/maccoreasio.so": [
+            "b549eda57fe34d28a429df9a60bc8007a36646d5df337b0447045f116d1a9527",
+            "809dd3c464176ced49e4167f6b70a90dde4823371bf8a0b42e447ed322fde832"
+        ],
+        "lib/wine/x86_64-windows/maccoreasio.dll": [
+            "12e8fe92409b2b6b3ccee9fcd6e5e1a0ea1e7d598eea658fb1e3ab79185a7fd4",
+            "370856d99a8e0dd0e58c6cb50c41a5a8028b172c1065e2e8d5e67e556ec2eb88"
+        ],
+        "LICENSES/THIRD-PARTY-LICENSES.txt": [
+            "6eaeba69bd6e3a70118d64a795d393cf84e35cf0c3d420852f7a130aeeba92dc"
+        ],
+        "LICENSES/COPYING.LIB": []
+    ]
+
+    static func updateLegacyEngine(engine: URL, bottle: URL, verifiedEngine: URL,
+                                   commit: () throws -> Void = {}) throws {
         let dll = "lib/wine/x86_64-windows/maccoreasio.dll"
-        let so = "lib/wine/x86_64-unix/maccoreasio.so"
-        let oldDLL = "12e8fe92409b2b6b3ccee9fcd6e5e1a0ea1e7d598eea658fb1e3ab79185a7fd4"
-        let oldSO = "b549eda57fe34d28a429df9a60bc8007a36646d5df337b0447045f116d1a9527"
         let systemDLL = bottle.appendingPathComponent("drive_c/windows/system32/maccoreasio.dll")
-        var files = [(engine.appendingPathComponent(so), so, oldSO),
-                     (engine.appendingPathComponent(dll), dll, oldDLL)]
         let fm = FileManager.default
-        if fm.fileExists(atPath: systemDLL.path) || (try? fm.destinationOfSymbolicLink(atPath: systemDLL.path)) != nil {
-            files.append((systemDLL, dll, oldDLL))
+        var files = [(URL, URL)]()
+        func prepare(_ relative: String, in root: URL, destination: URL, optional: Bool = false) throws {
+            let src = verifiedEngine.appendingPathComponent(relative)
+            let parent = destination.deletingLastPathComponent().resolvingSymlinksInPath().path
+            guard parent.hasPrefix(root.resolvingSymlinksInPath().path + "/") else {
+                throw EngineManagerError.unsupportedEngineUpgrade(relative)
+            }
+            do {
+                let attrs = try fm.attributesOfItem(atPath: destination.path)
+                guard attrs[.type] as? FileAttributeType == .typeRegular,
+                      let size = attrs[.size] as? NSNumber, size.intValue < 2_000_000 else {
+                    throw EngineManagerError.unsupportedEngineUpgrade(relative)
+                }
+                if !fm.contentsEqual(atPath: src.path, andPath: destination.path) {
+                    let hash = try sha256Hex(of: destination)
+                    guard legacyEngineHashes[relative]?.contains(hash) == true else {
+                        throw EngineManagerError.unsupportedEngineUpgrade(relative)
+                    }
+                }
+            } catch CocoaError.fileReadNoSuchFile {
+                if optional { return }
+                guard relative == "LICENSES/COPYING.LIB" else {
+                    throw EngineManagerError.unsupportedEngineUpgrade(relative)
+                }
+            }
+            files.append((src, destination))
         }
-        var changes: [(url: URL, old: Data, new: Data, mode: Int)] = []
-        for (url, relative, legacyHash) in files {
-            let source = verifiedEngine.appendingPathComponent(relative)
-            let attrs = try fm.attributesOfItem(atPath: url.path)
-            guard attrs[.type] as? FileAttributeType == .typeRegular,
-                  let size = attrs[.size] as? NSNumber, size.intValue < 2_000_000,
-                  let permissions = attrs[.posixPermissions] as? NSNumber else {
-                throw EngineManagerError.unsupportedASIOUpgrade(url.lastPathComponent)
-            }
-            let new = try Data(contentsOf: source)
-            let old = try Data(contentsOf: url)
-            guard !new.isEmpty else { throw EngineManagerError.unsupportedASIOUpgrade(source.lastPathComponent) }
-            if old == new { continue }
-            guard SHA256.hash(data: old).map({ String(format: "%02x", $0) }).joined() == legacyHash else {
-                throw EngineManagerError.unsupportedASIOUpgrade(url.lastPathComponent)
-            }
-            changes.append((url, old, new, permissions.intValue & 0o777))
+        for path in legacyEngineHashes.keys.sorted() {
+            try prepare(path, in: engine, destination: engine.appendingPathComponent(path))
         }
-        // Validate every destination before changing any of them. A retry can
-        // safely resume if a previous run stopped between atomic replacements.
-        var written = 0
-        do {
-            for change in changes {
-                try change.new.write(to: change.url, options: .atomic)
-                written += 1
-                try fm.setAttributes([.posixPermissions: change.mode], ofItemAtPath: change.url.path)
-            }
-            try commit()
-        } catch {
-            for change in changes.prefix(written).reversed() {
-                try? change.old.write(to: change.url, options: .atomic)
-                try? fm.setAttributes([.posixPermissions: change.mode], ofItemAtPath: change.url.path)
-            }
-            throw error
-        }
+        // Keep an unprovisioned Bottle untouched. Existing copies must match
+        // the new native driver before the release is recorded as installed.
+        try prepare(dll, in: bottle, destination: systemDLL, optional: true)
+        try installEngineFiles(files, commit: commit)
     }
 
     /// Downloads the verified prebuilt custom DJMAX Wine + DXMT + MacCoreASIO engine archive
@@ -359,7 +391,7 @@ public struct EngineManager {
         let fm = FileManager.default
         if upgradingBottle != nil {
             guard release == .pinned() else {
-                throw EngineManagerError.unsupportedASIOUpgrade(release.tag)
+                throw EngineManagerError.unsupportedEngineUpgrade(release.tag)
             }
             try requireIdleLegacyEngine()
         } else {
@@ -512,14 +544,8 @@ public struct EngineManager {
             try manifestData.write(to: enginesDir.appendingPathComponent("manifest.json"), options: .atomic)
         }
         let ver: String
-        if let upgradingBottle {
-            ver = try validatedWineVersion(in: targetDir)
-            try requireIdleLegacyEngine()
-            try updateLegacyASIO(engine: targetDir, bottle: upgradingBottle, verifiedEngine: extractedRoot,
-                                 commit: commitManifest)
-            logs.append("[MacCoreASIO] 기존 엔진과 Bottle의 드라이버 업데이트 완료")
-        } else {
-            // Prepare the new copy while the current engine is still intact.
+        // Prepare both upgrades and fresh installs before copying any files.
+        do {
             let xattrProc = Process()
             xattrProc.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
             xattrProc.arguments = ["-dr", "com.apple.quarantine", extractedRoot.path]
@@ -531,6 +557,15 @@ public struct EngineManager {
                 throw EngineManagerError.commandFailed(xattrProc.terminationStatus, "엔진 실행 권한 설정 실패")
             }
             ver = try validatedWineVersion(in: extractedRoot)
+        }
+        if let upgradingBottle {
+            try requireIdleLegacyEngine()
+            try updateLegacyEngine(engine: targetDir, bottle: upgradingBottle, verifiedEngine: extractedRoot) {
+                _ = try validatedWineVersion(in: targetDir)
+                try commitManifest()
+            }
+            logs.append("[엔진] Wine 서버와 화면·오디오 드라이버를 업데이트했습니다.")
+        } else {
             try requireIdleEngine()
             try installExtractedEngine(extractedRoot, into: targetDir, commit: commitManifest)
         }

@@ -17,7 +17,7 @@ for arg in "${@:2}"; do
   esac
 done
 # Launcher-only releases use the pinned v0.2.7 engine.
-if { [ "$VERSION" = "v0.2.8" ] || [ "$VERSION" = "v0.2.9" ] || [ "$VERSION" = "v0.2.10" ] || [ "$VERSION" = "v0.2.11" ]; } && [ "$ENGINE_ONLY" != 1 ]; then
+if { [ "$VERSION" = "v0.2.8" ] || [ "$VERSION" = "v0.2.9" ] || [ "$VERSION" = "v0.2.10" ]; } && [ "$ENGINE_ONLY" != 1 ]; then
   DMG_ONLY=1
 fi
 if [ "$ENGINE_ONLY" = 1 ] && [ "$DMG_ONLY" = 1 ]; then
@@ -64,6 +64,14 @@ if [ "$ENGINE_ONLY" != 1 ]; then
   fi
 
   codesign --verify --deep --strict "$DMG_STAGE/DJMAX Launcher.app"
+  python3 - "$DMG_STAGE/DJMAX Launcher.app" <<'CHECK_PATHS'
+from pathlib import Path
+import os, sys
+home = os.fsencode(Path.home())
+for file in Path(sys.argv[1]).rglob("*"):
+    if file.is_file() and home in file.read_bytes():
+        sys.exit(f"ERROR: Build home directory found in {file.name}")
+CHECK_PATHS
   APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$DMG_STAGE/DJMAX Launcher.app/Contents/Info.plist")"
   if [ "$VERSION" != "v$APP_VERSION" ]; then
     echo "ERROR: Release tag $VERSION does not match app version $APP_VERSION" >&2
@@ -148,20 +156,27 @@ PY
 
 xattr -cr "$ENGINE_STAGE" 2>/dev/null || true
 
+# Sign the new Wine server on the distribution copy only.
+if ! codesign --verify --strict "$ENGINE_STAGE/bin/wineserver" >/dev/null 2>&1; then
+  codesign --force --sign - "$ENGINE_STAGE/bin/wineserver"
+fi
+codesign --verify --strict "$ENGINE_STAGE/bin/wineserver"
+
 # Bundle license notices inside the distributed engine archive for LGPL-2.1 / MIT compliance
 mkdir -p "$ENGINE_STAGE/LICENSES"
 cp -f "$ROOT_DIR/LICENSE" "$ENGINE_STAGE/LICENSES/LICENSE-MIT.txt"
 cp -f "$ROOT_DIR/LICENSE-LGPL-2.1" "$ENGINE_STAGE/LICENSES/LICENSE-LGPL-2.1.txt"
+cp -f "$ROOT_DIR/driver/maccoreasio/COPYING.LIB" "$ENGINE_STAGE/LICENSES/COPYING.LIB"
 cat > "$ENGINE_STAGE/LICENSES/THIRD-PARTY-LICENSES.txt" <<'TXT'
 DJMAX Mac Launcher Custom Engine — Open-Source License Notices
 
 1. Wine / CrossOver 26.3.0 Open-Source Base + DJMAX Custom Patches
-   License: LGPL-2.1-or-later (see LICENSE-LGPL-2.1.txt)
+   License: LGPL-2.1-or-later (see COPYING.LIB)
    Upstream source: https://media.codeweavers.com/pub/crossover/source/crossover-sources-26.3.0.tar.gz
    Patches: https://github.com/hangyodong123/djmax-respect-v-on-macos/tree/main/scripts/patches
 
 2. MacCoreASIO (maccoreasio.dll + maccoreasio.so)
-   License: LGPL-2.1-or-later (see LICENSE-LGPL-2.1.txt)
+   License: LGPL-2.1-or-later (see COPYING.LIB)
    Source: https://github.com/hangyodong123/djmax-respect-v-on-macos/tree/main/driver/maccoreasio
 
 3. DXMT (v0.81 — d3d11.dll, dxgi.dll, winemetal.dll, winemetal.so)

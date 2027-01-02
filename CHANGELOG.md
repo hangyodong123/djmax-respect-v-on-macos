@@ -1,5 +1,37 @@
 # 변경 이력 · Release notes
 
+## [v0.2.11](https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/tag/v0.2.11) · Build 22
+
+### 한국어
+
+- **설치 및 업데이트** — DJMAX와 Steam, 런처를 종료한 뒤 `DJMAX-Launcher-v0.2.11.dmg`에서 앱을 응용 프로그램 폴더로 옮기세요. 전용 엔진 v0.2.0 또는 v0.2.7 사용자는 런처에서 **엔진 업데이트**를 한 번 눌러 주세요. 새로 설치할 때는 **원클릭 엔진 설치**를 사용하세요. 엔진 압축 파일을 직접 풀 필요는 없습니다.
+- **게임 중 메뉴 막대 자동 숨기기** — 고급 설정의 사용자 편의 옵션에서 켤 수 있습니다. 메뉴 막대 갱신에 따른 끊김을 줄이기 위해 게임이 활성화된 동안 메뉴 막대와 Dock을 함께 숨깁니다. 기본값은 꺼짐이며 다른 앱으로 전환하면 표시 방식이 복원됩니다.
+- **게임 전용 엔진** — 변경되지 않은 레지스트리 구간을 재사용하고 저지연 절전 방지 요청을 게임에 한정합니다. 오디오 드라이버 초기화, 장치 전환과 종료 처리를 보완했습니다.
+- **설정 및 영점 보호** — 오디오 원복을 재시도할 수 있고 게임 중 런처 종료 시 확인합니다. 영점 조절을 취소한 후의 입력을 분리하고 저장한 판정값과 측정 이력을 보호합니다.
+- **업데이트 안전성** — 기존 게임과 영점 설정은 유지합니다. 설치 파일이 지원 대상과 다르면 교체를 중단하고, 교체 중 오류가 발생하면 이전 파일로 되돌립니다. 공개판은 ad hoc 서명이며 Apple 공증을 받지 않았습니다.
+
+### English
+
+- **Install or update** — Exit DJMAX, Steam and the launcher. Open `DJMAX-Launcher-v0.2.11.dmg` and drag the app to Applications. For custom engines v0.2.0 or v0.2.7, click **엔진 업데이트** (Update Engine) once. New users can use **원클릭 엔진 설치** (One-Click Engine Install). The launcher handles the engine archive.
+- **Optional menu bar auto-hide** — Enable this in Advanced Settings under 사용자 편의 옵션 to reduce interruptions from menu bar updates. It hides the menu bar and Dock while DJMAX is active. Switching away restores the foreground app’s presentation.
+- **Custom engine** — Reuse unchanged registry sections, limit the low-latency power assertion to the game and improve audio driver startup, device switching and shutdown.
+- **Recovery and calibration** — Retry failed audio restoration, confirm quitting during gameplay, isolate cancelled input sessions and preserve saved timing history.
+- **Updates** preserve installed games and calibration profiles, stop on unfamiliar files and roll back failed replacements. The public app is ad hoc signed and has no Apple notarization.
+
+## v0.2.11 · Build 21 · Local build
+
+### 한국어
+
+- 전용 엔진에서 저지연 절전 방지 요청을 DJMAX 게임 프로세스로 한정했습니다. 런처는 게임의 우선순위만 높이고 공유 `wineserver`의 기존 우선순위를 유지합니다.
+- 새 ASIO와 WASAPI 드라이버는 장치의 샘플레이트와 버퍼를 직접 변경하지 않습니다. 런처가 원래 값을 기록한 후 변경을 확인하고, 종료 때 복구에 실패하면 재시도와 백업을 지원합니다. ASIO 장치 전환과 종료가 겹칠 때의 처리도 수정했습니다.
+- 최소화하거나 다른 데스크탑에 둔 Steam 창을 보호하고, 게임 도중 런처를 종료할 때 확인합니다. 영점 조절을 취소한 뒤 늦게 도착하는 입력과 DXMT 파일 교체 실패도 처리합니다.
+
+### English
+
+- Limit the custom engine’s low-latency power assertion to the game. Boost DJMAX while leaving the shared `wineserver` priority unchanged.
+- Record and verify hardware changes in the launcher. Updated ASIO and WASAPI drivers leave hardware settings to the launcher. Synchronize ASIO device changes with teardown and offer recovery retries and backups.
+- Protect minimized Steam windows and windows on other desktops. Confirm quitting during gameplay, ignore late calibration input and roll back failed DXMT file updates.
+
 ## v0.2.11 · Build 20 · Local build
 
 - 사용자 편의 옵션에 **게임 중 메뉴 막대 자동 숨기기**를 추가했습니다. 지원하는 전용 엔진에서 DJMAX가 활성화된 동안 메뉴 막대와 Dock을 함께 자동으로 숨깁니다. 다른 앱으로 전환하거나 게임을 종료하면 원래 표시 방식이 적용됩니다. 기본값은 꺼짐이며 결제용 세션은 제외됩니다.

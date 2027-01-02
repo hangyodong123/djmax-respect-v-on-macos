@@ -1,45 +1,42 @@
 --- a/dlls/winemac.drv/macdrv_cocoa.h
 +++ b/dlls/winemac.drv/macdrv_cocoa.h
-@@ -131,6 +131,7 @@
- extern bool macdrv_err_on;
+@@ -132,6 +132,7 @@
  extern int topmost_float_inactive;
  extern bool capture_displays_for_fullscreen;
+ extern bool djmax_is_game;
 +extern bool djmax_auto_hide_menu_bar;
  /* CrossOver Hack 10912: Mac Edit menu */
  extern int mac_edit_menu;
  extern bool left_option_is_alt;
 --- a/dlls/winemac.drv/macdrv_main.c
 +++ b/dlls/winemac.drv/macdrv_main.c
-@@ -44,6 +44,7 @@
-
+@@ -45,6 +45,7 @@
  int topmost_float_inactive = TOPMOST_FLOAT_INACTIVE_NONFULLSCREEN;
  bool capture_displays_for_fullscreen = false;
+ bool djmax_is_game = false;
 +bool djmax_auto_hide_menu_bar = false;
  BOOL allow_vsync = TRUE;
  BOOL allow_set_gamma = TRUE;
  /* CrossOver Hack 10912: Mac Edit menu */
-@@ -283,6 +284,8 @@
-  */
+@@ -285,6 +286,7 @@
  static void setup_options(void)
  {
-+    static const WCHAR djmax_exe[] = {'D','J','M','A','X',' ','R','E','S','P','E','C','T',' ','V','.','e','x','e',0};
+     static const WCHAR djmax_exe[] = {'D','J','M','A','X',' ','R','E','S','P','E','C','T',' ','V','.','e','x','e',0};
 +    const char *auto_hide = getenv("DJMAX_AUTO_HIDE_MENU_BAR");
      static const WCHAR macdriverW[] = {'\\','M','a','c',' ','D','r','i','v','e','r',0};
      WCHAR buffer[MAX_PATH + 16], *p, *appname;
      HKEY hkey, appkey = 0;
-@@ -297,6 +300,9 @@
-     if ((p = wcsrchr(appname, '/'))) appname = p + 1;
-     if ((p = wcsrchr(appname, '\\'))) appname = p + 1;
-     len = lstrlenW(appname);
-+
-+    /* Steam passes its environment to every child. Match the PE image, never argv. */
-+    djmax_auto_hide_menu_bar = auto_hide && !strcmp(auto_hide, "1") && !wcsicmp(appname, djmax_exe);
+@@ -302,6 +304,7 @@
+
+     /* Steam passes its environment to every child. Match the PE image, never argv. */
+     djmax_is_game = !wcsicmp(appname, djmax_exe);
++    djmax_auto_hide_menu_bar = djmax_is_game && auto_hide && !strcmp(auto_hide, "1");
 
      if (len && len < MAX_PATH)
      {
 --- a/dlls/winemac.drv/cocoa_app.m
 +++ b/dlls/winemac.drv/cocoa_app.m
-@@ -2519,6 +2519,20 @@
+@@ -2512,6 +2512,20 @@
          NSNumber* displayID;
          NSDictionary* modesToRealize = [latentDisplayModes autorelease];
 

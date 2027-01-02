@@ -64,17 +64,86 @@ public struct SystemRestoreJournal: Codable, Sendable {
 public struct WatchdogGuard {
     private static let journalLock = NSLock()
 
+    // GUI session work is ordered, including queued device notifications and
+    // recovery on quit. Keep Carbon TIS calls on the main thread.
+    private static let worker = DispatchQueue(label: "DJMAX.session", qos: .userInitiated)
+    package static func queued<T: Sendable>(_ body: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            worker.async { continuation.resume(returning: body()) }
+        }
+    }
+
+    // Async CLI entry points can already be on the main queue even when
+    // Foundation does not report the current thread as the main thread.
+    private final class MainQueueMarker: @unchecked Sendable {
+        let key = DispatchSpecificKey<Bool>()
+        init() { DispatchQueue.main.setSpecific(key: key, value: true) }
+    }
+    private static let mainQueueMarker = MainQueueMarker()
+
+    private static func input<T>(_ operation: () throws -> T) rethrows -> T {
+        if Thread.isMainThread || DispatchQueue.getSpecific(key: mainQueueMarker.key) == true {
+            return try operation()
+        }
+        return try DispatchQueue.main.sync(execute: operation)
+    }
+
+    package struct Pending: Sendable {
+        package let data: Data
+        package let detail: String
+        package let keepAudio: Bool
+    }
+
+    package static func pending(at url: URL = LauncherPaths.restoreJournalURL) -> Pending? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let j = try? JSONDecoder().decode(SystemRestoreJournal.self, from: data) else {
+            return Pending(data: data, detail: "읽을 수 없는 복구 기록 전체", keepAudio: false)
+        }
+        var names: [String] = []
+        if j.previousInputSourceID != nil { names.append("입력기") }
+        if j.enabledFocusShortcut == true { names.append("방해금지") }
+        if j.modifiedPressAndHold == true { names.append("키 반복") }
+        let audio = j.audioDevices?.isEmpty == false || j.previousBufferFrames != nil || j.previousSampleRateHz != nil
+        let keep = audio && !names.isEmpty
+        if audio && !keep { names.append("오디오") }
+        return Pending(data: data, detail: names.isEmpty ? "남은 복구 기록" : names.joined(separator: ", "), keepAudio: keep)
+    }
+
+    /// Call under the session lease, after the user has reviewed the pending
+    /// entries. Stale confirmations never modify a newer recovery record.
+    @discardableResult
+    package static func archivePending(_ item: Pending, at url: URL = LauncherPaths.restoreJournalURL) throws -> URL {
+        journalLock.lock()
+        defer { journalLock.unlock() }
+        guard try Data(contentsOf: url) == item.data else { throw CocoaError(.fileWriteFileExists) }
+        let backup = url.deletingLastPathComponent().appendingPathComponent("restore-backup-\(UUID().uuidString).json")
+        try item.data.write(to: backup, options: .withoutOverwriting)
+        if item.keepAudio {
+            var j = try JSONDecoder().decode(SystemRestoreJournal.self, from: item.data)
+            j.previousInputSourceID = nil
+            j.previousPressAndHold = nil
+            j.hadExplicitPressAndHoldValue = false
+            j.modifiedPressAndHold = false
+            j.enabledFocusShortcut = nil
+            try saveJournal(j, to: url)
+        } else {
+            try FileManager.default.removeItem(at: url)
+        }
+        return backup
+    }
+
     public static func applySessionOptimizations(config: LauncherConfig, journalURL: URL = LauncherPaths.restoreJournalURL) -> [String] {
         beginSession(config: config, journalURL: journalURL).logs
     }
 
-    package struct SessionResult {
+    package struct SessionResult: Sendable {
         package var logs: [String]
         package var active: Bool
         package var canRelockInput: Bool = false
+        package var recordedOutput: UInt32?
     }
 
-    package struct Recovery {
+    package struct Recovery: Sendable {
         package enum State { case clean, restored, pending, unreadable }
         package var state: State
         package var logs: [String]
@@ -99,7 +168,7 @@ public struct WatchdogGuard {
             : nil
         let preBufferFrames: UInt32? = activeAudioDeviceID.flatMap { try? AudioOptimizer.ioBufferFrameSize(for: $0) }
         let prePressAndHold: Bool? = config.lockASCIIInputSource ? InputOptimizer.currentPressAndHoldEnabled() : nil
-        let preInputSourceID: String? = config.lockASCIIInputSource ? InputOptimizer.currentInputSourceID() : nil
+        let preInputSourceID: String? = config.lockASCIIInputSource ? input { InputOptimizer.currentInputSourceID() } : nil
         let shortcuts = config.autoFocusModeWithShortcuts ? InputOptimizer.focusShortcutAvailability() : (hasOn: false, hasOff: false)
         let willAttemptFocus = InputOptimizer.canRunFocus(enable: true, availability: shortcuts)
         if config.autoFocusModeWithShortcuts && !willAttemptFocus {
@@ -138,37 +207,41 @@ public struct WatchdogGuard {
         journal.previousAudioDeviceID = activeAudioDeviceID
         var deviceEntry = activeAudioDeviceID.map { AudioDeviceRestoreEntry(deviceID: $0, deviceUID: activeAudioDeviceUID) }
 
+        // Preserve the originals even when HAL accepts the request but
+        // readback times out, since the device may still finish the change.
+        var rateReady = true
         if let preSampleRateHz, let preBufferFrames {
+            journal.previousSampleRateHz = preSampleRateHz
+            deviceEntry?.previousSampleRateHz = preSampleRateHz
+            journal.previousBufferFrames = preBufferFrames
+            deviceEntry?.previousBufferFrames = preBufferFrames
+            modifiedAnything = true
             do {
                 let prevHz = try AudioOptimizer.setNominalSampleRate(48_000.0, deviceID: activeAudioDeviceID)
-                // A rate change can itself reset the buffer, even when our buffer setter fails.
-                journal.previousSampleRateHz = preSampleRateHz
-                deviceEntry?.previousSampleRateHz = preSampleRateHz
-                journal.previousBufferFrames = preBufferFrames
-                deviceEntry?.previousBufferFrames = preBufferFrames
-                modifiedAnything = true
                 if abs(prevHz - 48_000.0) < 1.0 {
                     logs.append("[Audio] CoreAudio 출력 샘플레이트 이미 48,000 Hz 일치 (리샘플링 0ms)")
                 } else {
                     logs.append("[Audio] CoreAudio 샘플레이트 \(Int(prevHz)) Hz -> 48,000 Hz 잠금 완료 (종료 시 자동 복원)")
                 }
             } catch {
+                rateReady = false
                 logs.append("[Audio] 샘플레이트 48kHz 전환 건너뜀: \(error.localizedDescription)")
             }
         }
 
-        if let preBufferFrames {
+        if let preBufferFrames, let activeAudioDeviceID, rateReady {
+            journal.previousBufferFrames = preBufferFrames
+            deviceEntry?.previousBufferFrames = preBufferFrames
+            modifiedAnything = true
             do {
                 let targetFrames = config.latencyPreset.audioPeriodFrames
                 _ = try AudioOptimizer.setIOBufferFrameSize(targetFrames, deviceID: activeAudioDeviceID)
-                journal.previousBufferFrames = preBufferFrames
-                deviceEntry?.previousBufferFrames = preBufferFrames
-                modifiedAnything = true
-                logs.append("[ASIO/CoreAudio] 하드웨어 오디오 버퍼 크기 \(preBufferFrames) -> \(targetFrames) Samples 설정 완료")
+                let actual = try AudioOptimizer.ioBufferFrameSize(for: activeAudioDeviceID)
+                logs.append("[ASIO/CoreAudio] 하드웨어 버퍼 \(preBufferFrames) → \(actual) Samples (요청 \(targetFrames))")
             } catch {
                 logs.append("[ASIO/CoreAudio] 오디오 버퍼 크기 설정 건너뜀: \(error.localizedDescription)")
             }
-        } else {
+        } else if preBufferFrames == nil {
             logs.append("[Audio] 원본 버퍼를 확인할 수 없어 오디오 설정을 유지합니다.")
         }
 
@@ -188,7 +261,7 @@ public struct WatchdogGuard {
             if let preInputSourceID {
                 journal.previousInputSourceID = preInputSourceID
                 do {
-                    let prevSource = try InputOptimizer.lockToASCIIInputSource()
+                    let prevSource = try input { try InputOptimizer.lockToASCIIInputSource() }
                     logs.append("[Input] 키보드 입력기 영문(ABC) 고정 완료 (이전: \(prevSource ?? "unknown"))")
                 } catch {
                     logs.append("[Input] 영문 입력기 전환 경고: \(error.localizedDescription)")
@@ -214,7 +287,8 @@ public struct WatchdogGuard {
         } else if willModifySomething {
             try? FileManager.default.removeItem(at: journalURL)
         }
-        return SessionResult(logs: logs, active: modifiedAnything, canRelockInput: journal.previousInputSourceID != nil)
+        return SessionResult(logs: logs, active: modifiedAnything, canRelockInput: journal.previousInputSourceID != nil,
+                             recordedOutput: rateReady && preBufferFrames != nil ? activeAudioDeviceID : nil)
     }
 
     /// Records the pre-modification sample rate & buffer of an audio device hot-plugged mid-session
@@ -268,12 +342,15 @@ public struct WatchdogGuard {
             catch { return ["[Watchdog 오류] 핫플러그 장치 복구 저널 저장 실패로 오디오 변경 중단: \(error.localizedDescription)"] }
         }
         var logs: [String] = []
-        if config.lockSampleRate48k, entry.previousSampleRateHz != nil,
-           let prevHz = try? AudioOptimizer.setNominalSampleRate(48_000, deviceID: deviceID),
-           abs(prevHz - 48_000) >= 1 {
-            logs.append("[Audio 핫플러그] 샘플레이트 \(Int(prevHz)) Hz -> 48,000 Hz (원복 기준 유지)")
+        do {
+            if config.lockSampleRate48k, entry.previousSampleRateHz != nil {
+                let prior = try AudioOptimizer.setNominalSampleRate(48_000, deviceID: deviceID)
+                if abs(prior - 48_000) >= 1 { logs.append("[Audio 핫플러그] 48,000 Hz 전환 확인") }
+            }
+            try AudioOptimizer.setIOBufferFrameSize(config.latencyPreset.audioPeriodFrames, deviceID: deviceID)
+        } catch {
+            logs.append("[Audio 핫플러그] 오디오 변경 확인 실패. 원복 기록을 유지합니다.")
         }
-        _ = try? AudioOptimizer.setIOBufferFrameSize(config.latencyPreset.audioPeriodFrames, deviceID: deviceID)
         return logs
     }
 
@@ -335,8 +412,8 @@ public struct WatchdogGuard {
                         logs.append("[Watchdog 경고] CoreAudio 장치(\(targetDeviceID)) 샘플레이트 원상복구 실패 (\(Int(prevHz)) Hz)")
                     }
                 }
-                if let prevFrames = entry.previousBufferFrames {
-                    if (try? AudioOptimizer.setIOBufferFrameSize(prevFrames, deviceID: targetDeviceID)) != nil {
+                if failedHz == nil, let prevFrames = entry.previousBufferFrames {
+                    if AudioOptimizer.restoreIOBuffer(prevFrames, deviceID: targetDeviceID) {
                         logs.append("[Watchdog] CoreAudio 장치(\(targetDeviceID)) 버퍼 크기 원상복구 완료 (\(prevFrames) Samples)")
                     } else {
                         failedFrames = prevFrames
@@ -375,8 +452,8 @@ public struct WatchdogGuard {
                         logs.append("[Watchdog 경고] CoreAudio 샘플레이트 원상복구 실패 (\(Int(prevHz)) Hz)")
                     }
                 }
-                if let prevFrames = journal.previousBufferFrames {
-                    if (try? AudioOptimizer.setIOBufferFrameSize(prevFrames, deviceID: journal.previousAudioDeviceID)) != nil {
+                if remainingLegacySampleRateHz == nil, let prevFrames = journal.previousBufferFrames {
+                    if AudioOptimizer.restoreIOBuffer(prevFrames, deviceID: journal.previousAudioDeviceID) {
                         logs.append("[Watchdog] CoreAudio 버퍼 크기 원상복구 완료 (\(prevFrames) Samples)")
                     } else {
                         remainingLegacyBufferFrames = prevFrames
@@ -399,7 +476,7 @@ public struct WatchdogGuard {
 
         if let prevSource = journal.previousInputSourceID {
             do {
-                let restored = try InputOptimizer.selectInputSource(byID: prevSource)
+                let restored = try input { try InputOptimizer.selectInputSource(byID: prevSource) }
                 if restored {
                     logs.append("[Watchdog] 키보드 입력 소스 원상복구 완료 (\(prevSource))")
                 } else {

@@ -4,6 +4,7 @@ import DJMAXCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var startupRecovery: Task<Void, Never>?
     private let ownership = Result { try LauncherLease(.launcher) }
     // Keep the owner alive if the window is closed and reopened during a game.
     lazy var model: LauncherViewModel? = {
@@ -29,27 +30,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        recoverIfIdle()
-    }
-
-    private func recoverIfIdle() {
-        guard case .success = ownership, let lease = try? LauncherLease.beginSession() else { return }
-        withExtendedLifetime(lease) { restoreSession() }
-    }
-
-    private func restoreSession() {
-        model?.restoreSystemSettings()
-        BottleManager.restoreSteamWebHelperPriority()
-        BottleManager.cleanupOrphanedWineDevices()
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        guard case .success = ownership else { return }
-        if model?.ownsSession == true {
-            restoreSession()
-        } else {
-            recoverIfIdle()
+        guard let model, let lease = try? LauncherLease.beginSession() else { return }
+        model.isBusy = true
+        startupRecovery = Task {
+            defer {
+                withExtendedLifetime(lease) {}
+                model.isBusy = false
+                startupRecovery = nil
+            }
+            await model.restoreSystemSettings()
+            BottleManager.restoreSteamWebHelperPriority()
+            BottleManager.cleanupOrphanedWineDevices()
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let startupRecovery {
+            Task {
+                await startupRecovery.value
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        }
+        guard case .success = ownership, let model, model.ownsSession else { return .terminateNow }
+        if model.isGameRunning {
+            let alert = NSAlert()
+            alert.messageText = "런처를 종료할까요?"
+            alert.informativeText = "게임과 Steam은 계속 실행됩니다. 오디오와 입력기 설정이 원래대로 돌아가고 게임 관리가 중단됩니다."
+            alert.addButton(withTitle: "계속 실행")
+            alert.addButton(withTitle: "런처 종료")
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        }
+        Task {
+            await model.endForQuit()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

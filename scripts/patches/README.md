@@ -7,7 +7,7 @@
 ## 적용 패치 목록
 
 1. **`01-winecoreaudio-lowlatency-period.patch` (`dlls/winecoreaudio.drv/coreaudio.c`)**
-   - 순정 Wine/CrossOver의 고정 `def_period = 10ms` / `min_period = 5ms` 하한을 환경변수 `DJMAX_AUDIO_PERIOD_FRAMES`(32 / 64 / 128 frames @ 48kHz = 0.67ms ~ 2.67ms)로 낮추고, CoreAudio HAL 버퍼 크기(`kAudioDevicePropertyBufferFrameSize`)를 직접 요청합니다.
+   - WASAPI의 최소 주기(5ms)를 환경변수 `DJMAX_AUDIO_PERIOD_FRAMES`(32 / 64 / 128 frames @ 48kHz = 0.67ms ~ 2.67ms)로 낮춥니다. 상위 계층인 `mmdevapi/client.c`의 `get_periods`는 기본 주기를 최소 10ms로 유지합니다. 하드웨어 버퍼와 샘플레이트는 런처에서 원래 설정을 기록한 뒤 조정하고 실제 적용 여부를 확인합니다.
 
 2. **`02-kernelbase-steam-inproc-gpu.patch` (`dlls/kernelbase/process.c`)**
    - DXMT는 별도 GPU 프로세스의 cross-process DXGI 스왑체인을 지원하지 않아 Steam 로그인 창이 검은 화면으로 출력됩니다.
@@ -20,7 +20,7 @@
 4. **`04-winemac-raw-key-fastpath.patch` (`dlls/winemac.drv/cocoa_app.m`, `cocoa_event.m`)**
    - `DJMAX_RAW_KEY_FASTPATH=1` 활성화 시 일반 키 입력(`KeyDown` / `KeyUp`)과 좌·우 Shift 사이드 트랙(`FlagsChanged`)을 `-[NSApplication sendEvent:]` 메뉴·리스폰더 탐색 없이 `WineWindow`로 직결합니다. (`Cmd` 단축키와 한글 IME 입력 시에는 기존 경로 유지)
    - 매 키 입력마다 Wine 입력 스레드를 Cocoa 메인 스레드에 동기 블로킹시키던 `macdrv_using_input_method()`의 `OnMainThread` + `TISCreateInputSourceList` 호출을 입력기 변경 알림 기반 원자 캐시로 대체하고, `WineEventQueue`의 매 키 입력 `NSIndexSet` 객체 할당을 제거합니다.
-   - Wine 게임 프로세스 내부에서 `NSActivityUserInitiated | NSActivityLatencyCritical`을 직접 활성화해 macOS App Nap과 타이머 병합(Timer Coalescing)을 해제합니다.
+   - RAW 키 경로를 켜면 PE 실행 파일 이름이 `DJMAX RESPECT V.exe`인 경우에만 `NSActivityUserInitiated | NSActivityLatencyCritical`을 요청합니다. Steam과 오버레이가 게임 이름을 인수로 받아도 요청하지 않습니다. 06 패치도 이 판별 결과를 사용합니다.
 
 5. **`05-wineserver-registry-cache.patch` (`server/registry.c`)**
    - Wine 서버 시작 시 기존 `system.reg`를 한 번 변환해 메모리에 보관합니다. 이후 변경된 키와 상위 경로는 원래 방식으로 다시 변환합니다. 이름을 바꾸면 하위 경로도 다시 변환합니다. 한 세션에서 변경되는 키가 많을수록 재사용 범위가 줄어듭니다.
@@ -33,6 +33,16 @@
    - 게임 활성화 시 AppKit의 `AutoHideMenuBar`와 `AutoHideDock`을 함께 사용합니다. 기존 전체 화면이나 메뉴 막대 숨김 정책을 덮어쓰지 않습니다. 포커스 전환과 종료 시 복원은 AppKit이 처리하며 전역 설정 변경과 상시 폴링이 없습니다.
    - 기존 공개 v0.2.7 드라이버에는 이 기능이 없습니다. 런처는 엔진 점검 시 설치된 `winemac.so`의 지원 여부를 확인합니다. 변경한 옵션을 적용하려면 새 Steam 세션이 필요합니다.
    - 검증할 때는 시스템 메뉴 막대가 보이는 창모드에서 옵션을 끈 경우와 켠 경우를 비교합니다. 게임에서 다른 앱으로 전환, 게임 복귀, 종료 순서로 자동 숨김이 게임에만 적용되는지 확인합니다. Steam 결제용 실행과 게임 이름을 인수로 받는 별도 프로그램도 확인합니다.
+
+## 오디오 드라이버 회귀 테스트
+
+프로젝트 루트에서 실행합니다. 실제 오디오 장치는 열지 않습니다. 가상의 CoreAudio 장치를 통해 초기화 실패, 중복 열기, 연속 렌더링, 종료와 장치 변경 알림이 겹치는 상황을 검증합니다.
+
+```bash
+clang -O2 -fsanitize=undefined -fno-sanitize-recover=all Tests/Audio/driver-lifecycle.c \
+  -framework AudioToolbox -framework CoreAudio -o /tmp/djmax-asio-test
+/tmp/djmax-asio-test
+```
 
 ## 레지스트리 저장 회귀 테스트
 

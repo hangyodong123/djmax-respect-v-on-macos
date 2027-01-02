@@ -56,7 +56,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundleShortVersionString</key>
     <string>0.2.11</string>
     <key>CFBundleVersion</key>
-    <string>20</string>
+    <string>22</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -66,6 +66,12 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+# Remove the linker's debug map from public executables before signing.
+# It contains the build machine's absolute Swift source and object paths.
+if [ "${DJMAX_CODESIGN_ADHOC:-0}" = "1" ]; then
+    /usr/bin/strip -S "$APP_DIR/Contents/MacOS/DJMAXLauncher" "$APP_DIR/Contents/Resources/djmax-cli"
+fi
 
 # Sign with persistent local Code Signing certificate if present (preserves macOS TCC permissions across rebuilds),
 # or fall back to ad-hoc signing (`-`) for public releases and machines without a local cert.

@@ -125,8 +125,37 @@ public struct AudioOptimizer {
         )
     }
 
+    // HAL accepts writes before the device has finished switching. Wait off
+    // the UI and rendering threads, with bounded readback if notifications fail.
+    static func settled(check: () -> Bool, wait: () -> Void, attempts: Int = 35) -> Bool {
+        var previous = false
+        for _ in 0..<attempts {
+            let current = check()
+            if current && previous { return true }
+            previous = current
+            wait()
+        }
+        return false
+    }
+
+    private static func confirm(_ device: AudioDeviceID, address: AudioObjectPropertyAddress,
+                                apply: () throws -> Void, check: () -> Bool) throws {
+        var watched = address
+        let signal = DispatchSemaphore(value: 0)
+        let block: AudioObjectPropertyListenerBlock = { _, _ in signal.signal() }
+        let queue = DispatchQueue.global(qos: .utility)
+        let watching = AudioObjectAddPropertyListenerBlock(device, &watched, queue, block) == noErr
+        defer {
+            if watching { AudioObjectRemovePropertyListenerBlock(device, &watched, queue, block) }
+        }
+        try apply()
+        guard settled(check: check, wait: { _ = signal.wait(timeout: .now() + .milliseconds(10)) }) else {
+            throw AudioOptimizerError.deviceUnavailable
+        }
+    }
+
     /// Switches the specified (or active default) macOS output device nominal sample rate to `targetHz`
-    /// and returns the previous sample rate plus the exact device ID so WatchdogGuard restores the right hardware.
+    /// and returns the previous sample rate for that device.
     @discardableResult
     public static func setNominalSampleRate(_ targetHz: Double, deviceID explicitDeviceID: AudioDeviceID? = nil) throws -> Double {
         let deviceID = try explicitDeviceID ?? defaultOutputDeviceID()
@@ -140,17 +169,22 @@ public struct AudioOptimizer {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var newRate: Float64 = targetHz
-        let status = AudioObjectSetPropertyData(
-            deviceID,
-            &address,
-            0,
-            nil,
-            UInt32(MemoryLayout<Float64>.size),
-            &newRate
-        )
-        if status != noErr {
-            throw AudioOptimizerError.coreAudioStatus(status, "샘플레이트 \(Int(targetHz))Hz 변경 실패")
+        try confirm(deviceID, address: address, apply: {
+            var newRate: Float64 = targetHz
+            let status = AudioObjectSetPropertyData(
+                deviceID,
+                &address,
+                0,
+                nil,
+                UInt32(MemoryLayout<Float64>.size),
+                &newRate
+            )
+            if status != noErr {
+                throw AudioOptimizerError.coreAudioStatus(status, "샘플레이트 \(Int(targetHz))Hz 변경 실패")
+            }
+        }) {
+            guard let current = try? nominalSampleRate(for: deviceID) else { return false }
+            return abs(current - targetHz) < 1
         }
         return previousHz
     }
@@ -172,19 +206,27 @@ public struct AudioOptimizer {
             mScope: kAudioDevicePropertyScopeOutput,
             mElement: kAudioObjectPropertyElementMain
         )
-        var target: UInt32 = clamped
-        let status = AudioObjectSetPropertyData(
-            deviceID,
-            &address,
-            0,
-            nil,
-            UInt32(MemoryLayout<UInt32>.size),
-            &target
-        )
-        if status != noErr {
-            throw AudioOptimizerError.coreAudioStatus(status, "오디오 버퍼 크기 \(clamped) frames 변경 실패")
-        }
+        try confirm(deviceID, address: address, apply: {
+            var target: UInt32 = clamped
+            let status = AudioObjectSetPropertyData(
+                deviceID,
+                &address,
+                0,
+                nil,
+                UInt32(MemoryLayout<UInt32>.size),
+                &target
+            )
+            if status != noErr {
+                throw AudioOptimizerError.coreAudioStatus(status, "오디오 버퍼 크기 \(clamped) frames 변경 실패")
+            }
+        }) { (try? ioBufferFrameSize(for: deviceID)) == clamped }
         return previousFrames
+    }
+
+    static func restoreIOBuffer(_ frames: UInt32, deviceID: AudioDeviceID?) -> Bool {
+        guard let device = try? deviceID ?? defaultOutputDeviceID(),
+              (try? setIOBufferFrameSize(frames, deviceID: device)) != nil else { return false }
+        return (try? ioBufferFrameSize(for: device)) == frames
     }
 
     // MARK: - CoreAudio Helpers

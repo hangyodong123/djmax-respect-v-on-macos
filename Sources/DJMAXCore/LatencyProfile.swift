@@ -342,7 +342,10 @@ public struct LauncherConfig: Codable, Sendable, Equatable {
             "DXMT_SHADER_CACHE": "1",
             // Custom patched winecoreaudio.drv / MacCoreASIO / winemac.drv / kernelbase / mfplat hooks
             "DJMAX_AUDIO_PERIOD_FRAMES": String(latencyPreset.audioPeriodFrames),
-            "DJMAX_AUDIO_LOCK_48K": lockSampleRate48k ? "1" : "0",
+            // Only Watchdog may write hardware rates. Older drivers also
+            // honor these flags on a hot swap.
+            "DJMAX_AUDIO_LOCK_48K": "0",
+            "DJMAX_LAUNCHER_HOTPLUG_WATCHDOG": "1",
             "DJMAX_RAW_KEY_FASTPATH": (rawKeyFastpath && engineTrack == .djmaxPatched) ? "1" : "0",
             // Steam can start DJMAX later. The Mac driver checks the PE image name
             // before applying presentation options to the game's NSApplication.

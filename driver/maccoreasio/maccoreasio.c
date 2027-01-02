@@ -308,8 +308,8 @@ static void pump_one_asio_block(
 
 static void release_internal_ref(IMacCoreASIO *self) {
     if (InterlockedDecrement(&self->internal_refs) == 0) {
-        WINE_UNIX_CALL(unix_asio_stop, NULL);
         if (self->buffers_created) {
+            WINE_UNIX_CALL(unix_asio_stop, NULL);
             WINE_UNIX_CALL(unix_asio_close, NULL);
             for (int ch = 0; ch < MACCOREASIO_MAX_CHANNELS; ch++) {
                 for (int b = 0; b < 2; b++) {
@@ -459,9 +459,11 @@ static void STDMETHODCALLTYPE asio_getErrorMessage(IMacCoreASIO *This, char *str
 }
 
 static ASIOError STDMETHODCALLTYPE asio_start(IMacCoreASIO *This) {
-    if (!This->buffers_created) return ASE_NotPresent;
-
     EnterCriticalSection(&This->state_cs);
+    if (!This->buffers_created) {
+        LeaveCriticalSection(&This->state_cs);
+        return ASE_NotPresent;
+    }
     if (This->pump_thread) {
         if (WaitForSingleObject(This->pump_thread, 0) == WAIT_OBJECT_0) {
             CloseHandle(This->pump_thread);
@@ -512,6 +514,10 @@ static ASIOError STDMETHODCALLTYPE asio_start(IMacCoreASIO *This) {
 
 static ASIOError STDMETHODCALLTYPE asio_stop(IMacCoreASIO *This) {
     EnterCriticalSection(&This->state_cs);
+    if (!This->buffers_created) {
+        LeaveCriticalSection(&This->state_cs);
+        return ASE_OK; /* Unopened or rejected second instance has no ownership. */
+    }
     InterlockedExchange(&This->running, 0);
     /* 1. Wake up any blocked unix_wait_cycle() and request HAL stop */
     WINE_UNIX_CALL(unix_asio_stop, NULL);
@@ -622,7 +628,7 @@ static ASIOError STDMETHODCALLTYPE asio_getSamplePosition(IMacCoreASIO *This, AS
     if (!have_published) {
         struct maccoreasio_pos_params pp;
         memset(&pp, 0, sizeof(pp));
-        WINE_UNIX_CALL(unix_asio_get_position, &pp);
+        if (This->buffers_created) WINE_UNIX_CALL(unix_asio_get_position, &pp);
         sample_pos = pp.out_sample_pos;
         ts_ns = pp.out_host_time_ns ? pp.out_host_time_ns : now_nanoseconds(This->qpc_freq);
     }

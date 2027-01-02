@@ -315,23 +315,24 @@ struct DJMAXCoreTests {
     @Test("PrebuiltEngineRelease resolves pinned GitHub Release URLs and parses SHA-256 checksums")
     func testPrebuiltEngineReleaseMetadata() {
         let rel = PrebuiltEngineRelease.pinned()
-        #expect(rel.tag == "v0.2.7")
+        #expect(rel.tag == "v0.2.11")
         #expect(PrebuiltEngineRelease.pinned(tag: "v0.2.0").pinnedSHA256 == nil)
-        #expect(rel.archiveURL.absoluteString == "https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/download/v0.2.7/djmax-mac-engine-v0.2.7.tar.xz")
-        #expect(rel.checksumURL.absoluteString == "https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/download/v0.2.7/djmax-mac-engine-v0.2.7.tar.xz.sha256")
+        #expect(rel.archiveURL.absoluteString == "https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/download/v0.2.11/djmax-mac-engine-v0.2.11.tar.xz")
+        #expect(rel.checksumURL.absoluteString == "https://github.com/hangyodong123/djmax-respect-v-on-macos/releases/download/v0.2.11/djmax-mac-engine-v0.2.11.tar.xz.sha256")
         #expect(rel.pinnedSHA256 == PrebuiltEngineRelease.defaultPinnedSHA256)
         #expect(rel.pinnedSHA256?.count == 64)
 
-        let validLine = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0  djmax-mac-engine-v0.2.7.tar.xz\n"
+        let validLine = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0  djmax-mac-engine-v0.2.11.tar.xz\n"
         #expect(PrebuiltEngineRelease.parseSHA256Checksum(from: validLine) == "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0")
         #expect(PrebuiltEngineRelease.parseSHA256Checksum(from: "not-a-hash file.tar.xz") == nil)
     }
 
-    @Test("Only the previous prebuilt engine is eligible for the ASIO update")
+    @Test("Only supported prebuilt engines can upgrade to v0.2.11")
     func testLegacyEngineUpdateEligibility() {
-        #expect(PrebuiltEngineRelease.supportsASIOUpdate(from: "v0.2.0"))
-        for tag: String? in [nil, "local", "v0.2.7", "v0.3.0"] {
-            #expect(!PrebuiltEngineRelease.supportsASIOUpdate(from: tag))
+        #expect(PrebuiltEngineRelease.supportsEngineUpdate(from: "v0.2.0"))
+        #expect(PrebuiltEngineRelease.supportsEngineUpdate(from: "v0.2.7"))
+        for tag: String? in [nil, "local", "v0.2.8", "v0.2.11", "v0.3.0"] {
+            #expect(!PrebuiltEngineRelease.supportsEngineUpdate(from: tag))
         }
     }
 
@@ -346,16 +347,25 @@ struct DJMAXCoreTests {
         let dll = "lib/wine/x86_64-windows/maccoreasio.dll"
         let system = bottle.appendingPathComponent("drive_c/windows/system32/maccoreasio.dll")
         for engine in [current, verified] {
-            for path in [dll, "lib/wine/x86_64-unix/maccoreasio.so"] {
+            for path in EngineManager.legacyEngineHashes.keys {
                 let url = engine.appendingPathComponent(path)
                 try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try Data(path.utf8).write(to: url)
             }
         }
         func update() throws {
-            try EngineManager.updateLegacyASIO(engine: current, bottle: bottle, verifiedEngine: verified)
+            try EngineManager.updateLegacyEngine(engine: current, bottle: bottle, verifiedEngine: verified)
         }
+        let license = current.appendingPathComponent("LICENSES/COPYING.LIB")
+        try fm.removeItem(at: license)
+        #expect(throws: Error.self) {
+            try EngineManager.updateLegacyEngine(engine: current, bottle: bottle, verifiedEngine: verified) {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+        #expect(!fm.fileExists(atPath: license.path))
         try update()
+        #expect(fm.fileExists(atPath: license.path))
         #expect(!fm.fileExists(atPath: bottle.path))
         try fm.createDirectory(at: system.deletingLastPathComponent(), withIntermediateDirectories: true)
         let custom = Data("custom build".utf8)

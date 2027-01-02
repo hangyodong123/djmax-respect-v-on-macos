@@ -224,21 +224,25 @@ struct DJMAXCLI {
     private static func runLaunch(steamOnly: Bool) async {
         let cfg = configuration().resolvingInstalledEngine()
         var launchFailed = false
+        var recordedOutput: UInt32?
         var activity: NSObjectProtocol?
         if !steamOnly {
             if cfg.engineTrack == .stockBaseline || !cfg.rawKeyFastpath {
                 activity = InputOptimizer.beginLatencyCriticalActivity()
             }
-            let optLogs = WatchdogGuard.applySessionOptimizations(config: cfg)
-            optLogs.forEach { print($0) }
+            let session = WatchdogGuard.beginSession(config: cfg)
+            recordedOutput = session.recordedOutput
+            session.logs.forEach { print($0) }
         }
 
         do {
-            let proc = try BottleManager.launchDJMAX(config: cfg, launchSteamOnly: steamOnly)
+            let proc = try BottleManager.launchDJMAX(config: cfg, launchSteamOnly: steamOnly, recordedOutput: recordedOutput)
             print("[Launch] 실행됨 (PID \(proc.processIdentifier))...")
             if steamOnly {
-                while proc.isRunning || BottleManager.isProcessRunning(matching: "steam.exe") {
-                    if let directGamePID = BottleManager.matchingProcessIDs(matching: "DJMAX RESPECT V.exe").first {
+                while true {
+                    let pair = await BottleManager.steamProcesses()
+                    guard proc.isRunning || pair.steam != nil || pair.game != nil else { break }
+                    if let directGamePID = pair.game {
                         print("[Launch] Steam 내부 실행 감지 (PID \(directGamePID)) -> 저지연 부스터 적용")
                         WatchdogGuard.applySessionOptimizations(config: cfg).forEach { print($0) }
                         let boost = BottleManager.boostWineGameProcessPriorityDetailed()

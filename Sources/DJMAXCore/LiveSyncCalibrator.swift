@@ -1141,6 +1141,16 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private let visionQueue = DispatchQueue(label: "org.djmaxmac.sync.vision", qos: .utility)
 
     private var stream: SCStream?
+    // The thread owns its context until its own run loop has returned. A
+    // timed-out stop cannot free a refcon still in use by Core Graphics.
+    final class TapContext: @unchecked Sendable {
+        weak var owner: LiveSyncCalibrator?
+        let generation: UInt64
+        init(owner: LiveSyncCalibrator, generation: UInt64) {
+            self.owner = owner
+            self.generation = generation
+        }
+    }
     private var eventTap: CFMachPort?
     private var eventTapRunLoopSource: CFRunLoopSource?
     private var eventTapThread: Thread?
@@ -1153,6 +1163,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     private var targetPID: pid_t = 0
     private var isGameFocused = true
     private var isKeySessionActive = false
+    private var focusCenter: NotificationCenter?
     private var focusObserver: NSObjectProtocol?
     private var focusObserverGeneration: UInt64 = 0
     private var keyCodeToLane: [UInt16: Int] = [:]
@@ -1241,6 +1252,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
 
     deinit {
         telemetryTimer?.cancel()
+        if let focusObserver { focusCenter?.removeObserver(focusObserver) }
         stopKeyEventTap()
     }
 
@@ -1369,6 +1381,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         let keyMap = layout.effectiveKeyCodeToLaneMap
 
         keyLock.withLock {
+            self.eventTapGeneration = myGen
             self.targetPID = ownerPID
             self.keyCodeToLane = keyMap
             self.openDownKeyCodes.removeAll()
@@ -1417,10 +1430,13 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         // 1. Start CGEventTap on dedicated background thread so key timestamps stay sub-millisecond accurate
         do {
             try startKeyEventTap(generation: myGen)
+            guard isGenerationCurrent(myGen) else { return }
         } catch {
             if isGenerationCurrent(myGen) {
-                await stopFocusObserver()
-                keyLock.withLock { self.isKeySessionActive = false }
+                await stopFocusObserver(expectedGeneration: myGen)
+                keyLock.withLock {
+                    if self.eventTapGeneration == myGen { self.isKeySessionActive = false }
+                }
                 stateLock.withLock {
                     if self.sessionGeneration == myGen {
                         self.isRunningSession = false
@@ -1459,8 +1475,10 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         } catch {
             if isGenerationCurrent(myGen) {
                 stopKeyEventTap(expectedGeneration: myGen)
-                await stopFocusObserver()
-                keyLock.withLock { self.isKeySessionActive = false }
+                await stopFocusObserver(expectedGeneration: myGen)
+                keyLock.withLock {
+                    if self.eventTapGeneration == myGen { self.isKeySessionActive = false }
+                }
                 stateLock.withLock {
                     if self.sessionGeneration == myGen {
                         self.isRunningSession = false
@@ -1648,7 +1666,8 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         stopFocusObserver()
         focusObserverGeneration = generation
         if targetPID > 0 {
-            focusObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            focusCenter = NSWorkspace.shared.notificationCenter
+            focusObserver = focusCenter?.addObserver(
                 forName: NSWorkspace.didActivateApplicationNotification,
                 object: nil,
                 queue: .main
@@ -1685,7 +1704,8 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             return
         }
         if let obs = focusObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            focusCenter?.removeObserver(obs)
+            focusCenter = nil
             focusObserver = nil
         }
     }
@@ -1726,7 +1746,6 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
     // MARK: - CGEventTap Key Timestamp Capture
 
     private func startKeyEventTap(generation: UInt64) throws {
-        stopKeyEventTap()
         guard isGenerationCurrent(generation) else { return }
 
         let mask: CGEventMask =
@@ -1734,7 +1753,8 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             | (1 << CGEventType.keyUp.rawValue)
             | (1 << CGEventType.flagsChanged.rawValue)
 
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let context = TapContext(owner: self, generation: generation)
+        let refcon = Unmanaged.passUnretained(context).toOpaque()
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -1742,8 +1762,8 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             eventsOfInterest: mask,
             callback: { _, type, event, userInfo in
                 guard let userInfo else { return Unmanaged.passUnretained(event) }
-                let calibrator = Unmanaged<LiveSyncCalibrator>.fromOpaque(userInfo).takeUnretainedValue()
-                calibrator.handleCGEvent(type: type, event: event)
+                let context = Unmanaged<TapContext>.fromOpaque(userInfo).takeUnretainedValue()
+                context.owner?.handleCGEvent(type: type, event: event, generation: context.generation)
                 return Unmanaged.passUnretained(event)
             },
             userInfo: refcon
@@ -1755,32 +1775,40 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         let startedSem = DispatchSemaphore(value: 0)
         let stoppedSem = DispatchSemaphore(value: 0)
 
-        keyLock.withLock {
+        let accepted = keyLock.withLock {
+            guard eventTap == nil, isKeySessionActive, eventTapGeneration == generation else { return false }
             self.eventTap = tap
             self.eventTapRunLoopSource = source
             self.eventTapStoppedSem = stoppedSem
-            self.eventTapGeneration = generation
+            return true
+        }
+        guard accepted else {
+            CFMachPortInvalidate(tap)
+            return
         }
 
-        let thread = Thread { [weak self] in
-            defer { stoppedSem.signal() }
-            guard let self else {
-                startedSem.signal()
-                return
-            }
-            let (src, machTap): (CFRunLoopSource?, CFMachPort?) = self.keyLock.withLock {
-                (self.eventTapRunLoopSource, self.eventTap)
-            }
+        let thread = Thread { [context] in
+            defer { withExtendedLifetime(context) {}; stoppedSem.signal() }
+            let (src, machTap): (CFRunLoopSource?, CFMachPort?) = {
+                guard let owner = context.owner else { return (nil, nil) }
+                return owner.keyLock.withLock {
+                    guard owner.eventTapGeneration == generation else { return (nil, nil) }
+                    return (owner.eventTapRunLoopSource, owner.eventTap)
+                }
+            }()
             guard let src, let machTap else {
                 startedSem.signal()
                 return
             }
             let rl = CFRunLoopGetCurrent()
-            let stillActive: Bool = self.keyLock.withLock {
-                guard self.eventTap === machTap else { return false }
-                self.eventTapRunLoop = rl
-                return true
-            }
+            let stillActive: Bool = {
+                guard let owner = context.owner else { return false }
+                return owner.keyLock.withLock {
+                    guard owner.eventTap === machTap, owner.eventTapGeneration == generation else { return false }
+                    owner.eventTapRunLoop = rl
+                    return true
+                }
+            }()
             guard stillActive else {
                 startedSem.signal()
                 return
@@ -1799,7 +1827,10 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
             }
         }
         thread.start()
-        _ = startedSem.wait(timeout: .now() + 2.0)
+        if startedSem.wait(timeout: .now() + 2.0) == .timedOut {
+            stopKeyEventTap(expectedGeneration: generation)
+            throw LiveSyncError.captureFailed("입력 감시 준비 시간이 초과됐습니다. 다시 시도해 주세요.")
+        }
     }
 
     private func stopKeyEventTap(expectedGeneration: UInt64? = nil) {
@@ -1823,15 +1854,15 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         if let rl {
             CFRunLoopStop(rl)
         }
-        // Wait for the event-tap thread to exit CFRunLoopRun() so refcon cannot be dereferenced after return / deinit
+        // Bound shutdown. The thread still retains its own context on timeout.
         if let stoppedSem, thread !== Thread.current {
             _ = stoppedSem.wait(timeout: .now() + 0.5)
         }
     }
 
-    private func handleCGEvent(type: CGEventType, event: CGEvent) {
+    private func handleCGEvent(type: CGEventType, event: CGEvent, generation: UInt64) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            let tap = keyLock.withLock { self.eventTap }
+            let tap = keyLock.withLock { eventTapGeneration == generation ? eventTap : nil }
             if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
@@ -1865,7 +1896,7 @@ public final class LiveSyncCalibrator: NSObject, @unchecked Sendable {
         let tsSec = Double(event.timestamp) / 1_000_000_000.0
 
         keyLock.withLock {
-            guard isKeySessionActive, let lane = keyCodeToLane[keyCode] else {
+            guard eventTapGeneration == generation, eventTap != nil, isKeySessionActive, let lane = keyCodeToLane[keyCode] else {
                 return
             }
             if isDown {
